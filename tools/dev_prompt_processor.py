@@ -15,7 +15,7 @@ def request(folder, name, instructions, data, schema, client=None, images=None):
         if not os.environ.get('OPENAI_API_KEY'):
             raise RuntimeError('OPENAI_API_KEY is required to compose this generation prompt; configure .env and restart the worker.')
         client = OpenAI(api_key=os.environ['OPENAI_API_KEY'], max_retries=0, timeout=180)
-    payload = {'model': os.environ.get('PANTHER_EDITORIAL_MODEL', 'gpt-5-mini'), 'instructions': instructions,
+    payload = {'model': os.environ.get('PANTHER_EDITORIAL_MODEL', 'gpt-6.1-terra'), 'instructions': instructions,
         'input': json.dumps(data, ensure_ascii=False), 'store': False,
         'text': {'format': {'type': 'json_schema', 'name': name, 'strict': True, 'schema': schema}}}
     if images:

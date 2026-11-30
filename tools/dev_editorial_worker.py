@@ -429,7 +429,7 @@ def process(store, identity, root, client, model, *, offline_revalidation=False)
         return False
 
 
-def run(database, work_dir, *, key_file=None, env_file=None, model="gpt-5-mini", once=False, client=None):
+def run(database, work_dir, *, key_file=None, env_file=None, model="gpt-6.1-terra", once=False, client=None):
     os.umask(0o077)
     store, root = Store(database), private_root(work_dir)
     try:
@@ -475,7 +475,7 @@ if __name__ == "__main__":
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--api-key-file", type=Path)
     parser.add_argument("--env-file", type=Path, default=ROOT / ".env")
-    parser.add_argument("--model", default="gpt-5-mini")
+    parser.add_argument("--model", default="gpt-6.1-terra")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     run(args.database, args.work_dir, key_file=args.api_key_file, env_file=args.env_file, model=args.model, once=args.once)

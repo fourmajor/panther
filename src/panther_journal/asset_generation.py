@@ -68,7 +68,7 @@ def ensure_title(job, folder, client=None):
     request_file, response_file = folder / "title-request.json", folder / "title-response.json"
     if request_file.is_symlink() or response_file.is_symlink() or (folder / "title-failure.json").is_symlink():
         raise ValueError("Symlinked title checkpoint rejected")
-    request = request_for(job["type"], job["prompt"], os.environ.get("PANTHER_TITLE_MODEL", "gpt-5-mini"))
+    request = request_for(job["type"], job["prompt"], os.environ.get("PANTHER_TITLE_MODEL", "gpt-6.1-terra"))
     if request_file.exists():
         old = json.loads(request_file.read_text())
         if old.get("input") != request["input"]:
@@ -176,9 +176,14 @@ def generate(job, folder, heartbeat, *, client=None):
         started = json.loads(checkpoint.read_text())["startedAt"]
         return recover_legacy(folder, result, destination, started)
     model = job.get("model", "gpt-image-2")
-    if model not in {"gpt-image-2", "gpt-image-1", "gpt-image-1.5", "gpt-image-1-mini"}:
-        raise ValueError("Unsupported selected image model")
     request_path, response_path = folder / "image-request.json", folder / "image-response.json"
+    if (
+        not response_path.exists()
+        and not request_path.exists()
+        and not checkpoint.exists()
+        and model not in {"gpt-image-2", "gpt-image-1"}
+    ):
+        raise ValueError("Unsupported selected image model")
     if not job.get("name"):
         job["name"], job["titleGeneration"] = ensure_title(job, folder, client)
     directives = {
