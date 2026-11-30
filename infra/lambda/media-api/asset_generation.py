@@ -17,7 +17,7 @@ from access_policy import authorized
 import index as media
 
 TYPES = {"image", "map", "blueprint", "location", "portrait"}
-MODELS = {"gpt-image-2", "gpt-image-1", "gpt-image-1.5", "gpt-image-1-mini"}
+MODELS = {"gpt-image-2", "gpt-image-1"}
 STYLES = {"photorealistic", "anime", "illustrated-fantasy", "comic-book", "watercolor", "oil-painting", "stylized-3d", "pixel-art"}
 
 def options(game):

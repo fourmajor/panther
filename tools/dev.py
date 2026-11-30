@@ -111,7 +111,7 @@ def run(port, database, work_dir, env_file, build=True):
             if worker in {'editorial', 'image', 'transcription', 'summary', 'video', 'narration'}:
                 command += ['--env-file', str(env_file)]
             if worker in {'editorial', 'summary'}:
-                command += ['--model', environment.get('PANTHER_EDITORIAL_MODEL', 'gpt-5-mini')]
+                command += ['--model', environment.get('PANTHER_EDITORIAL_MODEL', 'gpt-6.1-terra')]
             children.append((worker, subprocess.Popen(command, cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT)))
         # Do not expose the app until every required processor has started successfully.
         wait_ready(children, store, started_at, root)

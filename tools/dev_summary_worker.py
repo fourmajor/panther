@@ -32,7 +32,7 @@ SCHEMA = {'type': 'object', 'additionalProperties': False, 'required': ['title',
 LEGACY = 'Summary generation is not configured in local development.'
 
 
-def process(store, identity, root, client, model='gpt-5-mini'):
+def process(store, identity, root, client, model='gpt-6.1-terra'):
     job = store.get('transcript-summary', identity)
     if not job or job.get('status') not in {'QUEUED', 'SUBMITTED', 'RUNNING'}:
         return False
@@ -151,7 +151,7 @@ def rebuild_policy(store, *, apply=False):
     return {'schemaVersion': 1, 'operation': 'transcript-summary-policy-v2-rebuild', 'applied': apply, 'records': records, 'blockers': blockers}
 
 
-def run(database, work_dir, *, env_file=None, model='gpt-5-mini', once=False, client=None):
+def run(database, work_dir, *, env_file=None, model='gpt-6.1-terra', once=False, client=None):
     os.umask(0o077)
     store, root = Store(database), private_root(work_dir)
     if client is None:
@@ -193,7 +193,7 @@ if __name__ == '__main__':
     parser.add_argument('--database', type=Path, default=Path.home() / '.local/state/panther/development.sqlite')
     parser.add_argument('--work-dir', type=Path, required=True)
     parser.add_argument('--env-file', type=Path, default=ROOT / '.env')
-    parser.add_argument('--model', default='gpt-5-mini')
+    parser.add_argument('--model', default='gpt-6.1-terra')
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--rebuild-summary-policy', action='store_true')
     parser.add_argument('--apply', action='store_true')

@@ -5,7 +5,7 @@ import json
 import re
 import time
 
-IMAGE_MODELS = ('gpt-image-2', 'gpt-image-1', 'gpt-image-1.5', 'gpt-image-1-mini')
+IMAGE_MODELS = ('gpt-image-2', 'gpt-image-1')
 CURATED_FAL_IMAGES = (('fal-ai/flux-pro/v1.1', 'FLUX 1.1 Pro'),)
 CURATED_OPENAI_IMAGES = (('gpt-image-2', 'GPT Image 2'),)
 IMAGE_TYPES = {'image', 'map', 'blueprint', 'location', 'portrait'}
@@ -16,7 +16,7 @@ VIDEO_MODELS = ('h3-max', 'kling-3-pro', 'h3-max-image', 'kling-3-pro-image')
 def options(store, game):
     settings = store.game(game)
     live = store.generation_capabilities()
-    text_model = (store.get('service', 'editorial') or {}).get('model', 'gpt-5-mini')
+    text_model = (store.get('service', 'editorial') or {}).get('model', 'gpt-6.1-terra')
     styles = [{'id': item['id'], 'name': item['label']} for item in settings['visualStyles']]
     from dev_fal_image_catalog import available, VIDEO_PRICE_ID
     from panther_journal import cost_estimates, video
@@ -79,11 +79,21 @@ def submit(store, body):
         if not character_record:
             raise ValueError('Choose an initialized character from this game')
     media = 'video' if kind == 'video' else 'audio' if kind == 'narration' else 'text' if kind == 'text' else 'image'
-    default = 'h3-max' if media == 'video' else 'eleven_v3' if media == 'audio' else (store.get('service', 'editorial' if media == 'text' else 'images') or {}).get('model', 'gpt-5-mini' if media == 'text' else 'gpt-image-2')
+    if media == 'video':
+        default = 'h3-max'
+    elif media == 'audio':
+        default = 'eleven_v3'
+    elif media == 'text':
+        default = (store.get('service', 'editorial') or {}).get('model', 'gpt-6.1-terra')
+    else:
+        default = (store.get('service', 'images') or {}).get('model', 'gpt-image-2')
+        if default in {'gpt-image-1.5', 'gpt-image-1-mini'}:
+            default = 'gpt-image-2'
     model = body.get('model', default)
     from dev_fal_image_catalog import selected
     fal_contract = selected(store, model) if media == 'image' and isinstance(model, str) else None
-    if not isinstance(model, str) or (not fal_contract and model not in (VIDEO_MODELS if media == 'video' else tuple(dict.fromkeys((default, *IMAGE_MODELS))) if media == 'image' else (default,))):
+    choices = VIDEO_MODELS if media == 'video' else tuple(dict.fromkeys((default, *IMAGE_MODELS))) if media == 'image' else (default,)
+    if not isinstance(model, str) or (not fal_contract and model not in choices):
         raise ValueError('Choose an available model')
     inputs = body.get('inputs', {})
     if not isinstance(inputs, dict) or set(inputs) - ({'duration', 'aspectRatio', 'initialImageKey', 'sourceKeys', 'characterIds'} if media == 'video' else {'voiceId', 'direction'} if media == 'audio' else set()):
