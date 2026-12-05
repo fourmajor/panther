@@ -181,7 +181,7 @@ def generate(job, folder, heartbeat, *, client=None):
         not response_path.exists()
         and not request_path.exists()
         and not checkpoint.exists()
-        and model not in {"gpt-image-2", "gpt-image-1"}
+        and model not in {"gpt-image-2"}
     ):
         raise ValueError("Unsupported selected image model")
     if not job.get("name"):

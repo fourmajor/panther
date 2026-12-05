@@ -5,7 +5,7 @@ import json
 import re
 import time
 
-IMAGE_MODELS = ('gpt-image-2', 'gpt-image-1')
+IMAGE_MODELS = ('gpt-image-2',)
 CURATED_FAL_IMAGES = (('fal-ai/flux-pro/v1.1', 'FLUX 1.1 Pro'),)
 CURATED_OPENAI_IMAGES = (('gpt-image-2', 'GPT Image 2'),)
 IMAGE_TYPES = {'image', 'map', 'blueprint', 'location', 'portrait'}
@@ -87,7 +87,7 @@ def submit(store, body):
         default = (store.get('service', 'editorial') or {}).get('model', 'gpt-6.1-terra')
     else:
         default = (store.get('service', 'images') or {}).get('model', 'gpt-image-2')
-        if default in {'gpt-image-1.5', 'gpt-image-1-mini'}:
+        if default in {'gpt-image-1', 'gpt-image-1.5', 'gpt-image-1-mini'}:
             default = 'gpt-image-2'
     model = body.get('model', default)
     from dev_fal_image_catalog import selected

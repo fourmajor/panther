@@ -12,7 +12,7 @@ character portraits), videos, narration and text when their API workers are heal
 The hosted broker currently supports image generation; it does not advertise
 standalone video, narration or text jobs that its workers cannot execute.
 
-Hosted image options offer `gpt-image-2`. Submitted requests may also name `gpt-image-1`.
+Hosted image options offer `gpt-image-2`. New requests cannot select `gpt-image-1`, `gpt-image-1.5` or `gpt-image-1-mini`; historical jobs with retained provider responses can still publish under their original model ID.
 Local Generate Asset additionally discovers active fal text-to-image models through the
 read-only catalog API. The visible picker is curated to FLUX 1.1 Pro and GPT Image 2.
 fal choices appear only when their active executable
