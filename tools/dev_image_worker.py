@@ -165,7 +165,7 @@ def process(store, identity, root, client, model, *, fal=None, downloader=None):
                 job["outcomeUnknown"] = True
                 store.put("asset-generation", identity, job, job["gameId"])
                 raise ValueError("The previous image request has an unknown outcome. Review retained evidence before generating again.")
-            if model in {"gpt-image-1.5", "gpt-image-1-mini"}:
+            if model in {"gpt-image-1", "gpt-image-1.5", "gpt-image-1-mini"}:
                 raise ValueError("Unsupported selected image model")
             request = request_for(job, model)
             retain(request_file, json.dumps(request).encode())
