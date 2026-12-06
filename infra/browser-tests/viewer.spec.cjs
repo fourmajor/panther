@@ -21,6 +21,7 @@ const stack = new PantherMediaExplorerStack(new App(), 'BrowserTest', {
   env: { account: '123456789012', region: 'us-west-2' },
   certificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000',
   cognitoDomainPrefix: 'panther-browser-test', domainName: 'panther.fourmajor.com', hostedZoneId: 'Z1234567890',
+  legacyDomainName: 'panther.place', legacyCertificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111',
 });
 const policy = Object.values(Template.fromStack(stack).findResources('AWS::CloudFront::ResponseHeadersPolicy'))[0]
   .Properties.ResponseHeadersPolicyConfig.SecurityHeadersConfig.ContentSecurityPolicy.ContentSecurityPolicy;
