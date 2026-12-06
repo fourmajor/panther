@@ -13,7 +13,7 @@ def test_gpt_6_1_terra_text_estimate():
     assert estimate is not None
     assert estimate['amount'] == '1.31'
     assert estimate['currency'] == 'USD'
-    assert estimate['rateAsOf'] == '2026-12-05'
+    assert estimate['rateAsOf'] == '2026-12-06'
     assert estimate['evidence']['url'] == 'https://developers.openai.com/api/docs/models/gpt-6.1-terra'
     assert estimate['evidence']['inputs']['usdPerMillionTokens'] == {
         'input': '1',
@@ -39,7 +39,7 @@ def test_gpt_image_2_usage_and_fallback_estimates():
     estimate = cost_estimates.openai('gpt-image-2', usage)
     assert estimate is not None
     assert estimate['amount'] == '4'
-    assert estimate['rateAsOf'] == '2026-12-05'
+    assert estimate['rateAsOf'] == '2026-12-06'
     assert estimate['evidence']['url'] == 'https://developers.openai.com/api/docs/models/gpt-image-2'
     assert estimate['evidence']['inputs']['usdPerMillionTokens'] == {
         'textInput': '5',
@@ -54,7 +54,7 @@ def test_gpt_image_2_usage_and_fallback_estimates():
     assert fallback is not None
     assert fallback['amount'] == '0.053'
     assert fallback['scope'] == 'image-output'
-    assert fallback['rateAsOf'] == '2026-12-05'
+    assert fallback['rateAsOf'] == '2026-12-06'
 
     snapshot_fallback = cost_estimates.openai(
         'gpt-image-2-2026-11-01',
@@ -104,3 +104,29 @@ def test_retired_and_existing_models_still_estimate():
     )
     assert mini is not None
     assert mini['amount'] == '2.25'
+
+
+def test_gpt_image_2_6_flare_usage_and_fallback_estimates():
+    usage = {
+        'input_tokens_details': {'text_tokens': 100_000, 'image_tokens': 250_000},
+        'output_tokens': 50_000,
+    }
+    estimate = cost_estimates.openai('gpt-image-2.6-flare', usage)
+    assert estimate is not None
+    assert estimate['amount'] == '4'
+    assert estimate['rateAsOf'] == '2026-12-06'
+    assert estimate['evidence']['url'] == 'https://developers.openai.com/api/docs/models/gpt-image-2.6-flare'
+    assert estimate['evidence']['inputs']['usdPerMillionTokens'] == {
+        'textInput': '5',
+        'imageInput': '8',
+        'imageOutput': '30',
+    }
+
+    fallback = cost_estimates.openai(
+        'gpt-image-2.6-flare',
+        request={'size': '1024x1024', 'quality': 'medium', 'n': 1},
+    )
+    assert fallback is not None
+    assert fallback['amount'] == '0.044'
+    assert fallback['scope'] == 'image-output'
+    assert fallback['rateAsOf'] == '2026-12-06'

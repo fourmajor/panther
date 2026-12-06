@@ -550,7 +550,7 @@ def prepare(plan, folder, refs, reviewer=review):
         if entry["model"].startswith("h3-max-image") and not shot.startImage:
             blockers.append({
                 "shotId": shot.id,
-                "reason": "Prepare a start frame with gpt-image-2 medium or a Blender render",
+                "reason": "Prepare a start frame with gpt-image-2.6-flare medium or a Blender render",
             })
         if not video.PLANNED_SHOT_MIN <= duration <= video.PLANNED_SHOT_MAX:
             blockers.append({"shotId": shot.id, "reason": "Each planned shot is 2–12 seconds"})
@@ -596,8 +596,8 @@ def prepare(plan, folder, refs, reviewer=review):
         },
         "estimatedCost": video.reviewed_estimate(shots),
         "startFrames": {
-            "default": {"model": "gpt-image-2", "quality": "medium", "api": "openai"},
-            "allowed": ["gpt-image-2", "blender"],
+            "default": {"model": "gpt-image-2.6-flare", "quality": "medium", "complexity": "high", "api": "openai"},
+            "allowed": ["gpt-image-2.6-flare", "gpt-image-2", "blender"],
         },
         "generation": generation.subscription(),
     }

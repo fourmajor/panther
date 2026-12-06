@@ -97,24 +97,31 @@ def ensure_title(job, folder, client=None):
     return title, provenance
 
 
-START_FRAME_MODEL = "gpt-image-2"
+DEFAULT_IMAGE_MODEL = "gpt-image-2.6-flare"
+ALLOWED_IMAGE_MODELS = {DEFAULT_IMAGE_MODEL, "gpt-image-2"}  # gpt-image-2 selectable until 2027-02-10 shutdown
+START_FRAME_MODEL = DEFAULT_IMAGE_MODEL
 START_FRAME_QUALITY = "medium"
+START_FRAME_COMPLEXITY = "high"
 START_FRAME_SIZE = "1536x1024"
 
 
 def start_frame_source(kind=None):
     """Opening plates come from the image API. A Blender render is the other allowed source."""
-    if kind in (None, "gpt-image-2"):
-        return {"generator": "openai", "model": START_FRAME_MODEL, "quality": START_FRAME_QUALITY}
+    if kind in (None, *ALLOWED_IMAGE_MODELS):
+        model = START_FRAME_MODEL if kind is None else kind
+        source = {"generator": "openai", "model": model, "quality": START_FRAME_QUALITY}
+        if model == DEFAULT_IMAGE_MODEL:
+            source["complexity"] = START_FRAME_COMPLEXITY
+        return source
     if kind == "blender":
         return {"generator": "blender", "model": None, "quality": None}
-    raise ValueError("Start frames use gpt-image-2 medium or a Blender render")
+    raise ValueError("Start frames use gpt-image-2.6-flare medium or a Blender render")
 
 
 def start_frame_request(prompt):
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("A start frame needs the shot composition")
-    return {
+    request = {
         "model": START_FRAME_MODEL,
         "prompt": (
             "Create one opening composition for this shot, framed for 16:9. "
@@ -125,6 +132,9 @@ def start_frame_request(prompt):
         "quality": START_FRAME_QUALITY,
         "output_format": "png",
     }
+    if request["model"] == DEFAULT_IMAGE_MODEL:
+        request["complexity"] = START_FRAME_COMPLEXITY
+    return request
 
 
 def fit_start_frame(data):
@@ -175,13 +185,13 @@ def generate(job, folder, heartbeat, *, client=None):
             raise local.Deferred("Historical image generation outcome is uncertain; no request was repeated")
         started = json.loads(checkpoint.read_text())["startedAt"]
         return recover_legacy(folder, result, destination, started)
-    model = job.get("model", "gpt-image-2")
+    model = job.get("model", DEFAULT_IMAGE_MODEL)
     request_path, response_path = folder / "image-request.json", folder / "image-response.json"
     if (
         not response_path.exists()
         and not request_path.exists()
         and not checkpoint.exists()
-        and model not in {"gpt-image-2"}
+        and model not in ALLOWED_IMAGE_MODELS
     ):
         raise ValueError("Unsupported selected image model")
     if not job.get("name"):
@@ -201,6 +211,8 @@ def generate(job, folder, heartbeat, *, client=None):
     if job.get("characterReference"):
         prompt += "\nPinned character facts: " + json.dumps(job["characterReference"], ensure_ascii=False)
     request = {"model": model, "prompt": prompt, "n": 1, "size": "1024x1024", "quality": "medium", "output_format": "png"}
+    if model == DEFAULT_IMAGE_MODEL:
+        request["complexity"] = "high"
     if request_path.exists():
         if json.loads(request_path.read_text()) != request:
             raise ValueError("Pinned image request changed")

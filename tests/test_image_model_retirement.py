@@ -50,10 +50,15 @@ def _make_store(tmp_path):
 
 
 def test_hosted_media_api_rejects_gpt_image_1(monkeypatch):
+    monkeypatch.setenv("ASSET_BUCKET_NAME", "test-panther-assets")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
     lambda_dir = str(ROOT / "infra/lambda/media-api")
     monkeypatch.syspath_prepend(lambda_dir)
     hosted = _load_module("hosted_asset_generation", ROOT / "infra/lambda/media-api/asset_generation.py")
-    assert hosted.MODELS == {"gpt-image-2"}
+    assert hosted.MODELS == {"gpt-image-2.6-flare", "gpt-image-2"}
+    assert hosted.DEFAULT_IMAGE_MODEL == "gpt-image-2.6-flare"
+    assert hosted.IMAGE_MODELS[0] == "gpt-image-2.6-flare"
+    assert "gpt-image-2.6-sunburst" not in hosted.MODELS
     with pytest.raises(ValueError, match="Choose a supported model"):
         hosted.submit(
             {
@@ -70,7 +75,7 @@ def test_local_submit_rejects_gpt_image_1_and_falls_back_from_retired_default(tm
     store = _make_store(tmp_path)
     import dev_asset_generation
 
-    assert dev_asset_generation.IMAGE_MODELS == ("gpt-image-2",)
+    assert dev_asset_generation.IMAGE_MODELS == ("gpt-image-2.6-flare", "gpt-image-2")
 
     with pytest.raises(ValueError, match="Choose an available model"):
         dev_asset_generation.submit(
@@ -106,7 +111,7 @@ def test_local_submit_rejects_gpt_image_1_and_falls_back_from_retired_default(tm
             "operationId": "3" * 32,
         },
     )
-    assert omitted["model"] == "gpt-image-2"
+    assert omitted["model"] == "gpt-image-2.6-flare"
 
     with pytest.raises(ValueError, match="Choose an available model"):
         dev_asset_generation.submit(
@@ -218,3 +223,102 @@ def test_dev_image_worker_blocks_fresh_gpt_image_1_but_publishes_retained_respon
     published = store.get("asset-generation", retained_id)
     assert published["status"] == "PUBLISHED"
     assert published["model"] == "gpt-image-1"
+
+
+
+def test_flare_is_default_and_sends_approved_request_fields(tmp_path):
+    store = _make_store(tmp_path)
+    import dev_asset_generation
+    import dev_image_worker
+    from panther_journal import asset_generation as cli
+    from panther_journal import video_production
+
+    omitted = dev_asset_generation.submit(
+        store,
+        {
+            "gameId": "test-game",
+            "type": "image",
+            "prompt": "A hanging tavern sign",
+            "operationId": "5" * 32,
+        },
+    )
+    assert omitted["model"] == "gpt-image-2.6-flare"
+
+    flare_request = dev_image_worker.request_for(
+        {"type": "image", "prompt": "A hanging tavern sign"}, "gpt-image-2.6-flare"
+    )
+    assert flare_request["model"] == "gpt-image-2.6-flare"
+    assert flare_request["quality"] == "medium"
+    assert flare_request["complexity"] == "high"
+    assert flare_request["size"] == "1024x1024"
+
+    legacy_request = dev_image_worker.request_for(
+        {"type": "image", "prompt": "A hanging tavern sign"}, "gpt-image-2"
+    )
+    assert legacy_request["model"] == "gpt-image-2"
+    assert legacy_request["quality"] == "medium"
+    assert "complexity" not in legacy_request
+
+    plate = cli.start_frame_source()
+    assert plate == {
+        "generator": "openai",
+        "model": "gpt-image-2.6-flare",
+        "quality": "medium",
+        "complexity": "high",
+    }
+    assert cli.start_frame_source("gpt-image-2") == {
+        "generator": "openai",
+        "model": "gpt-image-2",
+        "quality": "medium",
+    }
+    start = cli.start_frame_request("Three adventurers cross a rope bridge")
+    assert start["model"] == "gpt-image-2.6-flare"
+    assert start["quality"] == "medium"
+    assert start["complexity"] == "high"
+
+    source = Path(video_production.__file__).read_text()
+    assert '"model": "gpt-image-2.6-flare"' in source
+    assert '"complexity": "high"' in source
+    assert '"allowed": ["gpt-image-2.6-flare", "gpt-image-2", "blender"]' in source
+    assert "gpt-image-2.6-sunburst" not in source
+
+
+def test_cli_worker_sends_complexity_only_for_flare(tmp_path, monkeypatch):
+    captured = {}
+
+    class Client:
+        class images:
+            @staticmethod
+            def generate(**kwargs):
+                captured.update(kwargs)
+                raise AssertionError("test stops before a paid OpenAI call")
+
+    work = tmp_path / "flare"
+    work.mkdir(mode=0o700)
+    job = {
+        "jobId": "d" * 64,
+        "type": "image",
+        "prompt": "A brass compass",
+        "name": "Brass Compass",
+        "model": "gpt-image-2.6-flare",
+    }
+    with pytest.raises(Exception):
+        cli_asset_generation.generate(job, work, lambda: None, client=Client())
+    request = json.loads((work / "image-request.json").read_text())
+    assert request["model"] == "gpt-image-2.6-flare"
+    assert request["quality"] == "medium"
+    assert request["complexity"] == "high"
+    assert captured["complexity"] == "high"
+    assert captured["quality"] == "medium"
+    assert captured["model"] == "gpt-image-2.6-flare"
+
+    work2 = tmp_path / "legacy"
+    work2.mkdir(mode=0o700)
+    captured.clear()
+    job2 = {**job, "model": "gpt-image-2"}
+    with pytest.raises(Exception):
+        cli_asset_generation.generate(job2, work2, lambda: None, client=Client())
+    request2 = json.loads((work2 / "image-request.json").read_text())
+    assert request2["model"] == "gpt-image-2"
+    assert request2["quality"] == "medium"
+    assert "complexity" not in request2

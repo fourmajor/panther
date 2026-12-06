@@ -5,9 +5,9 @@ import json
 import re
 import time
 
-IMAGE_MODELS = ('gpt-image-2',)
+IMAGE_MODELS = ('gpt-image-2.6-flare', 'gpt-image-2')
 CURATED_FAL_IMAGES = (('fal-ai/flux-pro/v1.1', 'FLUX 1.1 Pro'),)
-CURATED_OPENAI_IMAGES = (('gpt-image-2', 'GPT Image 2'),)
+CURATED_OPENAI_IMAGES = (('gpt-image-2.6-flare', 'GPT Image 2.6 Flare'), ('gpt-image-2', 'GPT Image 2'))
 IMAGE_TYPES = {'image', 'map', 'blueprint', 'location', 'portrait'}
 CURATED_VIDEO_MODELS = ('h3-max', 'kling-3-pro')
 VIDEO_MODELS = ('h3-max', 'kling-3-pro', 'h3-max-image', 'kling-3-pro-image')
@@ -86,9 +86,9 @@ def submit(store, body):
     elif media == 'text':
         default = (store.get('service', 'editorial') or {}).get('model', 'gpt-6.1-terra')
     else:
-        default = (store.get('service', 'images') or {}).get('model', 'gpt-image-2')
+        default = (store.get('service', 'images') or {}).get('model', 'gpt-image-2.6-flare')
         if default in {'gpt-image-1', 'gpt-image-1.5', 'gpt-image-1-mini'}:
-            default = 'gpt-image-2'
+            default = 'gpt-image-2.6-flare'
     model = body.get('model', default)
     from dev_fal_image_catalog import selected
     fal_contract = selected(store, model) if media == 'image' and isinstance(model, str) else None
