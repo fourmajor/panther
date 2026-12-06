@@ -1,0 +1,44 @@
+Stack PantherFoundation (aws://ACCOUNT/us-west-2)
+Resources
+[-] AWS::Budgets::Budget MonthlyCostBudget MonthlyCostBudget destroy
+[-] AWS::Budgets::Budget ForecastCostBudget ForecastCostBudget destroy
+[~] AWS::S3::Bucket PrivateAssets PrivateAssetsD1F97283 replace
+ ├─ [+] BucketName (requires replacement)
+ │   └─ guard-demo-privateassets-ACCOUNT
+ └─ [~] LifecycleConfiguration
+     └─ [~] .Rules:
+         └─ @@ -5,5 +5,12 @@
+            [ ]     },
+            [ ]     "Id": "AbortIncompleteMultipartUploads",
+            [ ]     "Status": "Enabled"
+            [+]   },
+            [+]   {
+            [+]     "Id": "ExpireNoncurrentVersions",
+            [+]     "NoncurrentVersionExpiration": {
+            [+]       "NoncurrentDays": 30
+            [+]     },
+            [+]     "Status": "Enabled"
+            [ ]   }
+            [ ] ]
+[~] AWS::S3::BucketPolicy PrivateAssets/Policy PrivateAssetsPolicy65091CC0 replace
+ └─ [~] Bucket (requires replacement)
+     └─ [~] .Ref:
+         ├─ [-] PrivateAssetsD1F97283
+         └─ [+] PrivateAssetsD1F97283 (replaced)
+[~] AWS::S3::Bucket PublishedAssets PublishedAssets515B4645 replace
+ └─ [+] BucketName (requires replacement)
+     └─ guard-demo-publishedassets-ACCOUNT
+[~] AWS::S3::BucketPolicy PublishedAssets/Policy PublishedAssetsPolicy568ACFA6 replace
+ └─ [~] Bucket (requires replacement)
+     └─ [~] .Ref:
+         ├─ [-] PublishedAssets515B4645
+         └─ [+] PublishedAssets515B4645 (replaced)
+
+Outputs
+[-] Output ActualCostBudgetName: {"Value":{"Ref":"MonthlyCostBudget"}}
+[-] Output ForecastCostBudgetName: {"Value":{"Ref":"ForecastCostBudget"}}
+
+
+
+✨  Number of stacks with differences: 1
+
