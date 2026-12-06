@@ -1,0 +1,54 @@
+# Pull-request checks only: unit tests and a secret-free synth.
+# Safe for public-repo forks and Dependabot. No AWS credentials, no secrets,
+# and no deploy. Do not switch this to pull_request_target.
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    if: github.repository == 'fourmajor/panther'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e ".[dev]"
+      - run: pytest -q
+
+  infra:
+    if: github.repository == 'fourmajor/panther'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: infra
+      - run: npm test
+        working-directory: infra
+      - name: Synth all stacks without credentials
+        working-directory: infra
+        # account 000000000000 is reserved for isolated CI synthesis and uses
+        # built-in example identities, so PANTHER_IDENTITIES_FILE is not needed.
+        run: npx cdk synth --quiet --context account=000000000000
