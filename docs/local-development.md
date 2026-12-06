@@ -153,11 +153,13 @@ implemented processors and their actual model-specific inputs. Availability foll
 fresh worker heartbeats; speech additionally requires an available stock voice list.
 Hosted availability may differ from the local stack.
 
-Images default to `gpt-image-2`. New requests cannot select `gpt-image-1`,
+Images default to `gpt-image-2.6-flare` at quality `medium` and complexity `high`.
+`gpt-image-2` stays selectable (without `complexity`) until its 10 Feb 2027 shutdown.
+New requests cannot select `gpt-image-1`,
 `gpt-image-1.5` or `gpt-image-1-mini`; historical jobs with retained provider
 responses can still publish under their original model ID. With `FAL_API_KEY`, the image
 worker also caches the complete active executable fal text-to-image catalog; the UI exposes
-only the curated FLUX 1.1 Pro and GPT Image 2 choices. Older models remain executable for pinned historical jobs, but are absent from the picker. GPT Image 2 uses the Images API at medium quality and 1024×1024, with a $0.053 output-only estimate from the [official pricing guide](https://developers.openai.com/api/docs/guides/image-generation); input and title costs are separate. It pins
+only the curated FLUX 1.1 Pro, GPT Image 2.6 Flare and GPT Image 2 choices. Older models remain executable for pinned historical jobs, but are absent from the picker. GPT Image 2.6 Flare uses the Images API at medium quality, high complexity and 1024×1024, with a $0.044 output-only fallback from a 6 Dec 2026 measured 1024×1024 medium image; token rates match the [official pricing page](https://developers.openai.com/api/docs/pricing). `gpt-image-2` at the same size and quality keeps its $0.053 output-only estimate. Input and title costs are separate. It pins
 selected OpenAPI contracts and polls durable provider queue identities. The shared
 Generate Asset form searches these models and displays provider price estimates;
 unsupported required-input contracts are omitted honestly. Standalone video uses the

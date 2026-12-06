@@ -37,7 +37,7 @@ evidence. No method here authorizes a new model, paid retry, voice clone or serv
    are review context, not a global paragraph appended to every shot.
 5. **Prepare real plates.** One clean starting composition per shot, correct identity/anatomy,
    supported aspect ratio, readable props and feasible starting pose. The default generator is
-   `gpt-image-2` at quality medium through the API. A Blender render is the other allowed plate.
+   `gpt-image-2.6-flare` at quality medium and complexity high through the API. A Blender render is the other allowed plate. `gpt-image-2` remains selectable until 10 Feb 2027.
    Object inserts contain only
    necessary objects. A creature-free opening must not carry later effects. Prepare compatible end
    plates only where the verified adapter supports them. Never reuse a defective generated closing

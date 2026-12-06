@@ -157,8 +157,8 @@ The preparation step validates/reviews existing plates; it does **not** create m
 Use the authorized image creation process to make missing plates before preparation.
 
 `use` is planning metadata. The executable model is `h3-max-image` unless the shot sets
-`model`. A missing start frame blocks the manifest: the default plate is `gpt-image-2` at
-quality `medium`, and a Blender render is allowed. `endImage` is an explicit Kling image
+`model`. A missing start frame blocks the manifest: the default plate is `gpt-image-2.6-flare` at
+quality `medium` and complexity `high`, and a Blender render is allowed. `gpt-image-2` remains selectable until 10 Feb 2027. `endImage` is an explicit Kling image
 override. Preparation writes one attempt. A failed review is kept and flagged. H3 Max audio
 stays in the edit unless the shot mutes it. Add an ElevenLabs cue only when the shot needs
 separately generated speech. The preparation result includes `estimatedCost`; submitting it
