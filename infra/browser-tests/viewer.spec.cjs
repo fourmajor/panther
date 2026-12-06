@@ -20,7 +20,7 @@ const stack = new PantherMediaExplorerStack(new App(), 'BrowserTest', {
   identities: require('../dist/lib/deployment-identities').loadIdentities('000000000000'),
   env: { account: '123456789012', region: 'us-west-2' },
   certificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000',
-  cognitoDomainPrefix: 'panther-browser-test', domainName: 'panther.place', hostedZoneId: 'Z1234567890',
+  cognitoDomainPrefix: 'panther-browser-test', domainName: 'panther.fourmajor.com', hostedZoneId: 'Z1234567890',
 });
 const policy = Object.values(Template.fromStack(stack).findResources('AWS::CloudFront::ResponseHeadersPolicy'))[0]
   .Properties.ResponseHeadersPolicyConfig.SecurityHeadersConfig.ContentSecurityPolicy.ContentSecurityPolicy;
@@ -49,25 +49,25 @@ for(const width of [1280,390]) test(`unselected animated model deep link and edi
   const currentGate=new Promise(resolve=>{releaseCurrent=resolve;});
   await page.route('https://test.execute-api.us-west-2.amazonaws.com/**',route=>{
     const url=new URL(route.request().url());if(route.request().method()==='POST')posts.push(url.pathname);
-    if(url.pathname==='/character-versions')return route.fulfill({json:history,headers:{'access-control-allow-origin':'https://panther.place'}});
+    if(url.pathname==='/character-versions')return route.fulfill({json:history,headers:{'access-control-allow-origin':'https://panther.fourmajor.com'}});
     const isPreview=url.searchParams.get('selectionId')==='preview';
     const view=appearanceView(character,1,true,url,currentBytes.length);
     if(isPreview){view.selection=preview;view.model={...view.model,key:preview.modelKey,url:'https://test.s3.amazonaws.com/model-preview.glb',size:bytes.length};}
-    return route.fulfill({json:{games:[{id:'test-game',name:'Test Game',purpose:'test'}],game:{id:'test-game',name:'Test Game',purpose:'test'},players:[],memberships:[],characters:[],assets:[],cursor:null,...view},headers:{'access-control-allow-origin':'https://panther.place'}});
+    return route.fulfill({json:{games:[{id:'test-game',name:'Test Game',purpose:'test'}],game:{id:'test-game',name:'Test Game',purpose:'test'},players:[],memberships:[],characters:[],assets:[],cursor:null,...view},headers:{'access-control-allow-origin':'https://panther.fourmajor.com'}});
   });
   await page.route('https://test.s3.amazonaws.com/model-*.glb',async route=>{
     if(route.request().url().endsWith('model-1.glb')){currentRequested=true;await currentGate;}
-    return route.fulfill({contentType:'model/gltf-binary',body:route.request().url().endsWith('model-preview.glb')?bytes:currentBytes,headers:{'access-control-allow-origin':'https://panther.place'}});
+    return route.fulfill({contentType:'model/gltf-binary',body:route.request().url().endsWith('model-preview.glb')?bytes:currentBytes,headers:{'access-control-allow-origin':'https://panther.fourmajor.com'}});
   });
   await page.route('https://test.s3.amazonaws.com/portrait.svg',route=>route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="40" height="60"><rect width="40" height="60" fill="tan"/></svg>'}));
-  await page.route('https://panther.place/**',route=>{
+  await page.route('https://panther.fourmajor.com/**',route=>{
     const pathname=new URL(route.request().url()).pathname;
-    if(pathname==='/config.js')return route.fulfill({contentType:'application/javascript',body:'window.PANTHER_CONFIG={apiUrl:"https://test.execute-api.us-west-2.amazonaws.com",clientId:"test",cognitoDomain:"https://test.amazoncognito.com",redirectUri:"https://panther.place/"};'});
+    if(pathname==='/config.js')return route.fulfill({contentType:'application/javascript',body:'window.PANTHER_CONFIG={apiUrl:"https://test.execute-api.us-west-2.amazonaws.com",clientId:"test",cognitoDomain:"https://test.amazoncognito.com",redirectUri:"https://panther.fourmajor.com/"};'});
     const file=pathname==='/vendor/model-viewer.min.js'?MODEL_VIEWER_BUNDLE_PATH:path.join(__dirname,'../../web/media-explorer',['/app.js','/styles.css','/ui-runtime.js','/ui-system.css'].includes(pathname)?pathname.slice(1):'index.html');
     return route.fulfill({body:fs.readFileSync(file),contentType:file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html',headers:{'content-security-policy':policy}});
   });
   await page.addInitScript(()=>sessionStorage.setItem('panther.tokens',JSON.stringify({id_token:'test.'+btoa(JSON.stringify({exp:Date.now()/1000+3600,'cognito:username':'synthetic'}))+'.test'})));
-  await page.goto('https://panther.place/games/test-game/characters/test-character?appearance=ordinary&selection=preview');
+  await page.goto('https://panther.fourmajor.com/games/test-game/characters/test-character?appearance=ordinary&selection=preview');
   const menu=page.locator('#model-version'),viewer=page.locator('#character-model');
   await expect(menu).toHaveValue('preview');await expect(page.locator('#appearance-status')).toContainText('unselected edition');
   await viewer.scrollIntoViewIfNeeded();await page.locator('#model-load').click();
@@ -98,17 +98,17 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
       json: new URL(route.request().url()).pathname === '/character-versions'
         ? appearanceHistory(portraitVersion,false)
         : { games:[{id:'test-game',name:'Test Game',purpose:'test'}], game:{id:'test-game',name:'Test Game',purpose:'test'}, players:[], memberships:[], characters:[], assets:[], cursor:null,...appearanceView(character,portraitVersion,false,new URL(route.request().url())) },
-      headers: {'access-control-allow-origin':'https://panther.place'},
+      headers: {'access-control-allow-origin':'https://panther.fourmajor.com'},
     }));
     await page.route('https://test.s3.amazonaws.com/portrait.svg?*', route => route.fulfill({ contentType:'image/svg+xml', body:'<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1536"><rect width="1024" height="1536" fill="tan"/></svg>' }));
-    await page.route('https://panther.place/**', route => {
+    await page.route('https://panther.fourmajor.com/**', route => {
       const pathname = new URL(route.request().url()).pathname;
-      if (pathname === '/config.js') return route.fulfill({contentType:'application/javascript',body:'window.PANTHER_CONFIG={apiUrl:"https://test.execute-api.us-west-2.amazonaws.com",clientId:"test",cognitoDomain:"https://test.amazoncognito.com",redirectUri:"https://panther.place/"};'});
+      if (pathname === '/config.js') return route.fulfill({contentType:'application/javascript',body:'window.PANTHER_CONFIG={apiUrl:"https://test.execute-api.us-west-2.amazonaws.com",clientId:"test",cognitoDomain:"https://test.amazoncognito.com",redirectUri:"https://panther.fourmajor.com/"};'});
       const file = pathname === '/vendor/model-viewer.min.js' ? MODEL_VIEWER_BUNDLE_PATH : path.join(__dirname, '../../web/media-explorer', ['/app.js','/styles.css','/ui-runtime.js','/ui-system.css'].includes(pathname) ? pathname.slice(1) : 'index.html');
       return route.fulfill({body:fs.readFileSync(file),contentType:file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html',headers:{'content-security-policy':policy}});
     });
     await page.addInitScript(() => sessionStorage.setItem('panther.tokens', JSON.stringify({id_token:'test.'+btoa(JSON.stringify({exp:Date.now()/1000+3600,'cognito:username':'test'}))+'.test'})));
-    await page.goto('https://panther.place/characters/test-game/test-character');
+    await page.goto('https://panther.fourmajor.com/characters/test-game/test-character');
     await expect(page.locator('#character-appearance-panel')).toBeHidden();await expect(page.locator('#character-assets')).toBeVisible();
     const portrait = page.locator('#character-portrait-only');
     await expect(portrait).toBeVisible();
@@ -156,23 +156,23 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
       json: new URL(route.request().url()).pathname === '/character-versions'
         ? appearanceHistory(version,true)
         : { games:[{id:'test-game',name:'Test Game',purpose:'test'}], game:{id:'test-game',name:'Test Game',purpose:'test'}, players:[], memberships:[], characters:[], assets:[], cursor:null,...appearanceView(character,version,true,new URL(route.request().url()),modelBytes.length) },
-      headers: { 'access-control-allow-origin': 'https://panther.place' },
+      headers: { 'access-control-allow-origin': 'https://panther.fourmajor.com' },
     }));
     await page.route('https://test.s3.amazonaws.com/model-*.glb', route => route.fulfill({
       status: broken ? 404 : 200, contentType: 'model/gltf-binary', body: broken ? Buffer.from('missing') : modelBytes,
-      headers: { 'access-control-allow-origin': 'https://panther.place' },
+      headers: { 'access-control-allow-origin': 'https://panther.fourmajor.com' },
     }));
     await page.route('https://test.s3.amazonaws.com/portrait.svg', route => route.fulfill({
       contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1536"><rect width="1024" height="1536" fill="tan"/></svg>',
     }));
-    await page.route('https://panther.place/**', route => {
+    await page.route('https://panther.fourmajor.com/**', route => {
       const pathname = new URL(route.request().url()).pathname;
-      if (pathname === '/config.js') return route.fulfill({ contentType: 'application/javascript', body: 'window.PANTHER_CONFIG={apiUrl:"https://test.execute-api.us-west-2.amazonaws.com",clientId:"test",cognitoDomain:"https://test.amazoncognito.com",redirectUri:"https://panther.place/"};' });
+      if (pathname === '/config.js') return route.fulfill({ contentType: 'application/javascript', body: 'window.PANTHER_CONFIG={apiUrl:"https://test.execute-api.us-west-2.amazonaws.com",clientId:"test",cognitoDomain:"https://test.amazoncognito.com",redirectUri:"https://panther.fourmajor.com/"};' });
       const file = pathname === '/vendor/model-viewer.min.js' ? MODEL_VIEWER_BUNDLE_PATH : path.join(__dirname, '../../web/media-explorer', ['/app.js', '/styles.css', '/ui-runtime.js', '/ui-system.css'].includes(pathname) ? pathname.slice(1) : 'index.html');
       return route.fulfill({ body: fs.readFileSync(file), contentType: file.endsWith('.js') ? 'application/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html', headers: { 'content-security-policy': policy } });
     });
     await page.addInitScript(() => sessionStorage.setItem('panther.tokens', JSON.stringify({ id_token: 'test.' + btoa(JSON.stringify({ exp: Date.now() / 1000 + 3600, 'cognito:username': 'test' })) + '.test' })));
-    await page.goto('https://panther.place/characters/test-game/test-character');
+    await page.goto('https://panther.fourmajor.com/characters/test-game/test-character');
     await expect(page.locator('#character-appearance-panel')).toBeVisible();
     await expect.poll(()=>page.evaluate(()=>Boolean(customElements.get("model-viewer")))).toBe(true);
     await expect.poll(()=>page.locator("#character-poster").evaluate(image=>image.naturalHeight)).toBeGreaterThan(0);
@@ -281,18 +281,18 @@ for (const width of [1280,390]) for (const reduced of [false,true]) {
       return route.fulfill({json:url.pathname==='/character-versions'?appearanceHistory(1,true):{
         games:[{id:'test-game',name:'Test Game',purpose:'test'}],game:{id:'test-game',name:'Test Game',purpose:'test'},
         players:[],memberships:[],characters:[],assets:[],cursor:null,
-        ...appearanceView(character,1,true,url,bytes.length)},headers:{'access-control-allow-origin':'https://panther.place'}});
+        ...appearanceView(character,1,true,url,bytes.length)},headers:{'access-control-allow-origin':'https://panther.fourmajor.com'}});
     });
-    await page.route('https://test.s3.amazonaws.com/model-*.glb',route=>route.fulfill({contentType:'model/gltf-binary',body:bytes,headers:{'access-control-allow-origin':'https://panther.place'}}));
+    await page.route('https://test.s3.amazonaws.com/model-*.glb',route=>route.fulfill({contentType:'model/gltf-binary',body:bytes,headers:{'access-control-allow-origin':'https://panther.fourmajor.com'}}));
     await page.route('https://test.s3.amazonaws.com/portrait.svg',route=>route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="40" height="60"><rect width="40" height="60" fill="tan"/></svg>'}));
-    await page.route('https://panther.place/**',route=>{
+    await page.route('https://panther.fourmajor.com/**',route=>{
       const pathname=new URL(route.request().url()).pathname;
-      if(pathname==='/config.js')return route.fulfill({contentType:'application/javascript',body:'window.PANTHER_CONFIG={apiUrl:"https://test.execute-api.us-west-2.amazonaws.com",clientId:"test",cognitoDomain:"https://test.amazoncognito.com",redirectUri:"https://panther.place/"};'});
+      if(pathname==='/config.js')return route.fulfill({contentType:'application/javascript',body:'window.PANTHER_CONFIG={apiUrl:"https://test.execute-api.us-west-2.amazonaws.com",clientId:"test",cognitoDomain:"https://test.amazoncognito.com",redirectUri:"https://panther.fourmajor.com/"};'});
       const file=pathname==='/vendor/model-viewer.min.js'?MODEL_VIEWER_BUNDLE_PATH:path.join(__dirname,'../../web/media-explorer',['/app.js','/styles.css','/ui-runtime.js','/ui-system.css'].includes(pathname)?pathname.slice(1):'index.html');
       return route.fulfill({body:fs.readFileSync(file),contentType:file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html',headers:{'content-security-policy':policy}});
     });
     await page.addInitScript(()=>sessionStorage.setItem('panther.tokens',JSON.stringify({id_token:'test.'+btoa(JSON.stringify({exp:Date.now()/1000+3600,'cognito:username':'synthetic'}))+'.test'})));
-    await page.goto('https://panther.place/characters/test-game/test-character');
+    await page.goto('https://panther.fourmajor.com/characters/test-game/test-character');
     await expect(page.locator('#character-appearance-panel')).toBeVisible();
     await page.locator('#character-model').scrollIntoViewIfNeeded();
     await page.locator('#model-load').click();

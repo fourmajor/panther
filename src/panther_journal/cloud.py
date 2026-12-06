@@ -24,7 +24,8 @@ from botocore import UNSIGNED
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-SITE = "https://panther.place"
+SITE = "https://panther.fourmajor.com"
+# Credential-store service name, not a URL. Kept so stored sessions survive the domain move.
 SERVICE = "panther.place/cli"
 ACCOUNT = "session"
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024
@@ -212,7 +213,7 @@ def login(username):
                 )
             else:
                 raise click.ClickException(
-                    "Finish account or MFA setup at https://panther.place, then sign in again."
+                    f"Finish account or MFA setup at {SITE}, then sign in again."
                 )
             result = client.respond_to_auth_challenge(
                 ClientId=config["clientId"],

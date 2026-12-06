@@ -51,9 +51,9 @@ Publish only the `.mp4`, the poster `.jpg`, and a small HTML watch page with
 `og:video`, `og:video:type` `video/mp4`, width and height, `og:image` set to
 the poster, and a `<video>` tag. Public URLs are:
 
-- `https://panther.place/videos/SLUG.mp4`
-- `https://panther.place/videos/SLUG.jpg`
-- `https://panther.place/videos/SLUG.html`
+- `https://panther.fourmajor.com/videos/SLUG.mp4`
+- `https://panther.fourmajor.com/videos/SLUG.jpg`
+- `https://panther.fourmajor.com/videos/SLUG.html`
 
 The destination is the `SiteBucket` of the `PantherMediaExplorer` stack, in
 front of the stack's CloudFront distribution (the same origin the site deploy
@@ -69,7 +69,7 @@ paths.
 ## 4. Verify from outside AWS
 
 Do not use a signed URL, an S3 website endpoint, or a path that only works
-inside AWS. Against the public `https://panther.place/videos/SLUG.mp4` URL:
+inside AWS. Against the public `https://panther.fourmajor.com/videos/SLUG.mp4` URL:
 
 - `HEAD` returns 200, `Content-Type: video/mp4`, `Content-Length`, and
   `Accept-Ranges: bytes`.
@@ -77,7 +77,7 @@ inside AWS. Against the public `https://panther.place/videos/SLUG.mp4` URL:
   (`ftyp`).
 
 ```sh
-tools/publish-video.sh verify https://panther.place/videos/SLUG.mp4
+tools/publish-video.sh verify https://panther.fourmajor.com/videos/SLUG.mp4
 ```
 
 ## One-shot publish and takedown

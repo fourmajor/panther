@@ -18,7 +18,8 @@ import { Construct } from "constructs";
 import { alertEmail, anomalyThreshold } from "./panther-cost-anomalies-stack";
 
 export interface PantherFoundationStackProps extends StackProps {
-  readonly applicationOrigin: string;
+  /** Browser origins allowed to read and upload private assets with signed requests. */
+  readonly applicationOrigins: string[];
   readonly budgetEmail?: string;
   readonly monthlyBudgetUsd: number;
   readonly firstSpendUsd?: number;
@@ -43,7 +44,7 @@ export class PantherFoundationStack extends Stack {
 
     const privateAssets = this.createAssetBucket(
       "PrivateAssets",
-      props.applicationOrigin,
+      props.applicationOrigins,
     );
     const publishedAssets = this.createAssetBucket("PublishedAssets");
     // Native CloudFormation configuration; no notification-management custom Lambda.
@@ -152,7 +153,7 @@ export class PantherFoundationStack extends Stack {
     });
   }
 
-  private createAssetBucket(id: string, applicationOrigin?: string): s3.Bucket {
+  private createAssetBucket(id: string, applicationOrigins?: string[]): s3.Bucket {
     return new s3.Bucket(this, id, {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
@@ -161,14 +162,14 @@ export class PantherFoundationStack extends Stack {
       objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
       removalPolicy: RemovalPolicy.RETAIN,
       autoDeleteObjects: false,
-      cors: applicationOrigin
+      cors: applicationOrigins?.length
         ? [
             {
               allowedHeaders: ["*"],
               // Signed browser uploads (including retained room audio) require a PUT preflight.
               // CORS does not grant write access; the signed request and conditional-write policy do.
               allowedMethods: [s3.HttpMethods.GET, s3.HttpMethods.HEAD, s3.HttpMethods.PUT],
-              allowedOrigins: [applicationOrigin],
+              allowedOrigins: applicationOrigins,
               exposedHeaders: ["ETag"],
               maxAge: Duration.hours(1).toSeconds(),
             },

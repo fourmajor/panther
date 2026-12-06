@@ -4371,6 +4371,12 @@ async function start() {
     document.documentElement.removeAttribute("data-booting");
     return;
   }
+  // The site answers on a retired domain only to forward visitors; keep the path.
+  const canonicalOrigin = new URL(config.redirectUri, location.href).origin;
+  if (!config.development && location.origin !== canonicalOrigin) {
+    location.replace(canonicalOrigin + location.pathname + location.search + location.hash);
+    return;
+  }
   try {
     const initial = document.getElementById("page-loading"); initial.hidden = false;
     showLoading(initial, "Restoring your Panther session…");

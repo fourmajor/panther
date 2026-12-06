@@ -61,7 +61,7 @@ def share_token(url):
     parts = parsed.path.strip("/").split("/")
     if (
         parsed.scheme != "https"
-        or parsed.netloc != "panther.place"
+        or parsed.netloc not in ("panther.fourmajor.com", "panther.place")
         or len(parts) not in (2, 3)
         or parts[0] != "s"
     ):

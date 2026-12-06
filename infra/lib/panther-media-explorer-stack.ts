@@ -59,8 +59,13 @@ export const MODEL_VIEWER_BUNDLE_PATH = path.join(
 export interface PantherMediaExplorerStackProps extends StackProps {
   readonly identities: DeploymentIdentities;
   readonly certificateArn: string;
+  /** Referenced only to keep its cross-region export alive for one release. */
+  readonly legacyCertificateArn: string;
   readonly cognitoDomainPrefix: string;
   readonly domainName: string;
+  /** Served by the same distribution only so it can redirect to domainName. */
+  readonly legacyDomainName: string;
+  /** Route 53 zone of the legacy domain. The primary domain's DNS is external. */
   readonly hostedZoneId: string;
 }
 
@@ -91,7 +96,7 @@ export class PantherMediaExplorerStack extends Stack {
     );
     const hostedZone = route53.HostedZone.fromHostedZoneAttributes(this, "HostedZone", {
       hostedZoneId: props.hostedZoneId,
-      zoneName: props.domainName,
+      zoneName: props.legacyDomainName,
     });
 
     Tags.of(this).add("Project", "Panther");
@@ -205,23 +210,24 @@ export class PantherMediaExplorerStack extends Stack {
           ttl: Duration.minutes(1),
         },
       ],
-      domainNames: [props.domainName],
+      domainNames: [props.domainName, props.legacyDomainName],
       minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
     });
     const siteUrl = `https://${props.domainName}`;
+    const legacySiteUrl = `https://${props.legacyDomainName}`;
 
     const distributionAlias = route53.RecordTarget.fromAlias(
       new route53Targets.CloudFrontTarget(distribution),
     );
     new route53.ARecord(this, "IPv4Alias", {
       zone: hostedZone,
-      recordName: props.domainName,
+      recordName: props.legacyDomainName,
       target: distributionAlias,
     });
     new route53.AaaaRecord(this, "IPv6Alias", {
       zone: hostedZone,
-      recordName: props.domainName,
+      recordName: props.legacyDomainName,
       target: distributionAlias,
     });
 
@@ -266,8 +272,9 @@ export class PantherMediaExplorerStack extends Stack {
       oAuth: {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.PROFILE, cognito.OAuthScope.EMAIL, cognito.OAuthScope.COGNITO_ADMIN],
-        callbackUrls: [`${siteUrl}/`],
-        logoutUrls: [`${siteUrl}/`],
+        // The legacy URLs stay until the domain cutover is verified.
+        callbackUrls: [`${siteUrl}/`, `${legacySiteUrl}/`],
+        logoutUrls: [`${siteUrl}/`, `${legacySiteUrl}/`],
       },
     });
 
@@ -693,6 +700,10 @@ export class PantherMediaExplorerStack extends Stack {
     });
     siteDeployment.node.addDependency(releaseFiles);
 
+    new CfnOutput(this, "LegacyCertificateArn", {
+      value: props.legacyCertificateArn,
+      description: "Previous certificate, referenced until its export can be removed",
+    });
     new CfnOutput(this, "MediaExplorerUrl", {
       value: siteUrl,
       description: "Password-protected Panther media explorer",
