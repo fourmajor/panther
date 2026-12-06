@@ -78,7 +78,8 @@ const foundation = new PantherFoundationStack(app, "PantherFoundation", {
     account,
     region,
   },
-  applicationOrigin: `https://${domainName}`,
+  // The upcoming primary domain is allowed ahead of the move, so one Foundation deploy covers both.
+  applicationOrigins: ["https://panther.fourmajor.com", `https://${domainName}`],
   budgetEmail,
   anomalyMonitorArn: costAnomalies.monitorArn,
   anomalyThresholdUsd,
