@@ -3,7 +3,7 @@
 Panther is a private workspace for tabletop roleplaying games: record sessions, edit characters,
 organize assets, and adapt game material into novel chapters and episodic videos.
 
-The app is available at [panther.place](https://panther.place). Game content and private account
+The app is available at [panther.fourmajor.com](https://panther.fourmajor.com). Game content and private account
 data stay outside this repository. The CLI uses the same Panther authentication as the website;
 normal game operations do not require AWS credentials.
 

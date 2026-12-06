@@ -26,7 +26,9 @@ const administratorEmail = app.node.tryGetContext("administratorEmail");
 const identityCenterInstanceArn = app.node.tryGetContext("identityCenterInstanceArn");
 const identityStoreId = app.node.tryGetContext("identityStoreId");
 const anomalyThresholdUsd = Number(app.node.tryGetContext("anomalyThresholdUsd") ?? 1);
-const domainName = app.node.tryGetContext("domainName") ?? "panther.place";
+const domainName = app.node.tryGetContext("domainName") ?? "panther.fourmajor.com";
+// The previous domain stays on the distribution and redirects until its registration lapses.
+const legacyDomainName = app.node.tryGetContext("legacyDomainName") ?? "panther.place";
 const mediaExplorerDomainPrefix =
   app.node.tryGetContext("mediaExplorerDomainPrefix") ?? "panther-media-fourmajor";
 
@@ -51,8 +53,11 @@ if (!/^[a-z0-9-]{1,63}$/.test(mediaExplorerDomainPrefix)) {
   );
 }
 
-if (domainName !== "panther.place") {
-  throw new Error("domainName must be panther.place unless the architecture decision changes");
+if (domainName !== "panther.fourmajor.com") {
+  throw new Error("domainName must be panther.fourmajor.com unless the architecture decision changes");
+}
+if (legacyDomainName !== "panther.place") {
+  throw new Error("legacyDomainName must be panther.place until the legacy redirect is retired");
 }
 
 const domain = new PantherDomainStack(app, "PantherDomain", {
@@ -63,6 +68,7 @@ const domain = new PantherDomainStack(app, "PantherDomain", {
   },
   crossRegionReferences: true,
   domainName,
+  legacyDomainName,
   terminationProtection: true,
   description: "Public DNS and global certificate foundation for the Panther web application",
 });
@@ -78,8 +84,7 @@ const foundation = new PantherFoundationStack(app, "PantherFoundation", {
     account,
     region,
   },
-  // The upcoming primary domain is allowed ahead of the move, so one Foundation deploy covers both.
-  applicationOrigins: ["https://panther.fourmajor.com", `https://${domainName}`],
+  applicationOrigins: [`https://${domainName}`, `https://${legacyDomainName}`],
   budgetEmail,
   anomalyMonitorArn: costAnomalies.monitorArn,
   anomalyThresholdUsd,
@@ -94,9 +99,11 @@ const mediaExplorer = new PantherMediaExplorerStack(app, "PantherMediaExplorer",
     region,
   },
   certificateArn: domain.certificate.certificateArn,
+  legacyCertificateArn: domain.legacyCertificate.certificateArn,
   cognitoDomainPrefix: mediaExplorerDomainPrefix,
   crossRegionReferences: true,
   domainName,
+  legacyDomainName,
   hostedZoneId: domain.hostedZone.hostedZoneId,
   terminationProtection: true,
   description: "Password-protected serverless browser for private Panther media",
