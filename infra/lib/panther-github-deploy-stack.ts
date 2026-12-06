@@ -1,4 +1,4 @@
-import { Duration, Stack, StackProps, Tags } from "aws-cdk-lib";
+import { Duration, RemovalPolicy, Stack, StackProps, Tags } from "aws-cdk-lib";
 import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
 
@@ -23,9 +23,12 @@ export class PantherGitHubDeployStack extends Stack {
 
     const provider = props.providerArn
       ? iam.OpenIdConnectProvider.fromOpenIdConnectProviderArn(this, "GitHub", props.providerArn)
+      // This provider is account-wide and also used by aws-org-infra. Keep it
+      // if the stack is deleted or the custom resource is replaced.
       : new iam.OpenIdConnectProvider(this, "GitHub", {
           url: "https://token.actions.githubusercontent.com",
           clientIds: ["sts.amazonaws.com"],
+          removalPolicy: RemovalPolicy.RETAIN,
         });
     const subject = `repo:${props.repository}:ref:refs/heads/main`;
     new iam.Role(this, "Deploy", {
