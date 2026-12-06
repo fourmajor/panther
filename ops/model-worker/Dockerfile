@@ -1,4 +1,4 @@
-FROM node:22-bookworm
+FROM node:25-bookworm
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 WORKDIR /opt/panther
 COPY infra/package.json infra/package-lock.json ./infra/
