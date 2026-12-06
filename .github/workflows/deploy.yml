@@ -31,7 +31,9 @@ jobs:
       - run: pytest -q tests/test_smoke.py
 
   deploy:
-    if: github.repository == 'fourmajor/panther'
+    # Skip when the merge commit message contains [skip deploy], so a change
+    # can land on main and then be applied stack-by-stack via stack-deploy.yml.
+    if: github.repository == 'fourmajor/panther' && !contains(github.event.head_commit.message, '[skip deploy]')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
