@@ -1,4 +1,4 @@
-"""Guards for exclusive stack-deploy.yml and the [skip deploy] hook on Deploy."""
+"""Guards for exclusive stack-deploy.yml and the [skip-panther-deploy] hook on Deploy."""
 
 import os
 import stat
@@ -65,8 +65,8 @@ def test_stack_deploy_workflow_is_dispatch_only_on_main_and_assumes_the_deploy_r
 
 def test_push_deploy_skips_when_the_commit_message_says_so():
     data = workflow("deploy.yml")
-    assert data["jobs"]["deploy"]["if"] and "[skip deploy]" in data["jobs"]["deploy"]["if"]
+    assert data["jobs"]["deploy"]["if"] and "[skip-panther-deploy]" in data["jobs"]["deploy"]["if"]
     # Smoke still runs; only the AWS deploy is skipped.
-    assert "[skip deploy]" not in str(data["jobs"]["smoke"].get("if", ""))
+    assert "[skip-panther-deploy]" not in str(data["jobs"]["smoke"].get("if", ""))
     # Push trigger is unchanged.
     assert data["triggers"] == {"push": {"branches": ["main"]}}

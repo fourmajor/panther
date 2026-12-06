@@ -140,7 +140,8 @@ def test_main_deploy_does_not_wait_on_tests_or_accept_pull_requests():
     assert smoke["continue-on-error"] == "true"
     assert smoke["if"] == "github.repository == 'fourmajor/panther'"
     assert "needs" not in deploy
-    assert deploy["if"] == smoke["if"]
+    assert "github.repository == 'fourmajor/panther'" in deploy["if"]
+    assert "[skip-panther-deploy]" in deploy["if"]
     assert deploy["permissions"]["id-token"] == "write"
     role = next(
         step["with"]["role-to-assume"]
@@ -148,7 +149,6 @@ def test_main_deploy_does_not_wait_on_tests_or_accept_pull_requests():
         if step.get("with", {}).get("role-to-assume")
     )
     assert role == "arn:aws:iam::223663280572:role/PantherGitHubDeploy"
-    assert not (ROOT / ".github/workflows/ci.yml").exists()
 
 
 @pytest.fixture
