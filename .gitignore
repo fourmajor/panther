@@ -14,9 +14,9 @@ dist/
 build/
 .env
 *.egg-info/
-infra/node_modules/
+infra/node_modules
 infra/dist/
 infra/cdk.out/
 infra/test-results/
 infra/playwright-report/
-web/ui/node_modules/
+web/ui/node_modules
