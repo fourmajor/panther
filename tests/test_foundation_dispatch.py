@@ -148,7 +148,7 @@ def test_foundation_workflow_is_dispatch_only_and_fails_fast_off_main():
     first = job["steps"][0]
     assert "refs/heads/main" in first["run"] and "exit 1" in first["run"]
     steps = [s.get("name", s.get("uses", "")) for s in job["steps"]]
-    assert steps.index(first["name"]) < steps.index("aws-actions/configure-aws-credentials@v4")
+    assert steps.index(first["name"]) < steps.index("aws-actions/configure-aws-credentials@v6")
     text = (ROOT / ".github/workflows/foundation-deploy.yml").read_text()
     assert "--exclusively --require-approval never" in text and "foundation-diff-guard.py" in text
     assert text.index("foundation-diff-guard.py") < text.index("cdk deploy PantherFoundation")
