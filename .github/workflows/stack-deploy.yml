@@ -1,0 +1,102 @@
+name: Deploy Stack
+
+# Manual exclusive deploy of one stack. Same concurrency group as Deploy and
+# Deploy Foundation, so they never overlap. Run from main with:
+#   gh workflow run stack-deploy.yml --ref main -f stack=PantherGitHubDeploy
+#   gh workflow run stack-deploy.yml --ref main -f mode=auth_only
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: deploy one stack, or only assume the deploy role and describe the GitHub OIDC provider
+        type: choice
+        options:
+          - deploy
+          - auth_only
+        default: deploy
+      stack:
+        description: Stack to deploy exclusively (ignored when mode is auth_only)
+        type: choice
+        options:
+          - PantherGitHubDeploy
+          - PantherMediaExplorer
+          - PantherWatchdog
+          - PantherDomain
+          - PantherCostAnomalies
+        default: PantherGitHubDeploy
+
+concurrency:
+  group: panther-main-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  stack:
+    if: github.repository == 'fourmajor/panther'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Only run from main
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" != workflow_dispatch || "$REF" != refs/heads/main ]]; then
+            echo "::error::Stack deploys run only by manual dispatch on refs/heads/main (got ${EVENT} on ${REF})."
+            exit 1
+          fi
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15"
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: infra
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::223663280572:role/PantherGitHubDeploy
+          aws-region: us-west-2
+          role-duration-seconds: 7200
+      - name: Confirm assumed role
+        run: |
+          aws sts get-caller-identity
+          echo "OIDC assume of PantherGitHubDeploy succeeded"
+      - name: Describe the account GitHub OIDC provider
+        run: |
+          aws iam get-open-id-connect-provider \
+            --open-id-connect-provider-arn arn:aws:iam::223663280572:oidc-provider/token.actions.githubusercontent.com \
+            --query '{Url:Url,ClientIDList:ClientIDList}' --output json
+      - name: Write identities outside the checkout
+        if: inputs.mode == 'deploy'
+        env:
+          PANTHER_IDENTITIES: ${{ secrets.PANTHER_IDENTITIES }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys
+          raw = os.environ.get("PANTHER_IDENTITIES", "")
+          if not raw.strip():
+              sys.exit("Set the PANTHER_IDENTITIES secret to the private identities JSON.")
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "panther-identities.json"
+          path.write_text(raw)
+          path.chmod(0o600)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write(f"PANTHER_IDENTITIES_FILE={path}\n")
+          PY
+      - name: Deploy the selected stack exclusively
+        if: inputs.mode == 'deploy'
+        env:
+          PANTHER_AWS_ACCOUNT_ID: "223663280572"
+          STACK: ${{ inputs.stack }}
+        run: bash ops/stack-deploy.sh "$STACK"

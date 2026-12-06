@@ -1,0 +1,77 @@
+# Version updates for runtime and toolchain dependencies.
+# There is no auto-merge. Every Dependabot PR needs review and local tests
+# (and `cdk diff` for npm/CDK bumps) before merge, because merging to main
+# deploys. The aws-cdk group especially is never auto-merged: treat those
+# PRs like #277 (IAM, OIDC and CDK-vended handler changes need a staged
+# review, not a routine bump).
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: deps
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: npm
+    directories:
+      - "/infra"
+      - "/web/ui"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: deps
+    groups:
+      # Keep CDK bumps in one PR, and never auto-merge that group (see #277).
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "constructs"
+      npm-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+        exclude-patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "constructs"
+
+  - package-ecosystem: pip
+    directories:
+      - "/"
+      - "/ops/audio"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: deps
+    groups:
+      pip-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: docker
+    directories:
+      - "/"
+      - "/ops/audio"
+      - "/ops/runner"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: deps
+
+  - package-ecosystem: docker
+    directory: "/ops/model-worker"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: deps
+    # Decline odd (non-LTS) Node.js major tags if Dependabot opens them;
+    # Docker ignore version ranges are not accepted for this image.

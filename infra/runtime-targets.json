@@ -1,0 +1,5 @@
+{
+  "$comment": "Newest AWS Lambda managed runtimes Panther's own functions use. CDK-vended functions follow aws-cdk-lib. The Node major here must match the repo-root .nvmrc.",
+  "nodejs": "nodejs26.x",
+  "python": "python3.15"
+}
