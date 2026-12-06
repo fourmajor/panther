@@ -73,7 +73,5 @@ updates:
       interval: weekly
     commit-message:
       prefix: deps
-    # Stay on even (LTS) Node.js majors for the official node image.
-    ignore:
-      - dependency-name: "node"
-        versions: ["27.*", "29.*"]
+    # Decline odd (non-LTS) Node.js major tags if Dependabot opens them;
+    # Docker ignore version ranges are not accepted for this image.
