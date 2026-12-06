@@ -1,0 +1,59 @@
+# Based on fourmajor/aws-org-infra docs/dependabot-template.yml.
+# Dependabot PRs get no CI in this repo (Deploy runs only on push to main) and
+# merging one deploys it. Review and test each PR locally before merging.
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: daily
+    commit-message:
+      prefix: deps
+
+  - package-ecosystem: npm
+    directory: "/infra"
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: deps
+    groups:
+      aws-cdk:
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "constructs"
+      aws-sdk:
+        patterns:
+          - "@aws-sdk/*"
+
+  - package-ecosystem: pip
+    directories:
+      - "/"
+      - "/ops/audio"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: deps
+
+  - package-ecosystem: docker
+    directories:
+      - "/"
+      - "/ops/audio"
+      - "/ops/runner"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: deps
+
+  - package-ecosystem: docker
+    directory: "/ops/model-worker"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: deps
+    # Stay on even (LTS) Node.js majors for the official node image.
+    ignore:
+      - dependency-name: "node"
+        versions: ["27.*", "29.*"]
