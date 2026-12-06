@@ -38,17 +38,6 @@ class Ssm:
         self.puts.append(kwargs["Name"])
 
 
-class Secrets:
-    def __init__(self, payload=None):
-        self.payload = payload
-
-    def get_secret_value(self, SecretId):
-        if self.payload is None:
-            raise client_error("ResourceNotFoundException")
-        assert SecretId in {viewer.LEGACY_SECRET_NAME, grafana_key.LEGACY_SECRET_NAME}
-        return {"SecretString": json.dumps(self.payload)}
-
-
 class Cognito:
     def __init__(self, exists=False):
         self.exists = exists
@@ -94,28 +83,17 @@ def test_viewer_uses_the_stored_parameter_and_returns_none_of_it():
     cognito = Cognito()
     ssm = Ssm({viewer.PARAMETER_NAME: json.dumps({"username": viewer.USERNAME, "password": PASSWORD})})
     result = viewer.ensure_viewer({"RequestType": "Create", "ResourceProperties": VIEWER_PROPS},
-                                  cognito=cognito, ssm=ssm, secrets_client=Secrets())
+                                  cognito=cognito, ssm=ssm)
     assert result == {"PhysicalResourceId": "us-west-2_Example:penelope-viewer"}
     assert PASSWORD not in json.dumps(result)
     assert cognito.created and cognito.permanent is True and cognito.password == PASSWORD
     assert ssm.puts == []
 
 
-def test_viewer_moves_the_retired_secret_so_the_password_is_unchanged():
-    cognito = Cognito(exists=True)
-    ssm = Ssm()
-    viewer.ensure_viewer({"RequestType": "Update", "ResourceProperties": VIEWER_PROPS}, cognito=cognito, ssm=ssm,
-                         secrets_client=Secrets({"username": viewer.USERNAME, "password": PASSWORD}))
-    assert ssm.puts == [viewer.PARAMETER_NAME]
-    assert json.loads(ssm.values[viewer.PARAMETER_NAME]) == {"username": viewer.USERNAME, "password": PASSWORD}
-    assert cognito.password == PASSWORD and cognito.created is False
-
-
 def test_viewer_generates_a_policy_compliant_password_on_a_fresh_account():
     cognito = Cognito()
     ssm = Ssm()
-    viewer.ensure_viewer({"RequestType": "Create", "ResourceProperties": VIEWER_PROPS}, cognito=cognito, ssm=ssm,
-                         secrets_client=Secrets())
+    viewer.ensure_viewer({"RequestType": "Create", "ResourceProperties": VIEWER_PROPS}, cognito=cognito, ssm=ssm)
     stored = json.loads(ssm.values[viewer.PARAMETER_NAME])
     assert viewer._acceptable(stored["password"]) and cognito.password == stored["password"]
 
@@ -135,23 +113,18 @@ def test_viewer_refuses_any_other_account_or_location():
 GRAFANA_EVENT = {"ResourceProperties": {"UserName": grafana_key.USER_NAME, "ParameterName": grafana_key.PARAMETER_NAME}}
 
 
-def test_grafana_key_moves_the_retired_secret_without_a_new_key():
-    iam, ssm = Iam(), Ssm()
+def test_grafana_key_keeps_a_stored_key_without_creating_another():
     stored = {"accessKeyId": "AKIAEXISTING", "secretAccessKey": "existing-secret-not-real"}
+    iam, ssm = Iam(), Ssm({grafana_key.PARAMETER_NAME: json.dumps(stored)})
     result = grafana_key.ensure_grafana_key({"RequestType": "Update", "PhysicalResourceId": "old-arn", **GRAFANA_EVENT},
-                                            iam=iam, ssm=ssm, secrets_client=Secrets(stored))
+                                            iam=iam, ssm=ssm)
     assert result == {"PhysicalResourceId": "old-arn", "Data": {"ParameterName": grafana_key.PARAMETER_NAME}}
-    assert json.loads(ssm.values[grafana_key.PARAMETER_NAME]) == stored and iam.created == 0
-    assert "existing-secret-not-real" not in json.dumps(result)
-    again = grafana_key.ensure_grafana_key({"RequestType": "Update", "PhysicalResourceId": "old-arn", **GRAFANA_EVENT},
-                                           iam=iam, ssm=ssm, secrets_client=Secrets())
-    assert again == result and iam.created == 0 and ssm.puts == [grafana_key.PARAMETER_NAME]
+    assert iam.created == 0 and ssm.puts == [] and "existing-secret-not-real" not in json.dumps(result)
 
 
-def test_grafana_key_is_created_only_when_no_location_holds_one():
+def test_grafana_key_is_created_only_when_none_is_stored():
     iam, ssm = Iam(), Ssm()
-    created = grafana_key.ensure_grafana_key({"RequestType": "Create", **GRAFANA_EVENT}, iam=iam, ssm=ssm,
-                                             secrets_client=Secrets())
+    created = grafana_key.ensure_grafana_key({"RequestType": "Create", **GRAFANA_EVENT}, iam=iam, ssm=ssm)
     assert iam.created == 1 and "example-secret-not-real" not in json.dumps(created)
     assert json.loads(ssm.values[grafana_key.PARAMETER_NAME])["accessKeyId"] == "AKIAEXAMPLE"
 
@@ -164,6 +137,5 @@ def test_grafana_key_deletes_an_unstored_key_and_hides_the_failure():
             raise RuntimeError("store failed")
 
     with pytest.raises(RuntimeError, match="Could not store the Grafana credential"):
-        grafana_key.ensure_grafana_key({"RequestType": "Create", **GRAFANA_EVENT}, iam=iam, ssm=Broken(),
-                                       secrets_client=Secrets())
+        grafana_key.ensure_grafana_key({"RequestType": "Create", **GRAFANA_EVENT}, iam=iam, ssm=Broken())
     assert iam.deleted == (grafana_key.USER_NAME, "AKIAEXAMPLE")
