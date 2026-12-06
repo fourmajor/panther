@@ -1,0 +1,39 @@
+Stack PantherFoundation (aws://ACCOUNT/us-west-2)
+Resources
+[-] AWS::Budgets::Budget MonthlyCostBudget MonthlyCostBudget destroy
+[-] AWS::Budgets::Budget ForecastCostBudget ForecastCostBudget destroy
+[~] AWS::S3::Bucket PrivateAssets PrivateAssetsD1F97283
+ ├─ [~] CorsConfiguration
+ │   └─ [~] .CorsRules:
+ │       └─ @@ -9,6 +9,7 @@
+ │          [ ]   "PUT"
+ │          [ ] ],
+ │          [ ] "AllowedOrigins": [
+ │          [+]   "https://panther.fourmajor.com",
+ │          [ ]   "https://panther.place"
+ │          [ ] ],
+ │          [ ] "ExposedHeaders": [
+ └─ [~] LifecycleConfiguration
+     └─ [~] .Rules:
+         └─ @@ -5,5 +5,12 @@
+            [ ]     },
+            [ ]     "Id": "AbortIncompleteMultipartUploads",
+            [ ]     "Status": "Enabled"
+            [+]   },
+            [+]   {
+            [+]     "Id": "ExpireNoncurrentVersions",
+            [+]     "NoncurrentVersionExpiration": {
+            [+]       "NoncurrentDays": 30
+            [+]     },
+            [+]     "Status": "Enabled"
+            [ ]   }
+            [ ] ]
+
+Outputs
+[-] Output ActualCostBudgetName: {"Value":{"Ref":"MonthlyCostBudget"}}
+[-] Output ForecastCostBudgetName: {"Value":{"Ref":"ForecastCostBudget"}}
+
+
+
+✨  Number of stacks with differences: 1
+
