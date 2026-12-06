@@ -10,6 +10,7 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 /** Versioned private appearance metadata, never an inference service or idle worker. */
 export class CharacterAppearances extends Construct {
@@ -32,7 +33,7 @@ export class CharacterAppearances extends Construct {
   }) {
     super(scope,id);
     const fn = new lambda.Function(this,"Api",{
-      runtime:lambda.Runtime.PYTHON_3_13, architecture:lambda.Architecture.ARM_64,
+      runtime:PYTHON_RUNTIME, architecture:lambda.Architecture.ARM_64,
       handler:"character_appearances.handler", memorySize:256, timeout:Duration.seconds(30),
       code:lambda.Code.fromAsset(path.join(__dirname,"../../lambda/media-api"),{exclude:["**/__pycache__/**","**/*.pyc"]}),
       logGroup:new logs.LogGroup(this,"Logs",{retention:logs.RetentionDays.ONE_WEEK}),

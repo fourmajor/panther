@@ -11,6 +11,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as secrets from "aws-cdk-lib/aws-secretsmanager";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 /** Optional, explicitly configured API transcription; the long-lived key stays server-side; browsers receive bounded ephemeral credentials. */
 export class BrowserRecordings extends Construct {
@@ -34,7 +35,7 @@ export class BrowserRecordings extends Construct {
       PLAYBACK_TABLE:props.playbackTable.tableName,BROWSER_TRANSCRIPTION_TABLE:table.tableName,
       OPENAI_TRANSCRIPTION_SECRET_ARN:props.secretArn || "",BROWSER_TRANSCRIPTION_QUEUE:queue.queueUrl};
     const create=(name:string,handler:string,timeout:number,memorySize:number)=>new lambda.Function(this,name,{
-      runtime:lambda.Runtime.PYTHON_3_13,architecture:lambda.Architecture.ARM_64,handler,code,environment,memorySize,
+      runtime:PYTHON_RUNTIME,architecture:lambda.Architecture.ARM_64,handler,code,environment,memorySize,
       timeout:Duration.seconds(timeout),logGroup:new logs.LogGroup(this,name+"Logs",{retention:logs.RetentionDays.ONE_WEEK}),
     });
     const broker=create("Api","browser_transcription.handler",60,256);

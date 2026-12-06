@@ -6,6 +6,7 @@ import * as cr from "aws-cdk-lib/custom-resources";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 /** Synthetic catalog reader. Not a person, publisher, worker, or migration admin. */
 export const VIEWER_USERNAME = "penelope-viewer";
@@ -75,7 +76,7 @@ export class ReadOnlyAccess extends Construct {
       exclude: ["**/__pycache__/**", "**/*.pyc"],
     });
     const viewerFn = new lambda.Function(this, "Viewer", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "viewer.handler",
       code,
@@ -121,7 +122,7 @@ export class ReadOnlyAccess extends Construct {
     grafanaUser.applyRemovalPolicy(RemovalPolicy.RETAIN);
     for (const statement of grafanaPolicyStatements()) grafanaUser.addToPolicy(new iam.PolicyStatement(statement));
     const grafanaFn = new lambda.Function(this, "GrafanaKey", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "grafana_key.handler",
       code,

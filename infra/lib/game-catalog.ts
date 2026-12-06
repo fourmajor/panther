@@ -10,6 +10,7 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import { CharacterAppearances } from "./character-appearances";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 export class GameCatalog extends Construct {
   readonly table: dynamodb.Table;
@@ -25,7 +26,7 @@ export class GameCatalog extends Construct {
       removalPolicy: RemovalPolicy.RETAIN,
     });
     const fn = new lambda.Function(this, "Api", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "catalog.handler", memorySize: 256, timeout: Duration.seconds(30),
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
         exclude: ["**/__pycache__/**", "**/*.pyc"],

@@ -14,6 +14,7 @@ import * as integrations from "aws-cdk-lib/aws-apigatewayv2-integrations";
 import { Construct } from "constructs";
 import {assetCatalogPartitions} from "./asset-catalog-contract";
 import { opsAlertsTopic } from "./ops-alerts";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 export class AssetBrowseIndex extends Construct {
   readonly table: dynamodb.Table;
@@ -51,7 +52,7 @@ export class AssetBrowseIndex extends Construct {
     });
     const create = (name: string, handler: string) => {
       const fn = new lambda.Function(this, name, {
-        runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+        runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
         handler, timeout: Duration.seconds(25), memorySize: 512,
         code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
           exclude: ["**/__pycache__/**", "**/*.pyc"],
