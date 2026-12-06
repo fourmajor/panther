@@ -15,8 +15,10 @@ function synthesize() {
     identities: loadIdentities("000000000000"),
     env: { account: "000000000000", region: "us-west-2" },
     certificateArn: "arn:aws:acm:us-east-1:000000000000:certificate/00000000-0000-0000-0000-000000000000",
+    legacyCertificateArn: "arn:aws:acm:us-east-1:000000000000:certificate/00000000-0000-0000-0000-000000000000",
     cognitoDomainPrefix: "example-prefix",
-    domainName: "panther.place",
+    domainName: "panther.fourmajor.com",
+    legacyDomainName: "panther.place",
     hostedZoneId: "Z0000000000000000000",
   });
   const nested = stack.node.findAll().filter((node): node is NestedStack => node instanceof NestedStack);
