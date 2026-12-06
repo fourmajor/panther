@@ -35,7 +35,7 @@ export class WorkflowWorkshop extends Construct {
       WORKSHOP_SOURCES:JSON.stringify(Object.fromEntries(Object.entries(props.tables).map(([kind,table])=>[kind,{name:table.tableName,arn:table.tableArn}]))),
       WORKSHOP_PLAN:fs.readFileSync(path.join(__dirname,"../../../src/panther_journal/editorial-plan.json"),"utf8")};
     const code=lambda.Code.fromAsset(path.join(__dirname,"../../lambda/media-api"),{exclude:["**/__pycache__/**","**/*.pyc"]});
-    const create=(name:string,handler:string)=>new lambda.Function(this,name,{runtime:lambda.Runtime.PYTHON_3_13,architecture:lambda.Architecture.ARM_64,code,handler,environment,timeout:Duration.seconds(60),memorySize:256,logGroup:new logs.LogGroup(this,name+"Logs",{retention:logs.RetentionDays.ONE_MONTH})});
+    const create=(name:string,handler:string)=>new lambda.Function(this,name,{runtime:lambda.Runtime.PYTHON_3_13,architecture:lambda.Architecture.ARM_64,code,handler,environment,timeout:Duration.seconds(60),memorySize:256,logGroup:new logs.LogGroup(this,name+"Logs",{retention:logs.RetentionDays.ONE_WEEK})});
     const reader=this.reader=create("Reader","workflow_workshop.handler");
     reader.addEnvironment("ASSET_BROWSE_TABLE", props.browseTable.tableName);
     props.browseTable.grant(reader, "dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem");

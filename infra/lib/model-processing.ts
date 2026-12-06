@@ -32,7 +32,7 @@ export class ModelProcessing extends Construct {
       removalPolicy: RemovalPolicy.RETAIN,
     });
     const logGroup = new logs.LogGroup(this, "Logs", {
-      retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.DESTROY,
+      retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
     });
     const code = lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
       exclude: ["**/__pycache__/**", "**/*.pyc"],

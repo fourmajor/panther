@@ -35,7 +35,7 @@ export class CharacterAppearances extends Construct {
       runtime:lambda.Runtime.PYTHON_3_13, architecture:lambda.Architecture.ARM_64,
       handler:"character_appearances.handler", memorySize:256, timeout:Duration.seconds(30),
       code:lambda.Code.fromAsset(path.join(__dirname,"../../lambda/media-api"),{exclude:["**/__pycache__/**","**/*.pyc"]}),
-      logGroup:new logs.LogGroup(this,"Logs",{retention:logs.RetentionDays.ONE_MONTH}),
+      logGroup:new logs.LogGroup(this,"Logs",{retention:logs.RetentionDays.ONE_WEEK}),
       environment:{ASSET_BUCKET_NAME:props.bucket.bucketName, ASSET_BROWSE_TABLE:props.browseTable.tableName,
         CATALOG_TABLE:props.catalogTable.tableName, MODEL_PUBLISHERS:props.accessEnvironment.MODEL_PUBLISHERS,
         ASSET_MIGRATORS:props.accessEnvironment.ASSET_MIGRATORS},

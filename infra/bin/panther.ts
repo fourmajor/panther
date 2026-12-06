@@ -13,6 +13,10 @@ import { PantherWatchdogStack } from "../lib/panther-watchdog-stack";
 
 const app = new cdk.App();
 
+// Every stack holds retained or hard-to-recreate resources (data tables, the user pool, DNS,
+// deploy and identity roles). Termination protection is free and applies without touching
+// any resource; deleting a stack requires switching it off first.
+
 const region =
   app.node.tryGetContext("region") ?? process.env.PANTHER_AWS_REGION ?? "us-west-2";
 const account =
@@ -41,6 +45,7 @@ if (app.node.tryGetContext("machineAccess") === "true") {
   new PantherMachineAccessStack(app, "PantherMachineAccess", {
     env: { account, region },
     configuration: loadMachineAccess(process.env.PANTHER_MACHINE_ACCESS_FILE, account),
+    terminationProtection: true,
     description: "Certificate-backed unattended laptop AWS administration",
   });
 } else if (process.env.PANTHER_MACHINE_ACCESS_FILE) {
@@ -78,6 +83,7 @@ const domain = new PantherDomainStack(app, "PantherDomain", {
 
 const costAnomalies = new PantherCostAnomaliesStack(app, "PantherCostAnomalies", {
   env: { account, region }, budgetEmail, anomalyThresholdUsd,
+  terminationProtection: true,
   description: "Account-wide service cost anomaly monitoring and daily fallback alerts",
 });
 
@@ -94,6 +100,7 @@ const foundation = new PantherFoundationStack(app, "PantherFoundation", {
   forecastBudgetPercentages: percentages("forecastBudgetPercentages"),
   anomalyMonitorArn: costAnomalies.monitorArn,
   anomalyThresholdUsd,
+  terminationProtection: true,
   description: "Near-zero-idle foundation for Panther application and game assets",
 });
 
@@ -110,6 +117,7 @@ const mediaExplorer = new PantherMediaExplorerStack(app, "PantherMediaExplorer",
   domainName,
   legacyDomainName,
   hostedZoneId: domain.hostedZone.hostedZoneId,
+  terminationProtection: true,
   description: "Password-protected serverless browser for private Panther media",
 });
 mediaExplorer.addStackDependency(foundation);
@@ -128,6 +136,7 @@ if (accessContext.some(Boolean) && !accessContext.every(Boolean)) {
 
 new PantherWatchdogStack(app, "PantherWatchdog", {
   env: { account, region },
+  terminationProtection: true,
   description: "Read-only IAM identity for unattended Panther pipeline watchdog checks",
 });
 
@@ -139,6 +148,7 @@ new PantherGitHubDeployStack(app, "PantherGitHubDeploy", {
     typeof configuredProvider === "string" && configuredProvider.includes(":oidc-provider/")
       ? configuredProvider
       : undefined,
+  terminationProtection: true,
   description: "GitHub Actions OIDC deploy role for fourmajor/panther main",
 });
 
@@ -151,6 +161,7 @@ if (administratorEmail && identityCenterInstanceArn && identityStoreId) {
     administratorEmail,
     identityCenterInstanceArn,
     identityStoreId,
+    terminationProtection: true,
     description: "Short-lived administrative and asset-upload access for Panther",
   });
 }

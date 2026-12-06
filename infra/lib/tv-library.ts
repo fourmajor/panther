@@ -17,7 +17,7 @@ export class TVLibrary extends Construct {
       handler:"tv_library.handler",code:lambda.Code.fromAsset(path.join(__dirname,"../../lambda/media-api"),{exclude:["**/__pycache__/**","**/*.pyc"]}),
       environment:{ASSET_BUCKET_NAME:props.bucket.bucketName,ASSET_BROWSE_TABLE:props.browseTable.tableName,
         CATALOG_TABLE:props.catalogTable.tableName,MODEL_PUBLISHERS:props.publishers},memorySize:256,timeout:Duration.seconds(30),
-      logGroup:new logs.LogGroup(this,"Logs",{retention:logs.RetentionDays.ONE_MONTH})});
+      logGroup:new logs.LogGroup(this,"Logs",{retention:logs.RetentionDays.ONE_WEEK})});
     props.browseTable.grant(fn,"dynamodb:GetItem","dynamodb:Query","dynamodb:BatchGetItem");
     fn.addToRolePolicy(new iam.PolicyStatement({actions:["dynamodb:GetItem"],resources:[props.catalogTable.tableArn],
       conditions:{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["GAMES"]}}}));

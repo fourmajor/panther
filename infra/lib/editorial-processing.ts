@@ -44,7 +44,7 @@ export class EditorialProcessing extends Construct {
       runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
       handler: "editorial_jobs.handler", code, environment,
       memorySize: 256, timeout: Duration.seconds(60),
-      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_WEEK }),
     });
     table.grantReadWriteData(fn);
     table.grant(fn,"dynamodb:ConditionCheckItem");
@@ -115,7 +115,7 @@ export class EditorialProcessing extends Construct {
       runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
       handler: "editorial_jobs.stream", code, memorySize: 128, timeout: Duration.seconds(30),
       environment: { ...environment, STATE_MACHINE_ARN: machine.stateMachineArn },
-      logGroup: new logs.LogGroup(this, "TriggerLogs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "TriggerLogs", { retention: logs.RetentionDays.ONE_WEEK }),
     });
     table.grantReadData(trigger);
     machine.grantStartExecution(trigger);
@@ -137,7 +137,7 @@ export class EditorialProcessing extends Construct {
       runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
       handler: "novel.handler", code, environment:{...environment, ASSET_BROWSE_TABLE: props.browseTable.tableName},
       memorySize: 256, timeout: Duration.seconds(30),
-      logGroup: new logs.LogGroup(this, "NovelReaderLogs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "NovelReaderLogs", { retention: logs.RetentionDays.ONE_WEEK }),
     });
     table.grantReadData(reader);
     props.browseTable.grant(reader, "dynamodb:Query", "dynamodb:GetItem", "dynamodb:BatchGetItem");
@@ -151,7 +151,7 @@ export class EditorialProcessing extends Construct {
       handler: "manual_chapters.handler", code, environment: {...environment,
         ASSET_BROWSE_TABLE: props.browseTable.tableName, CATALOG_TABLE: props.catalogTable.tableName},
       memorySize: 256, timeout: Duration.seconds(30),
-      logGroup: new logs.LogGroup(this, "ChapterWriterLogs", {retention: logs.RetentionDays.ONE_MONTH}),
+      logGroup: new logs.LogGroup(this, "ChapterWriterLogs", {retention: logs.RetentionDays.ONE_WEEK}),
     });
     props.browseTable.grant(chapterWriter, "dynamodb:GetItem", "dynamodb:BatchGetItem");
     chapterWriter.addToRolePolicy(new iam.PolicyStatement({actions:["dynamodb:PutItem"],resources:[props.browseTable.tableArn],
@@ -170,7 +170,7 @@ export class EditorialProcessing extends Construct {
       handler: "novel_library.handler", code,
       environment: {...environment, ASSET_BROWSE_TABLE: props.browseTable.tableName,
         CATALOG_TABLE: props.catalogTable.tableName}, memorySize: 256, timeout: Duration.seconds(30),
-      logGroup: new logs.LogGroup(this, "NovelLibraryLogs", {retention: logs.RetentionDays.ONE_MONTH}),
+      logGroup: new logs.LogGroup(this, "NovelLibraryLogs", {retention: logs.RetentionDays.ONE_WEEK}),
     });
     table.grantReadData(library);
     props.browseTable.grant(library, "dynamodb:GetItem", "dynamodb:Query", "dynamodb:BatchGetItem");
@@ -191,7 +191,7 @@ export class EditorialProcessing extends Construct {
       handler: "user_metadata.handler", code, environment: {...environment,
         ASSET_BROWSE_TABLE: props.browseTable.tableName, CATALOG_TABLE: props.catalogTable.tableName},
       memorySize: 256, timeout: Duration.seconds(30),
-      logGroup: new logs.LogGroup(this, "UserMetadataLogs", {retention: logs.RetentionDays.ONE_MONTH}),
+      logGroup: new logs.LogGroup(this, "UserMetadataLogs", {retention: logs.RetentionDays.ONE_WEEK}),
     });
     metadata.addToRolePolicy(new iam.PolicyStatement({actions:["dynamodb:GetItem"],resources:[props.catalogTable.tableArn],
       conditions:{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["GAMES"]}}}));
@@ -222,7 +222,7 @@ export class EditorialProcessing extends Construct {
         MODEL_PUBLISHERS: props.accessEnvironment.MODEL_PUBLISHERS,
         MODEL_WORKERS: props.accessEnvironment.MODEL_WORKERS, MOVIE_REVIEW_TABLE: reviews.tableName },
       memorySize: 256, timeout: Duration.seconds(30),
-      logGroup: new logs.LogGroup(this, "MovieReviewLogs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "MovieReviewLogs", { retention: logs.RetentionDays.ONE_WEEK }),
     });
     movieReview.addToRolePolicy(new iam.PolicyStatement({
       actions: ["dynamodb:GetItem", "dynamodb:PutItem"], resources: [reviews.tableArn],
