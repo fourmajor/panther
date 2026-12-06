@@ -88,9 +88,9 @@ format. Never use an old whole-stack template or pre-cutover handler as a recove
 not a person and it is not added to the private identity file. Its username is appended
 only to `CATALOG_READERS`. It is not a publisher, worker, or migration admin, so the app
 does not treat it as an editor. There is no narrower Cognito group: browser recording is
-also allowed for every catalog reader. The permanent password is generated in Secrets
-Manager (`panther/viewer-credentials`) and set with `AdminSetUserPassword` so the first
-sign-in does not demand a change. The value is not an output, a log line, or a parameter.
+also allowed for every catalog reader. The permanent password is kept in the SecureString
+parameter `/panther/viewer-credentials` (AWS-managed `aws/ssm` key) and set with
+`AdminSetUserPassword` so the first sign-in does not demand a change. The value is not an output, a log line, or a parameter.
 Do not extend this exception to any other account.
 
 ## Self-service web controls

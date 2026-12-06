@@ -9,7 +9,7 @@ import time
 import click
 import requests
 
-from panther_journal import cloud, recording as audio, recording_playback
+from panther_journal import cloud, recording as audio, recording_playback, worker_backoff
 from panther_journal.browser_recording import verified
 from panther_journal.audio_storage import lock
 from panther_journal.model_workflow import download
@@ -133,6 +133,10 @@ def worker(work_dir, once):
     for name in ("ffmpeg", "ffprobe"):
         audio.executable(name)
     with lock(root, "worker.lock"):
+        if once and not worker_backoff.due(root):
+            # Idle backoff across one-shot timer ticks; any claimed job resets it.
+            return
+        idle = 0
         while True:
             try:
                 config = cloud.configuration()
@@ -152,6 +156,8 @@ def worker(work_dir, once):
                 result = process(config, claimed, root)
                 click.echo(json.dumps({"jobId": result["jobId"], "status": result["status"]}))
             if once:
+                worker_backoff.record(root, bool(claimed.get("job")))
                 return
-            if not claimed.get("job"):
-                time.sleep(60)
+            idle = 0 if claimed.get("job") else idle + 1
+            if idle:
+                time.sleep(worker_backoff.idle_wait(idle))

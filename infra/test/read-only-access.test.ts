@@ -24,7 +24,7 @@ test("recording starters are the human accounts, not the viewer or a headless wo
   assert.ok(!recordingStarters({users: ["example-operator"], passwordBootstrap: []}).includes(VIEWER_USERNAME));
 });
 
-test("grafana and viewer credentials are stored, not emitted as access keys", () => {
+test("grafana and viewer credentials are SecureString parameters, not secrets or access keys", () => {
   const app = new App();
   const stack = new Stack(app, "ReadOnly", {env: {account: "223663280572", region: "us-west-2"}});
   new ReadOnlyAccess(stack, "Access", {userPool: new cognito.UserPool(stack, "Pool")});
@@ -33,7 +33,10 @@ test("grafana and viewer credentials are stored, not emitted as access keys", ()
   template.resourceCountIs("AWS::IAM::User", 1);
   template.resourceCountIs("AWS::IAM::AccessKey", 0);
   template.hasResourceProperties("AWS::IAM::User", {UserName: GRAFANA_USERNAME});
-  template.hasResourceProperties("AWS::SecretsManager::Secret", {Name: "panther/viewer-credentials"});
+  template.resourceCountIs("AWS::SecretsManager::Secret", 0);
+  assert.match(body, /parameter\/panther\/viewer-credentials/);
+  assert.match(body, /parameter\/panther\/grafana-cloudwatch-readonly/);
+  assert.match(body, /ssm:GetParameter/);
   assert.match(body, /cloudwatch:GetMetricData/);
   assert.match(body, /cloudwatch:GetMetricStatistics/);
   assert.match(body, /cloudwatch:ListMetrics/);
@@ -41,7 +44,8 @@ test("grafana and viewer credentials are stored, not emitted as access keys", ()
   assert.match(body, /ec2:DescribeRegions/);
   assert.match(body, /tag:GetResources/);
   assert.match(body, /logs:DescribeLogGroups/);
-  assert.match(body, /secretsmanager:GetSecretValue/);
+  assert.doesNotMatch(body, /secretsmanager:CreateSecret/);
+  assert.doesNotMatch(body, /kms:/);
   assert.match(body, /PantherWatchdogReadOnly/);
   assert.match(body, /penelope-viewer/);
   assert.doesNotMatch(body, /AWS::IAM::AccessKey/);

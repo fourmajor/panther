@@ -59,11 +59,6 @@ export class PipelineWatch extends Construct {
     props.workshopTable.grantReadWriteData(fn);
     for (const table of Object.values(props.jobs)) table.grantReadData(fn);
     topic.grantPublish(fn);
-    fn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["cloudwatch:PutMetricData"],
-      resources: ["*"],
-      conditions: {StringEquals: {"cloudwatch:namespace": "Panther/Pipelines"}},
-    }));
     new events.Rule(this, "Schedule", {
       schedule: events.Schedule.rate(Duration.minutes(10)),
       targets: [new targets.LambdaFunction(fn)],
