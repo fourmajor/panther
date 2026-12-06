@@ -27,7 +27,7 @@ export class AssetGeneration extends Construct {
       handler:"asset_generation.handler",code:lambda.Code.fromAsset(path.join(__dirname,"../../lambda/media-api"),{exclude:["**/__pycache__/**","**/*.pyc"]}),
       environment:{ASSET_BUCKET_NAME:props.bucket.bucketName,ASSET_GENERATION_TABLE:jobs.tableName,CATALOG_TABLE:props.catalogTable.tableName,
         CATALOG_READERS:props.accessEnvironment.CATALOG_READERS,MODEL_PUBLISHERS:props.accessEnvironment.MODEL_PUBLISHERS,MODEL_WORKERS:props.accessEnvironment.MODEL_WORKERS},
-      memorySize:128,timeout:Duration.seconds(30),logGroup:new logs.LogGroup(this,"Logs",{retention:logs.RetentionDays.ONE_MONTH})});
+      memorySize:128,timeout:Duration.seconds(30),logGroup:new logs.LogGroup(this,"Logs",{retention:logs.RetentionDays.ONE_WEEK})});
     jobs.grantReadWriteData(fn);
     AssetArchive.grantReferenceWrites(fn,props.browseTable);
     props.bucket.grantRead(fn,"games/*");

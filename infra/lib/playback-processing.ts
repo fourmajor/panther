@@ -36,7 +36,7 @@ export class PlaybackProcessing extends Construct {
       runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
       handler: "playback_jobs.handler", code, environment,
       memorySize: 256, timeout: Duration.seconds(60),
-      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_WEEK }),
     });
     table.grantReadWriteData(broker);
     props.bucket.grantRead(broker, "games/*");
@@ -62,7 +62,7 @@ export class PlaybackProcessing extends Construct {
       runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
       handler: "playback_jobs.stream", code, memorySize: 128, timeout: Duration.seconds(30),
       environment: { ...environment, STATE_MACHINE_ARN: machine.stateMachineArn },
-      logGroup: new logs.LogGroup(this, "TriggerLogs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "TriggerLogs", { retention: logs.RetentionDays.ONE_WEEK }),
     });
     machine.grantStartExecution(trigger);
     trigger.addToRolePolicy(new iam.PolicyStatement({ actions: ["states:SendTaskSuccess"], resources: ["*"] }));

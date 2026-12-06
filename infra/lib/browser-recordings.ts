@@ -35,7 +35,7 @@ export class BrowserRecordings extends Construct {
       OPENAI_TRANSCRIPTION_SECRET_ARN:props.secretArn || "",BROWSER_TRANSCRIPTION_QUEUE:queue.queueUrl};
     const create=(name:string,handler:string,timeout:number,memorySize:number)=>new lambda.Function(this,name,{
       runtime:lambda.Runtime.PYTHON_3_13,architecture:lambda.Architecture.ARM_64,handler,code,environment,memorySize,
-      timeout:Duration.seconds(timeout),logGroup:new logs.LogGroup(this,name+"Logs",{retention:logs.RetentionDays.ONE_MONTH}),
+      timeout:Duration.seconds(timeout),logGroup:new logs.LogGroup(this,name+"Logs",{retention:logs.RetentionDays.ONE_WEEK}),
     });
     const broker=create("Api","browser_transcription.handler",60,256);
     table.grantReadWriteData(broker); props.playbackTable.grantReadData(broker); broker.addToRolePolicy(new iam.PolicyStatement({actions:["dynamodb:PutItem"],resources:[props.playbackTable.tableArn],conditions:{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["SETS"]}}})); props.bucket.grantRead(broker,"games/*");
