@@ -7,6 +7,7 @@ import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as sources from "aws-cdk-lib/aws-lambda-event-sources";
 import * as logs from "aws-cdk-lib/aws-logs";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 export class Notifications extends NestedStack {
  /** Kept at 30 days: a workflow can wait up to 30 days for a worker and these logs describe its executions. */
@@ -31,7 +32,7 @@ export class Notifications extends NestedStack {
  bind(props:{environment:Record<string,string>;index:dynamodb.ITable}){
   const table=new dynamodb.Table(this,"History",{partitionKey:{name:"pk",type:dynamodb.AttributeType.STRING},sortKey:{name:"sk",type:dynamodb.AttributeType.STRING},billingMode:dynamodb.BillingMode.PAY_PER_REQUEST,encryption:dynamodb.TableEncryption.DEFAULT,removalPolicy:RemovalPolicy.RETAIN});
   const code=lambda.Code.fromAsset(path.join(__dirname,"../../lambda/media-api"),{exclude:["**/__pycache__/**","**/*.pyc"]});
-  const create=(name:string,handler:string)=>new lambda.Function(this,name,{runtime:lambda.Runtime.PYTHON_3_13,architecture:lambda.Architecture.ARM_64,code,handler,environment:{...props.environment,NOTIFICATIONS_TABLE:table.tableName},timeout:Duration.seconds(60),memorySize:256,logGroup:new logs.LogGroup(this,name+"Logs",{retention:logs.RetentionDays.ONE_WEEK})});
+  const create=(name:string,handler:string)=>new lambda.Function(this,name,{runtime:PYTHON_RUNTIME,architecture:lambda.Architecture.ARM_64,code,handler,environment:{...props.environment,NOTIFICATIONS_TABLE:table.tableName},timeout:Duration.seconds(60),memorySize:256,logGroup:new logs.LogGroup(this,name+"Logs",{retention:logs.RetentionDays.ONE_WEEK})});
   const reader=create("Api","notifications.handler"),writer=create("Projection","notifications.project_handler");
   table.grant(reader,"dynamodb:GetItem","dynamodb:Query","dynamodb:UpdateItem","dynamodb:DeleteItem");
   table.grant(writer,"dynamodb:GetItem","dynamodb:PutItem");

@@ -13,6 +13,7 @@ import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as tasks from "aws-cdk-lib/aws-stepfunctions-tasks";
 import { AssetArchive } from "./asset-archive";
 import { CharacterAppearances } from "./character-appearances";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 /** Private application jobs, not CI. No AI service, inbound laptop connection, or idle compute. */
 export class ModelProcessing extends Construct {
@@ -38,7 +39,7 @@ export class ModelProcessing extends Construct {
       exclude: ["**/__pycache__/**", "**/*.pyc"],
     });
     const fn = this.broker = new lambda.Function(this, "Broker", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "model_jobs.handler",
       code,
       memorySize: 256, timeout: Duration.seconds(60), logGroup,
@@ -71,7 +72,7 @@ export class ModelProcessing extends Construct {
     });
     // Separate stream consumer avoids a role/function/state-machine dependency cycle.
     const trigger = new lambda.Function(this, "Trigger", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "model_jobs.stream", code,
       memorySize: 128, timeout: Duration.seconds(30), logGroup,
       environment: { ASSET_BUCKET_NAME: props.bucket.bucketName, JOB_TABLE: table.tableName,

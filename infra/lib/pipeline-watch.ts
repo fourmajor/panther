@@ -12,6 +12,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as destinations from "aws-cdk-lib/aws-lambda-destinations";
 import * as sns from "aws-cdk-lib/aws-sns";
 import { opsAlertsTopic } from "./ops-alerts";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 /** Notices only. This does not claim work, refresh a login, or start paid generation.
  * It lives in the existing notifications nested stack so the parent stays deployable. */
@@ -36,7 +37,7 @@ export class PipelineWatch extends Construct {
       targets: [new targets.SnsTopic(topic)],
     });
     const fn = new lambda.Function(this, "Watch", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "pipeline_watch.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {

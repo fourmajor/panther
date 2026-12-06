@@ -8,12 +8,13 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 export class TVLibrary extends Construct {
   constructor(scope:Construct,id:string,props:{api:api.HttpApi;authorizer:api.IHttpRouteAuthorizer;
     bucket:s3.IBucket;browseTable:dynamodb.ITable;catalogTable:dynamodb.ITable;publishers:string}){
     super(scope,id);
-    const fn=new lambda.Function(this,"Api",{runtime:lambda.Runtime.PYTHON_3_13,architecture:lambda.Architecture.ARM_64,
+    const fn=new lambda.Function(this,"Api",{runtime:PYTHON_RUNTIME,architecture:lambda.Architecture.ARM_64,
       handler:"tv_library.handler",code:lambda.Code.fromAsset(path.join(__dirname,"../../lambda/media-api"),{exclude:["**/__pycache__/**","**/*.pyc"]}),
       environment:{ASSET_BUCKET_NAME:props.bucket.bucketName,ASSET_BROWSE_TABLE:props.browseTable.tableName,
         CATALOG_TABLE:props.catalogTable.tableName,MODEL_PUBLISHERS:props.publishers},memorySize:256,timeout:Duration.seconds(30),

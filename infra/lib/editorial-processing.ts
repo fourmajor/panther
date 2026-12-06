@@ -14,6 +14,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as tasks from "aws-cdk-lib/aws-stepfunctions-tasks";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 /** Each editorial discipline is a durable callback stage, not a Lambda-hosted AI call. */
 export class EditorialProcessing extends Construct {
@@ -41,7 +42,7 @@ export class EditorialProcessing extends Construct {
       MODEL_PUBLISHERS: props.accessEnvironment.MODEL_PUBLISHERS, MODEL_WORKERS: props.accessEnvironment.MODEL_WORKERS,
       CATALOG_TABLE: props.catalogTable.tableName, EDITORIAL_TABLE: table.tableName, EDITORIAL_PLAN: JSON.stringify(plan), ASSET_BROWSE_TABLE: props.browseTable.tableName };
     const fn = this.broker = new lambda.Function(this, "Broker", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "editorial_jobs.handler", code, environment,
       memorySize: 256, timeout: Duration.seconds(60),
       logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_WEEK }),
@@ -112,7 +113,7 @@ export class EditorialProcessing extends Construct {
       logs: { destination: props.executionLogs, level: sfn.LogLevel.ALL, includeExecutionData: false },
     });
     const trigger = new lambda.Function(this, "Trigger", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "editorial_jobs.stream", code, memorySize: 128, timeout: Duration.seconds(30),
       environment: { ...environment, STATE_MACHINE_ARN: machine.stateMachineArn },
       logGroup: new logs.LogGroup(this, "TriggerLogs", { retention: logs.RetentionDays.ONE_WEEK }),
@@ -134,7 +135,7 @@ export class EditorialProcessing extends Construct {
     }
     // Reading a novel never needs the broker's write or workflow permissions.
     const reader = new lambda.Function(this, "NovelReader", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "novel.handler", code, environment:{...environment, ASSET_BROWSE_TABLE: props.browseTable.tableName},
       memorySize: 256, timeout: Duration.seconds(30),
       logGroup: new logs.LogGroup(this, "NovelReaderLogs", { retention: logs.RetentionDays.ONE_WEEK }),
@@ -147,7 +148,7 @@ export class EditorialProcessing extends Construct {
       props.api.addRoutes({ path: route, methods: [api.HttpMethod.GET], integration: novelIntegration, authorizer: props.authorizer });
     }
     const chapterWriter = new lambda.Function(this, "ChapterWriter", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "manual_chapters.handler", code, environment: {...environment,
         ASSET_BROWSE_TABLE: props.browseTable.tableName, CATALOG_TABLE: props.catalogTable.tableName},
       memorySize: 256, timeout: Duration.seconds(30),
@@ -166,7 +167,7 @@ export class EditorialProcessing extends Construct {
       integration:new integrations.HttpLambdaIntegration("ChapterWriterIntegration",chapterWriter),authorizer:props.authorizer});
     // Organization is a separate metadata API. It cannot modify manuscripts, jobs or spend.
     const library = new lambda.Function(this, "NovelLibrary", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "novel_library.handler", code,
       environment: {...environment, ASSET_BROWSE_TABLE: props.browseTable.tableName,
         CATALOG_TABLE: props.catalogTable.tableName}, memorySize: 256, timeout: Duration.seconds(30),
@@ -187,7 +188,7 @@ export class EditorialProcessing extends Construct {
       props.api.addRoutes({path:route,methods:[api.HttpMethod.GET,api.HttpMethod.POST],integration:libraryIntegration,authorizer:props.authorizer});
     }
     const metadata = new lambda.Function(this, "UserMetadata", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "user_metadata.handler", code, environment: {...environment,
         ASSET_BROWSE_TABLE: props.browseTable.tableName, CATALOG_TABLE: props.catalogTable.tableName},
       memorySize: 256, timeout: Duration.seconds(30),
@@ -216,7 +217,7 @@ export class EditorialProcessing extends Construct {
       encryption: dynamodb.TableEncryption.DEFAULT, removalPolicy: RemovalPolicy.RETAIN,
     });
     const movieReview = new lambda.Function(this, "MovieReview", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "movie_review.handler", code,
       environment: { ASSET_BUCKET_NAME: props.bucket.bucketName,
         MODEL_PUBLISHERS: props.accessEnvironment.MODEL_PUBLISHERS,

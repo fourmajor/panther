@@ -7,6 +7,7 @@ import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 /** Ephemeral presence/read-time preview, never source assets or editorial inputs. */
 export class LiveRecordings extends Construct {
@@ -31,7 +32,7 @@ export class LiveRecordings extends Construct {
       removalPolicy: RemovalPolicy.RETAIN,
     });
     const fn = new lambda.Function(this, "Api", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "live_recordings.handler", memorySize: 128, timeout: Duration.seconds(10),
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
         exclude: ["**/__pycache__/**", "**/*.pyc"],

@@ -48,6 +48,7 @@ import { PipelineWatch } from "./pipeline-watch";
 
 import { DeploymentIdentities, validateIdentities } from "./deployment-identities";
 import { catalogReaders, GRAFANA_PARAMETER_NAME, ReadOnlyAccess, recordingStarters, VIEWER_PARAMETER_NAME } from "./read-only-access";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 // The module build has bare Three.js imports; static hosting needs this
 // self-contained browser distribution instead.
@@ -309,7 +310,7 @@ export class PantherMediaExplorerStack extends Stack {
       refreshTokenRotationGracePeriod: Duration.seconds(60),
     });
     const mediaApiFunction = new lambda.Function(this, "MediaApiFunction", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "index.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
@@ -383,7 +384,7 @@ export class PantherMediaExplorerStack extends Stack {
     for (const publicAccess of [false, true]) {
       const name = publicAccess ? "PublicAssetShares" : "ManageAssetShares";
       const fn = new lambda.Function(this, name, {
-        runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+        runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
         handler: `asset_shares.${publicAccess ? "public" : "manage"}`,
         code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
           exclude: ["**/__pycache__/**", "**/*.pyc"],
@@ -426,7 +427,7 @@ export class PantherMediaExplorerStack extends Stack {
       removalPolicy: RemovalPolicy.RETAIN,
     });
     const migrations = new lambda.Function(this, "AssetMigrations", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "asset_migrations.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
@@ -469,7 +470,7 @@ export class PantherMediaExplorerStack extends Stack {
         throw new Error("assetRelocationPlan requires 1–20 unique reviewed request SHA-256 hashes");
       }
       const relocation = new lambda.Function(this, "AssetRelocationV1", {
-        runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+        runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
         handler: "asset_relocation.handler",
         code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
           exclude: ["**/__pycache__/**", "**/*.pyc"],
@@ -561,7 +562,7 @@ export class PantherMediaExplorerStack extends Stack {
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const webSession = new lambda.Function(this, "WebSessionFunction", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "index.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/web-session"), {
@@ -594,7 +595,7 @@ export class PantherMediaExplorerStack extends Stack {
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const provisionerFunction = new lambda.Function(this, "UserProvisionerFunction", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "index.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/user-provisioner")),
