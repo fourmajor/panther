@@ -18,7 +18,7 @@ export class LiveRecordings extends Construct {
       partitionKey: { name: "gameId", type: dynamodb.AttributeType.STRING },
       sortKey: { name: "recordingId", type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
-      encryption: dynamodb.TableEncryption.AWS_MANAGED,
+      encryption: dynamodb.TableEncryption.DEFAULT,
       timeToLiveAttribute: "expiresAt",
       removalPolicy: RemovalPolicy.RETAIN,
     });
@@ -26,7 +26,7 @@ export class LiveRecordings extends Construct {
       partitionKey: { name: "feedId", type: dynamodb.AttributeType.STRING },
       sortKey: { name: "partIndex", type: dynamodb.AttributeType.NUMBER },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
-      encryption: dynamodb.TableEncryption.AWS_MANAGED,
+      encryption: dynamodb.TableEncryption.DEFAULT,
       timeToLiveAttribute: "expiresAt",
       removalPolicy: RemovalPolicy.RETAIN,
     });

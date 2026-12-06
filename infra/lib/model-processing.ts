@@ -28,7 +28,7 @@ export class ModelProcessing extends Construct {
       sortKey: { name: "sk", type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       stream: dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
-      encryption: dynamodb.TableEncryption.AWS_MANAGED,
+      encryption: dynamodb.TableEncryption.DEFAULT,
       removalPolicy: RemovalPolicy.RETAIN,
     });
     const logGroup = new logs.LogGroup(this, "Logs", {

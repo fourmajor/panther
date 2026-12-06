@@ -14,7 +14,7 @@ import uuid
 import click
 import jsonschema
 
-from panther_journal import cloud, generation_metadata as generation, model_workflow as local
+from panther_journal import cloud, generation_metadata as generation, model_workflow as local, worker_backoff
 from panther_journal.audio_storage import lock, write_json
 from panther_journal.editorial_contract import (
     PLAN,
@@ -2291,7 +2291,11 @@ def worker(work_dir, once):
 
     os.environ.setdefault(inference.REQUESTS_ENV, str(root / "agent-requests"))
     refused = 0
+    idle = 0
     with lock(root, "worker.lock"):
+        if once and not worker_backoff.due(root):
+            # Idle backoff across one-shot timer ticks; any claimed stage resets it.
+            return
         while True:
             try:
                 config = cloud.configuration()
@@ -2339,8 +2343,10 @@ def worker(work_dir, once):
                 except Exception as exc:
                     _report_failure(config, lease, f"{type(exc).__name__}: {exc}", deterministic=False)
             if once:
+                worker_backoff.record(root, bool(claim["task"]))
                 return
-            time.sleep(5 if claim["task"] else 60)
+            idle = 0 if claim["task"] else idle + 1
+            time.sleep(worker_backoff.idle_wait(idle) if idle else 5)
 
 
 def _worker_running(root):

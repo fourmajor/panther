@@ -55,8 +55,7 @@ Replace `ACCOUNT_ID` with the verified Panther account ID.
 ```bash
 AWS_PROFILE=panther-admin npm run deploy -- PantherFoundation \
   --context account=ACCOUNT_ID \
-  --context budgetEmail=YOUR_EMAIL \
-  --context monthlyBudgetUsd=10
+  --context budgetEmail=YOUR_EMAIL
 ```
 
 Cost alerts now require an owner email parameter and retain it on later stack updates. The

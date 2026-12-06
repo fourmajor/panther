@@ -25,12 +25,7 @@ const budgetEmail = app.node.tryGetContext("budgetEmail");
 const administratorEmail = app.node.tryGetContext("administratorEmail");
 const identityCenterInstanceArn = app.node.tryGetContext("identityCenterInstanceArn");
 const identityStoreId = app.node.tryGetContext("identityStoreId");
-const monthlyBudgetUsd = Number(app.node.tryGetContext("monthlyBudgetUsd") ?? 10);
 const anomalyThresholdUsd = Number(app.node.tryGetContext("anomalyThresholdUsd") ?? 1);
-function percentages(name: string): number[] | undefined {
-  const value = app.node.tryGetContext(name);
-  return value === undefined ? undefined : String(value).split(",").map(Number);
-}
 const domainName = app.node.tryGetContext("domainName") ?? "panther.fourmajor.com";
 // The previous domain stays on the distribution and redirects until its registration lapses.
 const legacyDomainName = app.node.tryGetContext("legacyDomainName") ?? "panther.place";
@@ -50,10 +45,6 @@ if (app.node.tryGetContext("machineAccess") === "true") {
   });
 } else if (process.env.PANTHER_MACHINE_ACCESS_FILE) {
   throw new Error("Private machine configuration requires explicit --context machineAccess=true");
-}
-
-if (!Number.isFinite(monthlyBudgetUsd) || monthlyBudgetUsd <= 0) {
-  throw new Error("monthlyBudgetUsd must be a positive number");
 }
 
 if (!/^[a-z0-9-]{1,63}$/.test(mediaExplorerDomainPrefix)) {
@@ -95,10 +86,6 @@ const foundation = new PantherFoundationStack(app, "PantherFoundation", {
   },
   applicationOrigins: [`https://${domainName}`, `https://${legacyDomainName}`],
   budgetEmail,
-  monthlyBudgetUsd,
-  firstSpendUsd: Number(app.node.tryGetContext("firstSpendUsd") ?? 1),
-  actualBudgetPercentages: percentages("actualBudgetPercentages"),
-  forecastBudgetPercentages: percentages("forecastBudgetPercentages"),
   anomalyMonitorArn: costAnomalies.monitorArn,
   anomalyThresholdUsd,
   terminationProtection: true,

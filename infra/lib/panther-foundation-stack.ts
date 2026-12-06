@@ -6,7 +6,6 @@ import {
   StackProps,
   Tags,
 } from "aws-cdk-lib";
-import * as budgets from "aws-cdk-lib/aws-budgets";
 import * as ce from "aws-cdk-lib/aws-ce";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as sns from "aws-cdk-lib/aws-sns";
@@ -21,10 +20,6 @@ export interface PantherFoundationStackProps extends StackProps {
   /** Browser origins allowed to read and upload private assets with signed requests. */
   readonly applicationOrigins: string[];
   readonly budgetEmail?: string;
-  readonly monthlyBudgetUsd: number;
-  readonly firstSpendUsd?: number;
-  readonly actualBudgetPercentages?: number[];
-  readonly forecastBudgetPercentages?: number[];
   readonly anomalyMonitorArn?: string;
   readonly anomalyThresholdUsd?: number;
 }
@@ -42,9 +37,11 @@ export class PantherFoundationStack extends Stack {
     });
     organization.applyRemovalPolicy(RemovalPolicy.RETAIN);
 
+    // Versioning on private originals is a 30-day recovery window, not an archive.
     const privateAssets = this.createAssetBucket(
       "PrivateAssets",
       props.applicationOrigins,
+      Duration.days(30),
     );
     const publishedAssets = this.createAssetBucket("PublishedAssets");
     // Native CloudFormation configuration; no notification-management custom Lambda.
@@ -69,52 +66,7 @@ export class PantherFoundationStack extends Stack {
     });
 
     const email = alertEmail(this, props.budgetEmail);
-    const firstSpend = props.firstSpendUsd ?? 1;
-    const actualPercentages = props.actualBudgetPercentages ?? [25, 50, 80, 100];
-    const forecastPercentages = props.forecastBudgetPercentages ?? [80, 100];
-    for (const [name, value] of [["monthlyBudgetUsd", props.monthlyBudgetUsd], ["firstSpendUsd", firstSpend]] as const) {
-      if (!Number.isFinite(value) || value <= 0) throw new Error(`${name} must be positive`);
-    }
-    for (const [name, values, max] of [
-      ["actualBudgetPercentages", actualPercentages, 4],
-      ["forecastBudgetPercentages", forecastPercentages, 5],
-    ] as const) {
-      if (!values.length || values.length > max || new Set(values).size !== values.length ||
-          values.some(value => !Number.isFinite(value) || value <= 0 || value > 1000)) {
-        throw new Error(`${name} must contain 1-${max} distinct positive percentages up to 1000`);
-      }
-    }
-    const notification = (type: string, thresholdType: string, threshold: number) => ({
-      notification: { comparisonOperator: "GREATER_THAN", notificationType: type, thresholdType, threshold },
-      // Direct Budgets email remains active even while SNS awaits confirmation.
-      subscribers: [{ address: email, subscriptionType: "EMAIL" }],
-    });
-    const budget = {
-      budgetType: "COST", timeUnit: "MONTHLY",
-      budgetLimit: { amount: props.monthlyBudgetUsd, unit: "USD" },
-      // Credits/refunds must not conceal new resource consumption. Include tax,
-      // support and upfront charges; no service or region filters hide spend.
-      costTypes: { includeCredit: false, includeRefund: false, includeTax: true,
-        includeSubscription: true, includeUpfront: true, includeRecurring: true,
-        includeOtherSubscription: true, includeSupport: true, includeDiscount: true,
-        useBlended: false, useAmortized: false },
-    };
-
-    // Notification edits require replacement in CloudFormation. Let AWS assign
-    // names so it can create the replacement before deleting the old budget.
-    const actualBudget = new budgets.CfnBudget(this, "MonthlyCostBudget", {
-      budget,
-      notificationsWithSubscribers: [notification("ACTUAL", "ABSOLUTE_VALUE", firstSpend),
-        ...actualPercentages.map(value => notification("ACTUAL", "PERCENTAGE", value))],
-    });
-    // AWS permits only five notifications per budget.
-    const forecastBudget = new budgets.CfnBudget(this, "ForecastCostBudget", {
-      budget,
-      notificationsWithSubscribers: forecastPercentages.map(value => notification("FORECASTED", "PERCENTAGE", value)),
-    });
-    new CfnOutput(this, "ActualCostBudgetName", { value: actualBudget.ref });
-    new CfnOutput(this, "ForecastCostBudgetName", { value: forecastBudget.ref });
-
+    // Account budgets are owned by the organization stacks, not this one.
     if (props.anomalyMonitorArn) {
       const topic = new sns.Topic(this, "CostAlertTopic", {
         topicName: "panther-cost-alerts", displayName: "Panther cost alerts",
@@ -153,7 +105,7 @@ export class PantherFoundationStack extends Stack {
     });
   }
 
-  private createAssetBucket(id: string, applicationOrigins?: string[]): s3.Bucket {
+  private createAssetBucket(id: string, applicationOrigins?: string[], expireNoncurrentAfter?: Duration): s3.Bucket {
     return new s3.Bucket(this, id, {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
@@ -180,6 +132,10 @@ export class PantherFoundationStack extends Stack {
           id: "AbortIncompleteMultipartUploads",
           abortIncompleteMultipartUploadAfter: Duration.days(7),
         },
+        ...(expireNoncurrentAfter ? [{
+          id: "ExpireNoncurrentVersions",
+          noncurrentVersionExpiration: expireNoncurrentAfter,
+        }] : []),
       ],
     });
   }

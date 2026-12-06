@@ -18,7 +18,7 @@ export class AssetGeneration extends Construct {
     super(scope,id);
     const jobs = this.table = new dynamodb.Table(this,"Jobs",{partitionKey:{name:"pk",type:dynamodb.AttributeType.STRING},
       sortKey:{name:"sk",type:dynamodb.AttributeType.STRING},billingMode:dynamodb.BillingMode.PAY_PER_REQUEST,
-      encryption:dynamodb.TableEncryption.AWS_MANAGED,removalPolicy:RemovalPolicy.RETAIN});
+      encryption:dynamodb.TableEncryption.DEFAULT,removalPolicy:RemovalPolicy.RETAIN});
     jobs.addGlobalSecondaryIndex({indexName:"StatusIndex",partitionKey:{name:"status",type:dynamodb.AttributeType.STRING},
       sortKey:{name:"createdAt",type:dynamodb.AttributeType.NUMBER},projectionType:dynamodb.ProjectionType.ALL});
     jobs.addGlobalSecondaryIndex({indexName:"GameIndex",partitionKey:{name:"gameId",type:dynamodb.AttributeType.STRING},

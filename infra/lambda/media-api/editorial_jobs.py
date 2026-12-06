@@ -40,6 +40,25 @@ def public(item):
     return {k: v for k, v in item.items() if k not in {"pk", "sk", "taskToken", "lease", "actor"}}
 
 
+def open_task_candidates():
+    """Claim polls read only the fields they test, with eventually consistent reads.
+
+    A stale candidate is harmless: the lease update below is conditional on the
+    current status and lease, so a lost race just moves on to the next task.
+    """
+    args = {
+        "KeyConditionExpression": Key("pk").eq("TASKS"),
+        "ProjectionExpression": "sk, jobId, #s, leaseUntil, notBefore, attempts, attemptErrors",
+        "ExpressionAttributeNames": {"#s": "status"},
+    }
+    while True:
+        page = table.query(**args)
+        yield from page.get("Items", [])
+        if not page.get("LastEvaluatedKey"):
+            return
+        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
 def query(pk):
     args = {"KeyConditionExpression": Key("pk").eq(pk), "ConsistentRead": True}
     while True:
@@ -741,7 +760,7 @@ def claim(actor, version=1):
     if type(version) is not int or version < 1:
         raise ValueError("Invalid worker version")
     now = int(time.time())
-    for task in query("TASKS"):
+    for task in open_task_candidates():
         if (
             task["status"] not in {"QUEUED", "RUNNING"}
             or task.get("leaseUntil", 0) > now

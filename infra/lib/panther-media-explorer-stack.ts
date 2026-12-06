@@ -45,10 +45,9 @@ import { PlaybackProcessing } from "./playback-processing";
 import { BrowserRecordings } from "./browser-recordings";
 import { WorkflowWorkshop } from "./workflow-workshop";
 import { PipelineWatch } from "./pipeline-watch";
-import { pipelineDashboard } from "./pipeline-metrics";
 
 import { DeploymentIdentities, validateIdentities } from "./deployment-identities";
-import { catalogReaders, ReadOnlyAccess, recordingStarters } from "./read-only-access";
+import { catalogReaders, GRAFANA_PARAMETER_NAME, ReadOnlyAccess, recordingStarters, VIEWER_PARAMETER_NAME } from "./read-only-access";
 
 // The module build has bare Three.js imports; static hosting needs this
 // self-contained browser distribution instead.
@@ -519,7 +518,6 @@ export class PantherMediaExplorerStack extends Stack {
     const playback = new PlaybackProcessing(this, "PlaybackProcessing", { bucket: privateAssets, api: mediaApi, authorizer, accessEnvironment, executionLogs: notifications.executionLogs });
     const browserRecording = new BrowserRecordings(this, "BrowserRecordings", {bucket: privateAssets, api: mediaApi, authorizer, accessEnvironment, playbackTable: playback.table, secretArn: this.node.tryGetContext("browserTranscriptionSecretArn")});
     workshop.bind({accessEnvironment,browseTable:assetBrowse.table,tables:{editorial:editorial.table,model:modeling.table,playback:playback.table,transcription:browserRecording.table}});
-    pipelineDashboard(this, "PipelineRuns");
     new PipelineWatch(notifications, "PipelineWatch", {
       api: mediaApi,
       authorizer,
@@ -723,14 +721,14 @@ export class PantherMediaExplorerStack extends Stack {
       description: "Password-protected Panther media explorer",
     });
     // The parent stack is already at CloudFormation's 500-resource limit.
-    const readOnlyAccess = new ReadOnlyAccess(notifications, "ReadOnlyAccess", {userPool});
-    new CfnOutput(this, "ViewerCredentialsSecretArn", {
-      value: readOnlyAccess.viewerSecret.secretArn,
-      description: "Secrets Manager ARN for the synthetic catalog reader. The value is not an output.",
+    new ReadOnlyAccess(notifications, "ReadOnlyAccess", {userPool});
+    new CfnOutput(this, "ViewerCredentialsParameter", {
+      value: VIEWER_PARAMETER_NAME,
+      description: "SecureString parameter for the synthetic catalog reader. The value is not an output.",
     });
-    new CfnOutput(this, "GrafanaCredentialsSecretArn", {
-      value: readOnlyAccess.grafanaSecretArn,
-      description: "Secrets Manager ARN for the Grafana CloudWatch key. The value is not an output.",
+    new CfnOutput(this, "GrafanaCredentialsParameter", {
+      value: GRAFANA_PARAMETER_NAME,
+      description: "SecureString parameter for the Grafana CloudWatch key. The value is not an output.",
     });
     new CfnOutput(this, "UserPoolId", {
       value: userPool.userPoolId,

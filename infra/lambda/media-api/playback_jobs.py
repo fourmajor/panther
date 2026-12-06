@@ -137,10 +137,24 @@ def page(cursor=None):
     return table.query(**args)
 
 
+def claim_page(cursor=None):
+    """Claim polls read only the fields they test, with eventually consistent reads.
+
+    A stale candidate is harmless: the lease update is conditional on the current
+    status and lease, so a lost race just moves on to the next set.
+    """
+    args = {"KeyConditionExpression": Key("pk").eq("SETS"), "Limit": 25,
+            "ProjectionExpression": "pk, sk, jobId, #s, leaseUntil, workflowVersion, attempts",
+            "ExpressionAttributeNames": {"#s": "status"}}
+    if cursor:
+        args["ExclusiveStartKey"] = key(cursor)
+    return table.query(**args)
+
+
 def claim(actor, workflow_version=1):
     now, cursor = int(time.time()), None
     while True:
-        batch = page(cursor)
+        batch = claim_page(cursor)
         for job in batch.get("Items", []):
             if job.get("workflowVersion", 1) > workflow_version:
                 continue
