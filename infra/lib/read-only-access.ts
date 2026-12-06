@@ -97,7 +97,7 @@ export class ReadOnlyAccess extends Construct {
       timeout: Duration.seconds(30),
       memorySize: 128,
       logGroup: new logs.LogGroup(this, "ViewerLogs", {
-        retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.DESTROY,
+        retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
       }),
     });
     viewerSecret.grantRead(viewerFn);
@@ -136,7 +136,7 @@ export class ReadOnlyAccess extends Construct {
       timeout: Duration.seconds(30),
       memorySize: 128,
       logGroup: new logs.LogGroup(this, "GrafanaKeyLogs", {
-        retention: logs.RetentionDays.ONE_MONTH, removalPolicy: RemovalPolicy.DESTROY,
+        retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
       }),
     });
     const stack = Stack.of(this);

@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { webRelease } from "./web-release";
 import * as path from "node:path";
 import {
+  Aspects,
   CfnOutput,
   CustomResource,
   Duration,
@@ -31,7 +32,7 @@ import { LiveRecordings } from "./live-recordings";
 import { AssetBrowseIndex } from "./asset-browse-index";
 import * as route53Targets from "aws-cdk-lib/aws-route53-targets";
 import * as cr from "aws-cdk-lib/custom-resources";
-import { Construct } from "constructs";
+import { Construct, IConstruct } from "constructs";
 import { ModelProcessing } from "./model-processing";
 import { GameCatalog } from "./game-catalog";
 import { TVLibrary } from "./tv-library";
@@ -97,6 +98,15 @@ export class PantherMediaExplorerStack extends Stack {
     Tags.of(this).add("Project", "Panther");
     Tags.of(this).add("ManagedBy", "AWS-CDK");
     Tags.of(this).add("Environment", "production");
+
+    // Every table here (including the nested notification stack's) holds retained application
+    // data. Deletion protection is free and updates in place; it also makes CloudFormation
+    // refuse a replacement or removal instead of silently dropping a table.
+    Aspects.of(this).add({
+      visit(node: IConstruct) {
+        if (node instanceof dynamodb.CfnTable) node.deletionProtectionEnabled = true;
+      },
+    });
 
     const privateAssetBucketName = ssm.StringParameter.valueForStringParameter(
       this,
@@ -206,7 +216,9 @@ export class PantherMediaExplorerStack extends Stack {
         },
       ],
       domainNames: [props.domainName],
-      minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
+      // TLS 1.3 only. CloudFront offers hybrid post-quantum key exchange only on TLS 1.3, so this
+      // also refuses TLS 1.2 clients (older than roughly Android 10 / iOS 12.2 / 2018 browsers).
+      minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_3_2025,
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
     });
     const siteUrl = `https://${props.domainName}`;
@@ -242,6 +254,8 @@ export class PantherMediaExplorerStack extends Stack {
         requireUppercase: true,
         tempPasswordValidity: Duration.days(7),
       },
+      // Free, updates in place, and blocks DeleteUserPool until it is switched off.
+      deletionProtection: true,
       removalPolicy: RemovalPolicy.RETAIN,
     });
 
@@ -272,7 +286,7 @@ export class PantherMediaExplorerStack extends Stack {
     });
 
     const mediaApiLogGroup = new logs.LogGroup(this, "MediaApiLogGroup", {
-      retention: logs.RetentionDays.ONE_MONTH,
+      retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const cliClient = userPool.addClient("CliClient", {
@@ -494,7 +508,7 @@ export class PantherMediaExplorerStack extends Stack {
     new TranscriptSummaries(this,"TranscriptSummaries",{bucket:privateAssets,api:mediaApi,authorizer,catalogTable:gameCatalog.table,accessEnvironment});
     const assetGeneration = new AssetGeneration(this,"AssetGeneration",{bucket:privateAssets,api:mediaApi,authorizer,catalogTable:gameCatalog.table,browseTable:assetBrowse.table,accessEnvironment});
     const editorial = new EditorialProcessing(this, "EditorialProcessing", { bucket: privateAssets, api: mediaApi, authorizer, accessEnvironment, browseTable: assetBrowse.table, catalogTable: gameCatalog.table, executionLogs: notifications.executionLogs });
-    new AssetArchive(this,"AssetArchive",{bucket:privateAssets,api:mediaApi,authorizer,browseTable:assetBrowse.table,catalogTable:gameCatalog.table,jobTables:[modeling.table,editorial.table,assetGeneration.table],accessEnvironment});
+    new AssetArchive(this,"AssetArchive",{bucket:privateAssets,api:mediaApi,authorizer,browseTable:assetBrowse.table,catalogTable:gameCatalog.table,jobTables:[modeling.table,editorial.table,assetGeneration.table],accessEnvironment,apiLogs:notifications.archiveApiLogs,maintenanceLogs:notifications.archiveMaintenanceLogs});
     const playback = new PlaybackProcessing(this, "PlaybackProcessing", { bucket: privateAssets, api: mediaApi, authorizer, accessEnvironment, executionLogs: notifications.executionLogs });
     const browserRecording = new BrowserRecordings(this, "BrowserRecordings", {bucket: privateAssets, api: mediaApi, authorizer, accessEnvironment, playbackTable: playback.table, secretArn: this.node.tryGetContext("browserTranscriptionSecretArn")});
     workshop.bind({accessEnvironment,browseTable:assetBrowse.table,tables:{editorial:editorial.table,model:modeling.table,playback:playback.table,transcription:browserRecording.table}});
@@ -538,7 +552,7 @@ export class PantherMediaExplorerStack extends Stack {
     // browser JavaScript storage. These public routes authenticate with the
     // refresh credential and reject requests from any other Origin.
     const webSessionLogs = new logs.LogGroup(this, "WebSessionLogGroup", {
-      retention: logs.RetentionDays.ONE_MONTH,
+      retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const webSession = new lambda.Function(this, "WebSessionFunction", {
@@ -571,7 +585,7 @@ export class PantherMediaExplorerStack extends Stack {
 
     const passwordParameterPrefix = "/panther/media-explorer/users";
     const provisionerLogGroup = new logs.LogGroup(this, "UserProvisionerLogGroup", {
-      retention: logs.RetentionDays.ONE_MONTH,
+      retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const provisionerFunction = new lambda.Function(this, "UserProvisionerFunction", {
@@ -606,7 +620,7 @@ export class PantherMediaExplorerStack extends Stack {
     );
 
     const providerLogGroup = new logs.LogGroup(this, "UserProviderLogGroup", {
-      retention: logs.RetentionDays.ONE_MONTH,
+      retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const userProvider = new cr.Provider(this, "UserProvider", {

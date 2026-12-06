@@ -30,7 +30,7 @@ export class GameCatalog extends Construct {
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
         exclude: ["**/__pycache__/**", "**/*.pyc"],
       }),
-      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_WEEK }),
       environment: { ASSET_BUCKET_NAME: props.bucket.bucketName,
         CATALOG_TABLE: table.tableName, CATALOG_EDITORS: props.accessEnvironment.MODEL_PUBLISHERS,
         CATALOG_READERS: props.accessEnvironment.CATALOG_READERS,

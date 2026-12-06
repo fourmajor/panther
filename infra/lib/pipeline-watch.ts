@@ -44,7 +44,7 @@ export class PipelineWatch extends Construct {
       }),
       timeout: Duration.seconds(60),
       memorySize: 256,
-      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_WEEK }),
       environment: {
         WORKSHOP_TABLE: props.workshopTable.tableName,
         TOPIC_ARN: topic.topicArn,
