@@ -28,7 +28,7 @@ export class WorkflowWorkshop extends Construct {
   bind(props:{accessEnvironment:Record<string,string>;tables:Record<string,dynamodb.Table>;browseTable:dynamodb.ITable}) {
     const index=this.index=new dynamodb.Table(this,"Index",{
       partitionKey:{name:"pk",type:dynamodb.AttributeType.STRING},sortKey:{name:"sk",type:dynamodb.AttributeType.STRING},
-      billingMode:dynamodb.BillingMode.PAY_PER_REQUEST,encryption:dynamodb.TableEncryption.AWS_MANAGED,removalPolicy:RemovalPolicy.RETAIN,
+      billingMode:dynamodb.BillingMode.PAY_PER_REQUEST,encryption:dynamodb.TableEncryption.DEFAULT,removalPolicy:RemovalPolicy.RETAIN,
       stream:dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
     });
     const environment={...props.accessEnvironment,WORKSHOP_TABLE:index.tableName,
@@ -42,13 +42,6 @@ export class WorkflowWorkshop extends Construct {
     index.grant(reader,"dynamodb:GetItem","dynamodb:Query","dynamodb:PutItem");
     const writer=create("Projection","workflow_workshop.project_handler");
     index.grantReadWriteData(writer);
-    const publishMetrics = () => new iam.PolicyStatement({
-      actions: ["cloudwatch:PutMetricData"],
-      resources: ["*"],
-      conditions: {StringEquals: {"cloudwatch:namespace": "Panther/Pipelines"}},
-    });
-    reader.addToRolePolicy(publishMetrics());
-    writer.addToRolePolicy(publishMetrics());
     for(const table of Object.values(props.tables)) {
       table.grant(writer,"dynamodb:GetItem","dynamodb:Query","dynamodb:Scan");
       writer.addEventSource(new sources.DynamoEventSource(table,{startingPosition:lambda.StartingPosition.TRIM_HORIZON,batchSize:10,bisectBatchOnError:true,reportBatchItemFailures:true,retryAttempts:-1}));

@@ -7,20 +7,13 @@ budget actions, paid reports, polling Lambda, provisioned database, NAT, or EC2 
 
 | Layer | Default | Delivery |
 | --- | --- | --- |
-| Actual account cost | Above $1, then 25/50/80/100% of $10/month | Direct AWS Budgets email |
-| Forecast account cost | Above 80/100% of $10/month | Direct AWS Budgets email |
+| Account cost budgets | Owned by the organization's own stacks, not by Panther | Direct AWS Budgets email |
 | Service anomaly | Impact at least $1, no percentage hurdle | Immediate SNS email and independent daily email summary |
 
-Actual and forecast budgets are separate because AWS allows five notifications per budget.
-CloudFormation replaces budgets when notification definitions change. Budget names are therefore
-AWS-assigned and exposed as `ActualCostBudgetName` / `ForecastCostBudgetName` stack outputs, allowing
-create-before-delete updates without a fixed-name collision. The original `panther-monthly-cost`
-budget is replaced during adoption; its configuration remains recoverable from repository history
-and the private pre-deployment inventory. Budget-specific history may not transfer, but actual AWS
-billing records are unchanged. Always resolve current names from outputs, not old bookmarks.
-All services/regions are included. Credits/refunds do not offset the monitored cost, so promotional
-credit cannot conceal consumption. Tax, support and upfront charges count: a domain purchase can
-legitimately trigger alerts. The monitored amount is not necessarily the net amount payable.
+Panther no longer defines AWS Budgets. The account's monthly cost budgets live in the organization
+infrastructure, which watches every account and service. The two budgets `PantherFoundation` used
+to create were replaced there, and were removed from this stack so a foundation deploy cannot
+recreate duplicates.
 The $1 anomaly threshold is a practical low default, not an AWS minimum; positive fractional
 thresholds are supported. Anomalies represent unexpected impact, not total monthly cost.
 
@@ -40,7 +33,7 @@ including costs the anomaly service may not cover. Do not manufacture spend to t
 ## Deployment and adoption
 
 All resources are native CDK/CloudFormation. `PantherCostAnomalies` owns the service monitor and
-daily subscription; `PantherFoundation` owns budgets, the SNS topic/email subscription and immediate
+daily subscription; `PantherFoundation` owns the SNS topic/email subscription and immediate
 anomaly subscription. Both stacks deploy in `us-west-2`. Cost Explorer is a global billing service;
 its read APIs use the `us-east-1` endpoint, but its CloudFormation resources are supported in
 `us-west-2`. No additional regional compute is required.
@@ -88,9 +81,7 @@ On later updates, CloudFormation retains `BudgetEmail`; omitting context cannot 
 The context value supplies an initial parameter default. To change recipients explicitly, pass
 both parameter overrides above; changing only the default does not replace an existing value.
 
-Configurable contexts: `monthlyBudgetUsd` (10), `firstSpendUsd` (1),
-`actualBudgetPercentages` (`25,50,80,100`, max four), `forecastBudgetPercentages` (`80,100`, max five),
-`anomalyThresholdUsd` (1). Positive, finite, distinct thresholds are validated at synthesis.
+Configurable context: `anomalyThresholdUsd` (1). Positive, finite, distinct thresholds are validated at synthesis.
 
 ## Confirmation and safe verification
 
@@ -111,8 +102,7 @@ aws sns publish --region us-west-2 --topic-arn VERIFIED_TOPIC_ARN \
 
 4. Ask the recipient to confirm the matching test ID arrived. SNS accepting Publish proves only
    acceptance, not inbox delivery. Do not call the issue complete until confirmation is recorded.
-5. Inspect `budgets describe-budget`, `describe-notifications-for-budget` and
-   `describe-subscribers-for-notification` for both named budgets. Inspect `ce get-anomaly-monitors`
+5. Inspect `ce get-anomaly-monitors`
    and `get-anomaly-subscriptions` for the retained monitor, $1 daily fallback and immediate SNS path.
    Check CloudFormation drift after import and normal deployment.
 6. Verify a native Budgets email when actual spend crosses a configured threshold (existing spend

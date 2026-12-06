@@ -25,7 +25,7 @@ export class BrowserRecordings extends Construct {
     const table = this.table = new dynamodb.Table(this,"Jobs",{
       partitionKey:{name:"pk",type:dynamodb.AttributeType.STRING},sortKey:{name:"sk",type:dynamodb.AttributeType.STRING},
       billingMode:dynamodb.BillingMode.PAY_PER_REQUEST,stream:dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
-      encryption:dynamodb.TableEncryption.AWS_MANAGED,removalPolicy:RemovalPolicy.RETAIN,
+      encryption:dynamodb.TableEncryption.DEFAULT,removalPolicy:RemovalPolicy.RETAIN,
     });
     const dead = new sqs.Queue(this,"Failures",{retentionPeriod:Duration.days(14)});
     const queue = new sqs.Queue(this,"Queue",{visibilityTimeout:Duration.minutes(31),retentionPeriod:Duration.days(4),deadLetterQueue:{queue:dead,maxReceiveCount:4}});

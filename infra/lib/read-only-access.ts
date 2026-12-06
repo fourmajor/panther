@@ -6,13 +6,15 @@ import * as cr from "aws-cdk-lib/custom-resources";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
-import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 
 /** Synthetic catalog reader. Not a person, publisher, worker, or migration admin. */
 export const VIEWER_USERNAME = "penelope-viewer";
-export const VIEWER_SECRET_NAME = "panther/viewer-credentials";
+/** SecureString parameters (AWS-managed aws/ssm key). Standard-tier parameters are free. */
+export const VIEWER_PARAMETER_NAME = "/panther/viewer-credentials";
 export const GRAFANA_USERNAME = "panther-grafana-readonly";
-export const GRAFANA_SECRET_NAME = "panther/grafana-cloudwatch-readonly";
+export const GRAFANA_PARAMETER_NAME = "/panther/grafana-cloudwatch-readonly";
+/** Retired Secrets Manager names. Read only to move existing values into Parameter Store. */
+const LEGACY_SECRET_NAMES = ["panther/viewer-credentials", "panther/grafana-cloudwatch-readonly"];
 
 export function catalogReaders(users: readonly string[], elevated: {
   publishers: readonly string[];
@@ -64,30 +66,14 @@ export function grafanaPolicyStatements(): iam.PolicyStatementProps[] {
   ];
 }
 
-/** Reader sign-in and the Grafana CloudWatch key. Values stay in Secrets Manager. */
+/** Reader sign-in and the Grafana CloudWatch key. Values stay in SecureString parameters. */
 export class ReadOnlyAccess extends Construct {
-  readonly viewerSecret: secretsmanager.Secret;
-  readonly grafanaSecretArn: string;
   readonly grafanaUser: iam.User;
 
   constructor(scope: Construct, id: string, props: {userPool: cognito.IUserPool}) {
     super(scope, id);
     const code = lambda.Code.fromAsset(path.join(__dirname, "../../lambda/read-only-access"), {
       exclude: ["**/__pycache__/**", "**/*.pyc"],
-    });
-    const viewerSecret = this.viewerSecret = new secretsmanager.Secret(this, "ViewerCredentials", {
-      secretName: VIEWER_SECRET_NAME,
-      description: "Synthetic Panther catalog reader. Username and password only.",
-      removalPolicy: RemovalPolicy.RETAIN,
-      generateSecretString: {
-        secretStringTemplate: JSON.stringify({username: VIEWER_USERNAME}),
-        generateStringKey: "password",
-        passwordLength: 32,
-        requireEachIncludedType: true,
-        excludePunctuation: false,
-        includeSpace: false,
-        excludeCharacters: "\"'\\ @",
-      },
     });
     const viewerFn = new lambda.Function(this, "Viewer", {
       runtime: lambda.Runtime.PYTHON_3_13,
@@ -100,7 +86,23 @@ export class ReadOnlyAccess extends Construct {
         retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
       }),
     });
-    viewerSecret.grantRead(viewerFn);
+    const stack = Stack.of(this);
+    const parameterArn = (name: string) => stack.formatArn({
+      service: "ssm", resource: "parameter", resourceName: name.replace(/^\//, ""),
+    });
+    const legacySecretArns = LEGACY_SECRET_NAMES.map(name => stack.formatArn({
+      service: "secretsmanager", resource: "secret", resourceName: `${name}-*`,
+      arnFormat: ArnFormat.COLON_RESOURCE_NAME,
+    }));
+    // No customer KMS key: the AWS-managed aws/ssm key policy admits account principals via SSM.
+    viewerFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["ssm:GetParameter", "ssm:PutParameter"],
+      resources: [parameterArn(VIEWER_PARAMETER_NAME)],
+    }));
+    viewerFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["secretsmanager:GetSecretValue"],
+      resources: [legacySecretArns[0]],
+    }));
     viewerFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ["cognito-idp:AdminGetUser", "cognito-idp:AdminCreateUser", "cognito-idp:AdminSetUserPassword"],
       resources: [props.userPool.userPoolArn],
@@ -117,10 +119,9 @@ export class ReadOnlyAccess extends Construct {
       properties: {
         UserPoolId: props.userPool.userPoolId,
         Username: VIEWER_USERNAME,
-        SecretId: VIEWER_SECRET_NAME,
+        ParameterName: VIEWER_PARAMETER_NAME,
       },
     });
-    viewer.node.addDependency(viewerSecret);
     viewer.applyRemovalPolicy(RemovalPolicy.RETAIN);
 
     const grafanaUser = this.grafanaUser = new iam.User(this, "GrafanaUser", {
@@ -139,20 +140,18 @@ export class ReadOnlyAccess extends Construct {
         retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY,
       }),
     });
-    const stack = Stack.of(this);
     const userArn = stack.formatArn({service: "iam", region: "", resource: "user", resourceName: GRAFANA_USERNAME});
     grafanaFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ["iam:CreateAccessKey", "iam:DeleteAccessKey"],
       resources: [userArn],
     }));
     grafanaFn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["secretsmanager:CreateSecret", "secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"],
-      resources: [stack.formatArn({
-        service: "secretsmanager",
-        resource: "secret",
-        resourceName: `${GRAFANA_SECRET_NAME}-*`,
-        arnFormat: ArnFormat.COLON_RESOURCE_NAME,
-      })],
+      actions: ["ssm:GetParameter", "ssm:PutParameter"],
+      resources: [parameterArn(GRAFANA_PARAMETER_NAME)],
+    }));
+    grafanaFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["secretsmanager:GetSecretValue"],
+      resources: [legacySecretArns[1]],
     }));
     const grafanaProvider = new cr.Provider(this, "GrafanaProvider", {
       onEventHandler: grafanaFn,
@@ -163,20 +162,17 @@ export class ReadOnlyAccess extends Construct {
     const grafanaKey = new CustomResource(this, "GrafanaCredential", {
       serviceToken: grafanaProvider.serviceToken,
       resourceType: "Custom::PantherGrafanaKey",
-      properties: {UserName: GRAFANA_USERNAME},
+      properties: {UserName: GRAFANA_USERNAME, ParameterName: GRAFANA_PARAMETER_NAME},
     });
     grafanaKey.node.addDependency(grafanaUser);
     grafanaKey.applyRemovalPolicy(RemovalPolicy.RETAIN);
-    this.grafanaSecretArn = grafanaKey.getAttString("SecretArn");
 
     const watchdog = iam.Role.fromRoleArn(this, "WatchdogRole", stack.formatArn({
       service: "iam", region: "", resource: "role", resourceName: "PantherWatchdogReadOnly",
     }), {mutable: true});
-    for (const secretArn of [viewerSecret.secretArn, this.grafanaSecretArn]) {
-      watchdog.addToPrincipalPolicy(new iam.PolicyStatement({
-        actions: ["secretsmanager:GetSecretValue"],
-        resources: [secretArn],
-      }));
-    }
+    watchdog.addToPrincipalPolicy(new iam.PolicyStatement({
+      actions: ["ssm:GetParameter"],
+      resources: [VIEWER_PARAMETER_NAME, GRAFANA_PARAMETER_NAME].map(parameterArn),
+    }));
   }
 }

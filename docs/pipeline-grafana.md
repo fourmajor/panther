@@ -1,33 +1,24 @@
-# Pipeline runs in Grafana
+# Grafana read-only CloudWatch access
 
-Pipeline runs are counted in CloudWatch namespace `Panther/Pipelines`, in `us-west-2`.
-The samples come from the same workshop records the session page lists, including
-transcription, audio assembly, 3D modeling, narration, asset and video generation,
-scene video, episode assembly, and video finishing. Step Functions executions are not
-the source. A run id or session id is never a dimension.
-
-Metrics, each with one dimension `Pipeline` (the run kind):
-
-- `RunsStarted`, `RunsSucceeded`, `RunsFailed` — count, emitted when a run is first
-  recorded or when it reaches that status
-- `RunDuration` — milliseconds from creation to the terminal update, average and p90
-
-Game is not a dimension. Each extra game would bill another metric per pipeline.
-A finished run from the last 14 days is published once by the existing 10-minute
-watcher. CloudWatch rejects older timestamps. Later status changes publish themselves.
-
-Import [`infra/grafana/pipeline-runs.json`](../infra/grafana/pipeline-runs.json).
-The dashboard time range is 30 days. Stat panels also show the last 24 hours and 7 days.
-The CloudWatch data source is the `datasource` variable. Region defaults to `us-west-2`.
-Re-import replaces the previous Step Functions panels.
+Panther no longer publishes custom CloudWatch metrics or keeps a CloudWatch dashboard.
+The `Panther/Pipelines` run counters, the `PantherPipelineRuns` dashboard and the importable
+Grafana dashboard were removed to stay inside CloudWatch's free tier (custom metrics bill per
+metric, dashboards bill beyond the free allowance). Pipeline status comes from the workshop
+pages and the pipeline watcher's alerts instead.
 
 ## Read-only data source
 
-CDK creates IAM user `panther-grafana-readonly` and one access key. The key is written
-only to Secrets Manager secret `panther/grafana-cloudwatch-readonly`.
-`PantherWatchdogReadOnly` can call `secretsmanager:GetSecretValue` on that secret's ARN
-and on `panther/viewer-credentials`. It cannot read other secrets. Do not create another
-user or key, and do not print the secret value. Do not rotate the key for a policy change.
+CDK creates IAM user `panther-grafana-readonly`. Its one access key is kept only in the
+SecureString parameter `/panther/grafana-cloudwatch-readonly` (Parameter Store standard tier,
+encrypted with the AWS-managed `aws/ssm` key, so there is no Secrets Manager or KMS key charge).
+`PantherWatchdogReadOnly` can call `ssm:GetParameter` on that parameter and on
+`/panther/viewer-credentials`. Do not create another user or key, and do not print the value.
+Do not rotate the key for a policy change. Read it with:
+
+```sh
+aws ssm get-parameter --name /panther/grafana-cloudwatch-readonly --with-decryption \
+  --query Parameter.Value --output text
+```
 
 The user's policy is:
 
@@ -68,5 +59,7 @@ The user's policy is:
 ```
 
 `logs:DescribeLogGroups` is only the list Grafana's data-source health check calls.
-It is not permission to read log events. This dashboard does not query logs, and it
-does not need `states:StartExecution` or any write.
+It is not permission to read log events, and the data source does not need
+`states:StartExecution` or any write. Built-in AWS namespaces (Lambda, Step Functions,
+DynamoDB) can still be charted; note that `GetMetricData` is billed per metric requested
+beyond the free API allowance, so keep refresh intervals long.
