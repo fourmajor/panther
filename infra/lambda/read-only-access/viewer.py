@@ -2,9 +2,8 @@
 
 The password is a SecureString parameter encrypted with the AWS-managed ``aws/ssm`` key.
 It is read once and sent only to Cognito. It is never logged, returned, or copied into
-the custom-resource response. When the parameter does not exist yet, the value is moved
-from the retired Secrets Manager secret (so the existing password keeps working), or a
-new password is generated.
+the custom-resource response. When the parameter does not exist yet (a fresh account),
+a new password is generated and stored.
 """
 
 import json
@@ -17,12 +16,10 @@ from botocore.exceptions import ClientError
 
 USERNAME = "penelope-viewer"
 PARAMETER_NAME = "/panther/viewer-credentials"
-# Retired Secrets Manager location. Read only to migrate an existing password.
-LEGACY_SECRET_NAME = "panther/viewer-credentials"
 
 
 def _clients():
-    return boto3.client("cognito-idp"), boto3.client("ssm"), boto3.client("secretsmanager")
+    return boto3.client("cognito-idp"), boto3.client("ssm")
 
 
 def _code(error):
@@ -43,21 +40,7 @@ def _decode(raw):
     return value
 
 
-def _legacy(secrets_client):
-    if secrets_client is None:
-        return None
-    try:
-        raw = secrets_client.get_secret_value(SecretId=LEGACY_SECRET_NAME)["SecretString"]
-    except ClientError as error:
-        if _code(error) in {"ResourceNotFoundException", "InvalidRequestException", "AccessDeniedException"}:
-            return None
-        _error(error)
-    except KeyError:
-        return None
-    return _decode(raw)
-
-
-def _password(ssm, secrets_client, parameter):
+def _password(ssm, parameter):
     if parameter != PARAMETER_NAME:
         raise ValueError("Unexpected credential location")
     try:
@@ -66,7 +49,7 @@ def _password(ssm, secrets_client, parameter):
     except ClientError as error:
         if _code(error) != "ParameterNotFound":
             _error(error)
-    value = _legacy(secrets_client) or _generated_password()
+    value = _generated_password()
     body = json.dumps({"username": USERNAME, "password": value})
     try:
         # No KeyId: SecureString uses the AWS-managed aws/ssm key, not a customer key.
@@ -129,7 +112,7 @@ def _ensure_user(cognito, pool, username):
             _error(error)
 
 
-def ensure_viewer(event, *, cognito, ssm, secrets_client=None):
+def ensure_viewer(event, *, cognito, ssm):
     if event.get("RequestType") not in {"Create", "Update", "Delete"}:
         raise ValueError("Invalid provisioning operation")
     physical = event.get("PhysicalResourceId") or USERNAME
@@ -140,7 +123,7 @@ def ensure_viewer(event, *, cognito, ssm, secrets_client=None):
     pool = props.get("UserPoolId")
     if username != USERNAME or not isinstance(pool, str) or not re.fullmatch(r"[\w-]{1,64}", pool):
         raise ValueError("Unexpected account")
-    password = _password(ssm, secrets_client, props.get("ParameterName"))
+    password = _password(ssm, props.get("ParameterName"))
     _ensure_user(cognito, pool, username)
     try:
         cognito.admin_set_user_password(
@@ -152,5 +135,5 @@ def ensure_viewer(event, *, cognito, ssm, secrets_client=None):
 
 
 def handler(event, _context):
-    cognito, ssm, secrets_client = _clients()
-    return ensure_viewer(event, cognito=cognito, ssm=ssm, secrets_client=secrets_client)
+    cognito, ssm = _clients()
+    return ensure_viewer(event, cognito=cognito, ssm=ssm)

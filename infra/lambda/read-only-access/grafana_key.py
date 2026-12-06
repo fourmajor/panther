@@ -1,8 +1,7 @@
 """Keep the Grafana reader's access key in Parameter Store, never in a response or log.
 
 The key is a SecureString parameter encrypted with the AWS-managed ``aws/ssm`` key.
-An existing key is moved from the retired Secrets Manager secret. A new key is only
-created when neither location holds one (a fresh account).
+A new key is only created when the parameter does not exist yet (a fresh account).
 """
 
 import json
@@ -12,12 +11,10 @@ from botocore.exceptions import ClientError
 
 USER_NAME = "panther-grafana-readonly"
 PARAMETER_NAME = "/panther/grafana-cloudwatch-readonly"
-# Retired Secrets Manager location. Read only to migrate the existing key.
-LEGACY_SECRET_NAME = "panther/grafana-cloudwatch-readonly"
 
 
 def _clients():
-    return boto3.client("iam"), boto3.client("ssm"), boto3.client("secretsmanager")
+    return boto3.client("iam"), boto3.client("ssm")
 
 
 def _code(error):
@@ -45,20 +42,6 @@ def _stored(ssm):
     return True
 
 
-def _legacy(secrets_client):
-    if secrets_client is None:
-        return None
-    try:
-        raw = secrets_client.get_secret_value(SecretId=LEGACY_SECRET_NAME)["SecretString"]
-    except ClientError as error:
-        if _code(error) in {"ResourceNotFoundException", "InvalidRequestException", "AccessDeniedException"}:
-            return None
-        raise RuntimeError(_code(error)) from None
-    except KeyError:
-        return None
-    return _complete(raw, "Retired")
-
-
 def _put(ssm, body):
     # No KeyId: SecureString uses the AWS-managed aws/ssm key, not a customer key.
     ssm.put_parameter(
@@ -67,7 +50,7 @@ def _put(ssm, body):
     )
 
 
-def ensure_grafana_key(event, *, iam, ssm, secrets_client=None):
+def ensure_grafana_key(event, *, iam, ssm):
     if event.get("RequestType") not in {"Create", "Update", "Delete"}:
         raise ValueError("Invalid provisioning operation")
     physical = event.get("PhysicalResourceId") or PARAMETER_NAME
@@ -78,14 +61,6 @@ def ensure_grafana_key(event, *, iam, ssm, secrets_client=None):
     if props.get("UserName") != USER_NAME:
         raise ValueError("Unexpected principal")
     if _stored(ssm):
-        return result
-    body = _legacy(secrets_client)
-    if body:
-        try:
-            _put(ssm, body)
-        except ClientError as error:
-            if _code(error) != "ParameterAlreadyExists":
-                raise RuntimeError(_code(error)) from None
         return result
     try:
         created = iam.create_access_key(UserName=USER_NAME)["AccessKey"]
@@ -106,5 +81,5 @@ def ensure_grafana_key(event, *, iam, ssm, secrets_client=None):
 
 
 def handler(event, _context):
-    iam, ssm, secrets_client = _clients()
-    return ensure_grafana_key(event, iam=iam, ssm=ssm, secrets_client=secrets_client)
+    iam, ssm = _clients()
+    return ensure_grafana_key(event, iam=iam, ssm=ssm)

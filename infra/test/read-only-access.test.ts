@@ -44,7 +44,7 @@ test("grafana and viewer credentials are SecureString parameters, not secrets or
   assert.match(body, /ec2:DescribeRegions/);
   assert.match(body, /tag:GetResources/);
   assert.match(body, /logs:DescribeLogGroups/);
-  assert.doesNotMatch(body, /secretsmanager:CreateSecret/);
+  assert.doesNotMatch(body, /secretsmanager:/);
   assert.doesNotMatch(body, /kms:/);
   assert.match(body, /PantherWatchdogReadOnly/);
   assert.match(body, /penelope-viewer/);

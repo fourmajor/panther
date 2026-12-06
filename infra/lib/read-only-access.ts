@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { ArnFormat, CustomResource, Duration, RemovalPolicy, Stack } from "aws-cdk-lib";
+import { CustomResource, Duration, RemovalPolicy, Stack } from "aws-cdk-lib";
 import { Construct } from "constructs";
 import * as cognito from "aws-cdk-lib/aws-cognito";
 import * as cr from "aws-cdk-lib/custom-resources";
@@ -14,7 +14,6 @@ export const VIEWER_PARAMETER_NAME = "/panther/viewer-credentials";
 export const GRAFANA_USERNAME = "panther-grafana-readonly";
 export const GRAFANA_PARAMETER_NAME = "/panther/grafana-cloudwatch-readonly";
 /** Retired Secrets Manager names. Read only to move existing values into Parameter Store. */
-const LEGACY_SECRET_NAMES = ["panther/viewer-credentials", "panther/grafana-cloudwatch-readonly"];
 
 export function catalogReaders(users: readonly string[], elevated: {
   publishers: readonly string[];
@@ -90,18 +89,10 @@ export class ReadOnlyAccess extends Construct {
     const parameterArn = (name: string) => stack.formatArn({
       service: "ssm", resource: "parameter", resourceName: name.replace(/^\//, ""),
     });
-    const legacySecretArns = LEGACY_SECRET_NAMES.map(name => stack.formatArn({
-      service: "secretsmanager", resource: "secret", resourceName: `${name}-*`,
-      arnFormat: ArnFormat.COLON_RESOURCE_NAME,
-    }));
     // No customer KMS key: the AWS-managed aws/ssm key policy admits account principals via SSM.
     viewerFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ["ssm:GetParameter", "ssm:PutParameter"],
       resources: [parameterArn(VIEWER_PARAMETER_NAME)],
-    }));
-    viewerFn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["secretsmanager:GetSecretValue"],
-      resources: [legacySecretArns[0]],
     }));
     viewerFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ["cognito-idp:AdminGetUser", "cognito-idp:AdminCreateUser", "cognito-idp:AdminSetUserPassword"],
@@ -148,10 +139,6 @@ export class ReadOnlyAccess extends Construct {
     grafanaFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ["ssm:GetParameter", "ssm:PutParameter"],
       resources: [parameterArn(GRAFANA_PARAMETER_NAME)],
-    }));
-    grafanaFn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["secretsmanager:GetSecretValue"],
-      resources: [legacySecretArns[1]],
     }));
     const grafanaProvider = new cr.Provider(this, "GrafanaProvider", {
       onEventHandler: grafanaFn,
