@@ -78,6 +78,7 @@ const domain = new PantherDomainStack(app, "PantherDomain", {
   crossRegionReferences: true,
   domainName,
   legacyDomainName,
+  terminationProtection: true,
   description: "Public DNS and global certificate foundation for the Panther web application",
 });
 

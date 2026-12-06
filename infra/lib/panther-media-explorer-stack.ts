@@ -221,7 +221,9 @@ export class PantherMediaExplorerStack extends Stack {
         },
       ],
       domainNames: [props.domainName, props.legacyDomainName],
-      minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
+      // TLS 1.3 only. CloudFront offers hybrid post-quantum key exchange only on TLS 1.3, so this
+      // also refuses TLS 1.2 clients (older than roughly Android 10 / iOS 12.2 / 2018 browsers).
+      minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_3_2025,
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
     });
     const siteUrl = `https://${props.domainName}`;
