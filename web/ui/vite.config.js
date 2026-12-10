@@ -1,7 +1,9 @@
+import path from "node:path";
 import { defineConfig } from "vite";
 import tailwindcss from "@tailwindcss/vite";
 export default defineConfig({
   define: { "process.env.NODE_ENV": '"production"' },
+  resolve: { alias: { "@": path.resolve(import.meta.dirname, "src") } },
   plugins: [tailwindcss(), {
     name: "panther-clean-generated-whitespace",
     generateBundle(_options, bundle) {

@@ -256,10 +256,9 @@ export class PantherMediaExplorerStack extends Stack {
       preventUserExistenceErrors: true,
       enableTokenRevocation: true,
       authSessionValidity: Duration.minutes(3),
-      accessTokenValidity: Duration.hours(1),
-      idTokenValidity: Duration.hours(1),
+      accessTokenValidity: Duration.hours(24),
+      idTokenValidity: Duration.hours(24),
       refreshTokenValidity: Duration.days(3650),
-      refreshTokenRotationGracePeriod: Duration.seconds(60),
       oAuth: {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.PROFILE, cognito.OAuthScope.EMAIL, cognito.OAuthScope.COGNITO_ADMIN],
@@ -267,6 +266,12 @@ export class PantherMediaExplorerStack extends Stack {
         logoutUrls: [`${siteUrl}/`],
       },
     });
+    // Explicitly disable refresh-token rotation so multi-tab requests, dropped
+    // responses, or mobile sleep never invalidate the 10-year refresh token.
+    (userPoolClient.node.defaultChild as cognito.CfnUserPoolClient).addPropertyOverride(
+      "RefreshTokenRotation",
+      { Feature: "DISABLED" },
+    );
 
     const mediaApiLogGroup = new logs.LogGroup(this, "MediaApiLogGroup", {
       retention: logs.RetentionDays.ONE_MONTH,
@@ -280,11 +285,14 @@ export class PantherMediaExplorerStack extends Stack {
       authFlows: { userPassword: true },
       preventUserExistenceErrors: true,
       enableTokenRevocation: true,
-      accessTokenValidity: Duration.hours(1),
-      idTokenValidity: Duration.hours(1),
+      accessTokenValidity: Duration.hours(24),
+      idTokenValidity: Duration.hours(24),
       refreshTokenValidity: Duration.days(3650),
-      refreshTokenRotationGracePeriod: Duration.seconds(60),
     });
+    (cliClient.node.defaultChild as cognito.CfnUserPoolClient).addPropertyOverride(
+      "RefreshTokenRotation",
+      { Feature: "DISABLED" },
+    );
     const mediaApiFunction = new lambda.Function(this, "MediaApiFunction", {
       runtime: lambda.Runtime.PYTHON_3_13,
       architecture: lambda.Architecture.ARM_64,

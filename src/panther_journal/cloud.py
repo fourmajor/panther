@@ -129,22 +129,27 @@ def refresh_lock():
         os.close(descriptor)
 
 
-def token(config):
+def token(config, force_refresh=False):
     store = credential_store()
     nested = store.refresh_lock() if isinstance(store, EncryptedSessionStore) else nullcontext()
     with refresh_lock(), nested:
         session = saved_session()
         if not session or session.get("clientId") != config["clientId"]:
             raise click.ClickException("Sign in first: panther login --username YOUR_USERNAME")
-        if session["expiresAt"] <= time.time() + 60:
+        if force_refresh or session["expiresAt"] <= time.time() + 60:
             try:
                 result = cognito(config).get_tokens_from_refresh_token(
                     ClientId=config["clientId"],
                     RefreshToken=session["refreshToken"],
                 )["AuthenticationResult"]
                 session = remember(result, session["username"], config, session["refreshToken"])
-            except (BotoCoreError, ClientError, KeyError):
-                raise click.ClickException("Your session expired. Run panther login again.")
+            except ClientError as error:
+                code = error.response.get("Error", {}).get("Code")
+                if code in {"NotAuthorizedException", "UserNotFoundException", "InvalidParameterException"}:
+                    raise click.ClickException("Your session expired. Run panther login again.")
+                raise click.ClickException("Could not reach Panther authentication. Check your connection and retry.")
+            except (BotoCoreError, KeyError):
+                raise click.ClickException("Could not reach Panther authentication. Check your connection and retry.")
         return session["idToken"]
 
 
@@ -158,6 +163,15 @@ def api(config, method, route, **kwargs):
             allow_redirects=False,
             **kwargs,
         )
+        if response.status_code == 401:
+            response = requests.request(
+                method,
+                config["apiUrl"].rstrip("/") + route,
+                headers={"Authorization": f"Bearer {token(config, force_refresh=True)}"},
+                timeout=30,
+                allow_redirects=False,
+                **kwargs,
+            )
         if response.status_code in (401, 403):
             raise click.ClickException("Access denied or session expired. Run panther login again.")
         if response.status_code >= 400:
