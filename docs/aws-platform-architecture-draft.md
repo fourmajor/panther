@@ -309,7 +309,17 @@ It adds no VPC, NAT Gateway, EC2 instance, load balancer, database, or always-ru
 
 ## Domain and DNS
 
-The primary application domain is `panther.place`. Route 53 domain registration is an unavoidable
+The primary application domain is `panther.fourmajor.com`. Its DNS lives with the `fourmajor.com`
+zone outside this account: a DNS-only CNAME points it at the CloudFront distribution, and the ACM
+validation CNAME for the `PantherDomain` certificate is added there by hand when a certificate is
+first requested. Validation is otherwise automatic and renewals need no further action.
+
+The previous domain, `panther.place`, is retired. It stays on the distribution and certificate only
+so that requests for it reach a path-preserving permanent redirect to the primary domain, and the
+web app sends any browser that loads it to the same path on the primary domain. It is not renewed;
+once its registration lapses, the legacy name, its certificate, and its hosted zone are removed.
+
+The legacy domain was registered as follows. Route 53 domain registration is an unavoidable
 manual API operation because CloudFormation and CDK do not support domain registrations. Route 53
 also creates a temporary public hosted zone as a side effect. Panther creates its authoritative
 hosted zone in the `PantherDomain` CDK stack; after registration completes, the registrar is pointed

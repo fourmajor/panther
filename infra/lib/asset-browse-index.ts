@@ -13,6 +13,8 @@ import * as apigw from "aws-cdk-lib/aws-apigatewayv2";
 import * as integrations from "aws-cdk-lib/aws-apigatewayv2-integrations";
 import { Construct } from "constructs";
 import {assetCatalogPartitions} from "./asset-catalog-contract";
+import { opsAlertsTopic } from "./ops-alerts";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 export class AssetBrowseIndex extends Construct {
   readonly table: dynamodb.Table;
@@ -50,7 +52,7 @@ export class AssetBrowseIndex extends Construct {
     });
     const create = (name: string, handler: string) => {
       const fn = new lambda.Function(this, name, {
-        runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+        runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
         handler, timeout: Duration.seconds(25), memorySize: 512,
         code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
           exclude: ["**/__pycache__/**", "**/*.pyc"],
@@ -67,8 +69,12 @@ export class AssetBrowseIndex extends Construct {
       return fn;
     };
     const writer = create("Writer", "browse_index.event_handler");
+    // Failed async invocations alert the org ops topic. The message carries the original event
+    // payload, and the index can be rebuilt from storage (IndexMaintenance), so no separate
+    // replay queue is needed. Lambda allows one on-failure destination per function.
+    // `failures` remains the EventBridge target dead-letter queue below.
     writer.configureAsyncInvoke({ retryAttempts: 2, maxEventAge: Duration.hours(6),
-      onFailure: new destinations.SqsDestination(failures) });
+      onFailure: new destinations.SnsDestination(opsAlertsTopic(this)) });
     const rule = new events.Rule(this, "AssetChanged", {
       eventPattern: { source: ["aws.s3"], detailType: ["Object Created"],
         detail: { bucket: { name: [props.bucket.bucketName] },

@@ -1,0 +1,90 @@
+name: Deploy Foundation
+
+# Manual only. PantherFoundation (asset buckets, cost alert topic) is deliberately not part of the
+# push-triggered Deploy workflow. Run it from main with:
+#   gh workflow run foundation-deploy.yml --ref main
+# Add `-f delete_retired_secrets=true` to also schedule deletion of the two retired secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      delete_retired_secrets:
+        description: Also schedule deletion (7-day recovery window) of the two retired Secrets Manager secrets
+        type: boolean
+        default: false
+
+# Same group as Deploy, so the two never run at once.
+concurrency:
+  group: panther-main-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  foundation:
+    if: github.repository == 'fourmajor/panther'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Only run from main
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" != workflow_dispatch || "$REF" != refs/heads/main ]]; then
+            echo "::error::Foundation deploys run only by manual dispatch on refs/heads/main (got ${EVENT} on ${REF})."
+            exit 1
+          fi
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15"
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: infra
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::223663280572:role/PantherGitHubDeploy
+          aws-region: us-west-2
+          role-duration-seconds: 3600
+      - name: Write identities outside the checkout
+        env:
+          PANTHER_IDENTITIES: ${{ secrets.PANTHER_IDENTITIES }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys
+          raw = os.environ.get("PANTHER_IDENTITIES", "")
+          if not raw.strip():
+              sys.exit("Set the PANTHER_IDENTITIES secret to the private identities JSON.")
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "panther-identities.json"
+          path.write_text(raw)
+          path.chmod(0o600)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write(f"PANTHER_IDENTITIES_FILE={path}\n")
+          PY
+      - name: Build
+        run: npm run build
+        working-directory: infra
+      - name: 1. Diff PantherFoundation and block replacements or Organizations changes
+        shell: bash
+        working-directory: infra
+        run: |
+          npx cdk diff PantherFoundation --exclusively --method=template --no-color \
+            --context account=223663280572 2>&1 | tee "$RUNNER_TEMP/foundation-diff.txt"
+          python3 ../ops/foundation-diff-guard.py "$RUNNER_TEMP/foundation-diff.txt"
+      - name: 2. Deploy PantherFoundation
+        working-directory: infra
+        run: npx cdk deploy PantherFoundation --exclusively --require-approval never --context account=223663280572
+      - name: 3. Schedule deletion of the retired secrets (7-day recovery window)
+        if: ${{ inputs.delete_retired_secrets }}
+        run: bash ops/delete-retired-secrets.sh

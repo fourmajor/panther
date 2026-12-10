@@ -18,6 +18,10 @@ test("github deploy role trusts only this repo's main branch", () => {
     Url: "https://token.actions.githubusercontent.com",
     ClientIDList: ["sts.amazonaws.com"],
   });
+  template.hasResource("Custom::AWSCDKOpenIdConnectProvider", {
+    DeletionPolicy: "Retain",
+    UpdateReplacePolicy: "Retain",
+  });
   template.hasResourceProperties("AWS::IAM::Role", {
     RoleName: "PantherGitHubDeploy",
     MaxSessionDuration: 7200,

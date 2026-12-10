@@ -148,19 +148,19 @@ def refresh_for_maintenance(media, reference, *, write):
             time.sleep(random.uniform(0.05, 0.15) * (2 ** attempt))
 
 
-def page(game, section, cursor=None, *, selection=None):
+def page(game, section, cursor=None, *, selection=None, consistent=True, tags=True):
     if section not in SECTIONS:
         raise ValueError("Invalid asset section")
     if (
         not table()
-        .get_item(Key={"pk": f"v{VERSION}#catalog", "sk": "ready"}, ConsistentRead=True)
+        .get_item(Key={"pk": f"v{VERSION}#catalog", "sk": "ready"}, ConsistentRead=consistent)
         .get("Item")
     ):
         raise IndexNotReady(
             "The catalog upgrade is being prepared. No assets have been removed; please retry shortly."
         )
     pk = partition(game, section)
-    args = {"KeyConditionExpression": Key("pk").eq(pk), "Limit": selection['limit'] if selection else 100, "ConsistentRead": True}
+    args = {"KeyConditionExpression": Key("pk").eq(pk), "Limit": selection['limit'] if selection else 100, "ConsistentRead": consistent}
     if cursor:
         try:
             key = json.loads(base64.urlsafe_b64decode(cursor))
@@ -200,7 +200,7 @@ def page(game, section, cursor=None, *, selection=None):
                 table()
                 .get_item(
                     Key={"pk": partition(game, "all"), "sk": asset["key"][:-3] + ".json"},
-                    ConsistentRead=True,
+                    ConsistentRead=consistent,
                 )
                 .get("Item")
             )
@@ -209,7 +209,7 @@ def page(game, section, cursor=None, *, selection=None):
         assets = [asset for asset in assets if unpaired(asset)]
     import user_metadata
     from tag_management import project
-    events = user_metadata.tag_events(game)
+    events = user_metadata.tag_events(game) if tags else []
     assets = [project(asset, events) for asset in assets] if events else assets
     if selection:
         import asset_browser
@@ -223,6 +223,99 @@ def page(game, section, cursor=None, *, selection=None):
         else None,
         "catalogVersion": VERSION,
     }
+
+
+def range_condition(pk, start):
+    """One equality on the partition key and one lower bound on the sort key.
+
+    DynamoDB allows a single condition per key. The upper bound is applied to
+    the returned rows, not as a second sort-key comparison.
+    """
+    return Key("pk").eq(pk) & Key("sk").gte(start)
+
+
+def comparison_counts(condition):
+    """Count comparison operators touching each key in a condition tree."""
+    counts = {}
+
+    def walk(node):
+        expression = node.get_expression()
+        if expression.get("operator") == "AND":
+            for child in expression["values"]:
+                walk(child)
+            return
+        attribute = expression["values"][0]
+        name = attribute.name
+        counts[name] = counts.get(name, 0) + 1
+
+    walk(condition)
+    return counts
+
+
+def gather(game, section, *, consistent=False):
+    """Read one catalog section in parallel key ranges. Same rows as paging it."""
+    if section not in SECTIONS:
+        raise ValueError("Invalid asset section")
+    if (
+        not table()
+        .get_item(Key={"pk": f"v{VERSION}#catalog", "sk": "ready"}, ConsistentRead=consistent)
+        .get("Item")
+    ):
+        raise IndexNotReady(
+            "The catalog upgrade is being prepared. No assets have been removed; please retry shortly."
+        )
+    pk = partition(game, section)
+    prefix = f"games/{game}/assets/"
+    cuts = [prefix + letter for letter in ("", "9", "d", "h", "l", "p", "t")]
+    ends = cuts[1:] + [prefix + "{"]
+
+    def span(bounds):
+        start, end = bounds
+        found, cursor, pages = [], None, 0
+        try:
+            while pages < 40:
+                args = {
+                    "KeyConditionExpression": range_condition(pk, start),
+                    "ConsistentRead": consistent,
+                    "Limit": 100,
+                }
+                if cursor:
+                    args["ExclusiveStartKey"] = cursor
+                page = table().query(**args)
+                crossed = False
+                for item in page.get("Items", []):
+                    if item["sk"] >= end:
+                        crossed = True
+                        break
+                    found.append(item)
+                if crossed:
+                    return found, True
+                cursor = page.get("LastEvaluatedKey")
+                pages += 1
+                if not cursor:
+                    return found, True
+            return found, False
+        except ClientError:
+            return found, False
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        parts = list(pool.map(span, zip(cuts, ends)))
+    rows, complete = [], True
+    for found, done in parts:
+        rows.extend(found)
+        complete = complete and done
+    import asset_archive
+
+    archived = set()
+    try:
+        for offset in range(0, len(rows), 100):
+            archived.update(asset_archive.archived_keys(game, [item["sk"] for item in rows[offset:offset + 100]]))
+    except (ClientError, ValueError, RuntimeError):
+        archived = set()
+    assets = [json.loads(item["payload"]) for item in rows if item["sk"] not in archived]
+    return assets, complete
 
 
 def records(game, keys):

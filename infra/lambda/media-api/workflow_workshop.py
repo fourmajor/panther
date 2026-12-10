@@ -124,6 +124,12 @@ def source_view(kind, key):
               "title": title[:240], "status": status(job["status"]), "sourceStatus": job["status"],
               "createdAt": job.get("createdAt", 0), "sessionId": job.get("sessionId"), "stages": stages,
               "note": note, "observedAt": int(time.time()), "source": "durable-job", "workflowVersion": job.get("workflowVersion")}
+    completed = job.get("completedAt")
+    if completed not in (None, "") and not isinstance(completed, bool):
+        try:
+            result["completedAt"] = int(completed)
+        except (TypeError, ValueError):
+            pass
     recovery = job.get("recovery") if kind == "editorial" and isinstance(job.get("recovery"), dict) else {}
     reused = recovery.get("reusedStages")
     if isinstance(reused, list):
@@ -269,6 +275,82 @@ def remember_worker(body):
     return {"worker": name, "seenAt": now, "status": "ready"}
 
 
+class IndexBound(RuntimeError):
+    pass
+
+
+def game_items(game, consistent=True):
+    items, cursor = [], None
+    for _ in range(10):
+        args = {"KeyConditionExpression": Key("pk").eq("GAME#" + game), "Limit": 50, "ConsistentRead": consistent}
+        if cursor:
+            args["ExclusiveStartKey"] = cursor
+        page = INDEX.query(**args)
+        items.extend(page.get("Items", []))
+        cursor = page.get("LastEvaluatedKey")
+        if not cursor:
+            return items
+    raise IndexBound("Session pipeline index exceeds its supported bound.")
+
+
+_CATALOG_CACHE = {}
+
+
+def catalog_assets(game, sections=("all",)):
+    """Read the materialized catalog. Never scans object storage.
+
+    Session pages reuse a short in-memory copy so a detail view does not repeat
+    the list's catalog walk. Eventual reads are enough for this projection.
+    """
+    import time
+    import browse_index
+    from session_pages import catalog_page_limit
+
+    key = (game, tuple(sections))
+    cached = _CATALOG_CACHE.get(key)
+    now = time.time()
+    if cached and now - cached[0] < 300:
+        return cached[1], cached[2]
+    if sections == ("all",):
+        assets, complete = browse_index.gather(game, "all", consistent=False)
+        if complete:
+            _CATALOG_CACHE[key] = (now, assets, complete)
+        return assets, complete
+
+    def read_section(section):
+        found, cursor, pages, done = [], None, 0, True
+        while pages < catalog_page_limit():
+            page = browse_index.page(game, section, cursor, consistent=False, tags=False)
+            found.extend(page.get("assets") or [])
+            cursor = page.get("cursor")
+            pages += 1
+            if not cursor:
+                break
+        else:
+            if cursor:
+                done = False
+        return found, done
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(3, len(sections))) as pool:
+        loaded = list(pool.map(read_section, sections))
+    assets, seen, complete = [], set(), True
+    for found, done in loaded:
+        complete = complete and done
+        for asset in found:
+            identity = asset.get("key") if isinstance(asset, dict) else None
+            if identity and identity in seen:
+                continue
+            if identity:
+                seen.add(identity)
+            assets.append(asset)
+    _CATALOG_CACHE[key] = (now, assets, complete)
+    if len(_CATALOG_CACHE) > 16:
+        oldest = min(_CATALOG_CACHE, key=lambda item: _CATALOG_CACHE[item][0])
+        _CATALOG_CACHE.pop(oldest, None)
+    return assets, complete
+
+
 def handler(event, _context):
     claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
     route = event.get("routeKey")
@@ -319,20 +401,47 @@ def handler(event, _context):
         marker = get(INDEX, **STATE)
         if not marker or set(marker.get("sources", [])) != set(SOURCES):
             return reply(503, {"error": "Workflow history is being indexed; the library is not complete yet."})
-        if q.get("view") == "session-pipeline":
+        if q.get("view") in {"session-pipeline", "session-pages"}:
             from session_pipeline import session_of, view as session_view
-            items, cursor = [], None
-            for _ in range(10):
-                args = {"KeyConditionExpression": Key("pk").eq("GAME#" + game), "Limit": 50, "ConsistentRead": True}
-                if cursor:
-                    args["ExclusiveStartKey"] = cursor
-                page = INDEX.query(**args)
-                items.extend(page.get("Items", []))
-                cursor = page.get("LastEvaluatedKey")
-                if not cursor:
-                    break
-            else:
-                return reply(503, {"error": "Session pipeline index exceeds its supported bound."})
+            if q.get("view") == "session-pages":
+                import browse_index
+                from session_pages import assemble
+                if q.get("sessionId") is not None and not q.get("sessionId"):
+                    raise ValueError("Invalid session")
+                part = q.get("part") or ("full" if q.get("sessionId") else "shell")
+                if part not in {"shell", "full", "cards"}:
+                    raise ValueError("Invalid session page")
+                # The list paints from the session, video, and novel sections.
+                # Card thumbnails and excerpts are a separate small projection.
+                # A detail's full library is the whole catalog.
+                sections = ("sessions", "videos", "novels") if part == "shell" else ("all",)
+                try:
+                    items = game_items(game, consistent=False)
+                    assets, complete = catalog_assets(game, sections)
+                except IndexBound as exc:
+                    return reply(503, {"error": str(exc)})
+                except browse_index.IndexNotReady as exc:
+                    return reply(503, {"error": str(exc)})
+                except KeyError:
+                    return reply(503, {"error": "Session catalog is not configured."})
+                body = assemble(game, assets, items, session_id=q.get("sessionId") or None, assets_complete=complete)
+                body["scope"] = part
+                if part == "cards":
+                    body["sessions"] = [
+                        {
+                            "id": card["id"],
+                            "thumbnailKey": card.get("thumbnailKey"),
+                            "excerptKey": card.get("excerptKey"),
+                            "excerptLabel": card.get("excerptLabel"),
+                        }
+                        for card in body["sessions"]
+                    ]
+                    body["session"] = None
+                return reply(200, body)
+            try:
+                items = game_items(game)
+            except IndexBound as exc:
+                return reply(503, {"error": str(exc)})
             observations = []
             for item in items:
                 sid = session_of(item)

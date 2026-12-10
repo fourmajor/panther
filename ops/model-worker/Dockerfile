@@ -1,4 +1,4 @@
-FROM node:22-bookworm
+FROM node:26-bookworm
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 WORKDIR /opt/panther
 COPY infra/package.json infra/package-lock.json ./infra/
@@ -7,7 +7,7 @@ RUN chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH"
 COPY infra/bin ./infra/bin
 COPY infra/lib ./infra/lib
 COPY infra/test ./infra/test
-COPY infra/tsconfig.json ./infra/tsconfig.json
+COPY infra/tsconfig.json infra/runtime-targets.json ./infra/
 COPY infra/browser-tests ./infra/browser-tests
 COPY infra/lambda ./infra/lambda
 COPY src/panther_journal/editorial-plan.json ./src/panther_journal/editorial-plan.json

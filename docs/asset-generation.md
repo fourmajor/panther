@@ -12,10 +12,10 @@ character portraits), videos, narration and text when their API workers are heal
 The hosted broker currently supports image generation; it does not advertise
 standalone video, narration or text jobs that its workers cannot execute.
 
-Hosted image model choices are `gpt-image-1`, `gpt-image-1.5` and `gpt-image-1-mini`.
+Hosted image options default to `gpt-image-2.6-flare` and still offer `gpt-image-2` until its 10 Feb 2027 shutdown. New requests cannot select `gpt-image-1`, `gpt-image-1.5` or `gpt-image-1-mini`; historical jobs with retained provider responses can still publish under their original model ID.
 Local Generate Asset additionally discovers active fal text-to-image models through the
-read-only catalog API. The visible picker is curated to FLUX 1.1 Pro, FLUX 1 Schnell,
-GPT Image 1.5 and GPT Image Mini. fal choices appear only when their active executable
+read-only catalog API. The visible picker is curated to FLUX 1.1 Pro, GPT Image 2.6 Flare and GPT Image 2.
+fal choices appear only when their active executable
 contracts are available. FLUX 1.1 Pro is the active improved successor to FLUX 1 Pro;
 the original endpoint is not advertised without active capability metadata. Models requiring an initial
 image, extra credentials or other unsupported required inputs are excluded rather than
@@ -40,7 +40,7 @@ identity and poll only validated queue URLs. Unknown POST outcomes never automat
 resubmit; existing complete receipts publish without another inference. Original PNG,
 JPEG or WebP bytes and exact request/response lineage remain immutable. The selected
 model endpoint and actual fal request ID are retained in generation provenance.
-The configured default remains `gpt-image-1`. Visual styles use the game's default
+The configured default is `gpt-image-2.6-flare`, sent at quality `medium` and complexity `high`. `gpt-image-2` stays selectable (without `complexity`) until 10 Feb 2027. Visual styles use the game's default
 unless explicitly selected. Local video offers the established fal model profiles,
 with a pinned same-game starting image for image-to-video models. Narration uses
 Eleven v3 and actual configured voices, preserving the prompt as the words to speak.

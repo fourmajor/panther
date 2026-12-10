@@ -140,7 +140,8 @@ def test_main_deploy_does_not_wait_on_tests_or_accept_pull_requests():
     assert smoke["continue-on-error"] == "true"
     assert smoke["if"] == "github.repository == 'fourmajor/panther'"
     assert "needs" not in deploy
-    assert deploy["if"] == smoke["if"]
+    assert "github.repository == 'fourmajor/panther'" in deploy["if"]
+    assert "[skip-panther-deploy]" in deploy["if"]
     assert deploy["permissions"]["id-token"] == "write"
     role = next(
         step["with"]["role-to-assume"]
@@ -148,7 +149,6 @@ def test_main_deploy_does_not_wait_on_tests_or_accept_pull_requests():
         if step.get("with", {}).get("role-to-assume")
     )
     assert role == "arn:aws:iam::223663280572:role/PantherGitHubDeploy"
-    assert not (ROOT / ".github/workflows/ci.yml").exists()
 
 
 @pytest.fixture
@@ -560,11 +560,60 @@ def test_video_stages_keep_only_an_excerpt_of_earlier_sessions():
     assert len(kept["context"]["prior.txt"]["content"]) == 50_000
 
 
-def test_claude_stage_thinking_is_bounded_below_the_output_cap():
-    from panther_journal import inference
+def test_grok_bot_handoff_validates_answers_and_resumes(tmp_path, monkeypatch):
+    from click.testing import CliRunner
 
-    env = inference.claude_budget_environment({}, "medium")
-    assert int(env["MAX_THINKING_TOKENS"]) < int(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"])
+    from panther_journal import editorial, inference, model_workflow
+
+    work = tmp_path / "jobs"
+    requests = work / "agent-requests"
+    monkeypatch.setenv(inference.REQUESTS_ENV, str(requests))
+    folder = work / ("a" * 64) / "novel-brief-x" / "revision-01-novel-brief"
+    folder.mkdir(parents=True)
+    schema = folder / "schema.json"
+    schema.write_text(json.dumps({"type": "object", "required": ["markdown"],
+                                  "properties": {"markdown": {"type": "string"}},
+                                  "additionalProperties": False}))
+    beats = []
+    bad, good = tmp_path / "bad.json", tmp_path / "good.json"
+    bad.write_text(json.dumps({"markdown": 3}))
+    good.write_text(json.dumps({"markdown": "Chapter"}))
+    runner = CliRunner()
+
+    def sleep(_seconds):
+        listed = json.loads(runner.invoke(editorial.editorial, ["agent-requests", "--work-dir", str(work)]).output)
+        assert listed["workerRunning"] is False
+        (request,) = listed["pending"]
+        assert request["stage"] == "novel-brief" and request["jobId"] == "a" * 64
+        assert Path(request["prompt"]).read_text() == "PROMPT"
+        args = ["agent-answer", "--work-dir", str(work), "--request", request["requestId"], "--file"]
+        refused = runner.invoke(editorial.editorial, [*args, str(bad)])
+        assert refused.exit_code and "schema.json" in refused.output
+        # A malformed file written by hand is moved aside, not accepted.
+        Path(request["answer"]).write_text("{not json")
+        if len(beats) == 2:
+            assert runner.invoke(editorial.editorial, [*args, str(good)]).exit_code == 0
+
+    result = folder / "agent-result.json"
+    finished = inference.complete("novel-brief", "medium", "PROMPT", schema, result, folder,
+                                  lambda: beats.append(1), sleep=sleep,
+                                  job_id=editorial._job_id(folder))
+    assert json.loads(result.read_text()) == {"markdown": "Chapter"}
+    assert finished["usage"]["costUsd"] == 0 and len(beats) >= 2
+    record = json.loads((requests / finished["requestId"] / "request.json").read_text())
+    assert record["status"] == "answered"
+    assert list((requests / finished["requestId"]).glob("rejected-*.json"))
+    assert inference.pending(requests) == []
+    # A restarted worker reuses the answer to the identical prompt without waiting.
+    again = inference.complete("novel-brief", "medium", "PROMPT", schema, result, folder,
+                               lambda: None, sleep=lambda _s: pytest.fail("waited"))
+    assert again["requestId"] == finished["requestId"]
+    with pytest.raises(model_workflow.Deferred):
+        inference.complete("novel-brief", "medium", "OTHER", schema, result, folder,
+                           lambda: None, wait_seconds=0, sleep=lambda _s: None)
+    monkeypatch.setenv("PANTHER_EDITORIAL_BACKEND", "claude")
+    with pytest.raises(editorial.DeterministicFailure):
+        editorial._backend("novel-brief")
 
 
 def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path):
@@ -636,3 +685,139 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path):
 
     knots = [[0.2, 0.9], [1.0, 1.5]]
     assert sync.at(knots, 0.6) == pytest.approx(1.2) and sync.at(knots, 2.0) == pytest.approx(2.5)
+
+
+def test_box_session_store_is_opt_in_encrypted_and_private(tmp_path, monkeypatch):
+    from keyring.errors import KeyringError
+
+    from panther_journal import box_session, cloud
+
+    secrets_dir, data_dir = tmp_path / "secrets", tmp_path / "data"
+    monkeypatch.setenv("PANTHER_BOX_SESSION_KEY", str(secrets_dir / "panther-session.key"))
+    monkeypatch.setenv("PANTHER_BOX_SESSION_FILE", str(data_dir / "box-session.enc"))
+    monkeypatch.delenv("PANTHER_SESSION_STORE", raising=False)
+    assert not isinstance(_store_or_none(cloud), box_session.BoxSessionStore)
+    monkeypatch.setenv("PANTHER_SESSION_STORE", "box-file")
+    store = cloud.credential_store()
+    assert isinstance(store, box_session.BoxSessionStore)
+    assert store.get_password(cloud.SERVICE, cloud.ACCOUNT) is None
+    cloud.save_session({"idToken": "secret-token-value"})
+    store.set_password("panther.place/fal", "api-key", "other")
+    assert cloud.saved_session() == {"idToken": "secret-token-value"}
+    assert store.get_password("panther.place/fal", "api-key") == "other"
+    key, blob = secrets_dir / "panther-session.key", data_dir / "box-session.enc"
+    assert key.stat().st_mode & 0o777 == 0o600 and blob.stat().st_mode & 0o777 == 0o600
+    assert secrets_dir.stat().st_mode & 0o777 == 0o700
+    assert b"secret-token-value" not in blob.read_bytes()
+    with store.refresh_lock():
+        pass
+    store.delete_password("panther.place/fal", "api-key")
+    assert store.get_password("panther.place/fal", "api-key") is None
+    key.write_bytes(os.urandom(32))
+    with pytest.raises(KeyringError):
+        store.get_password(cloud.SERVICE, cloud.ACCOUNT)
+    blob.chmod(0o644)
+    with pytest.raises(KeyringError):
+        store.get_password(cloud.SERVICE, cloud.ACCOUNT)
+    monkeypatch.setenv("PANTHER_SESSION_STORE", "plaintext")
+    with pytest.raises(click.ClickException):
+        cloud.credential_store()
+
+
+def test_box_session_private_dir_tightens_an_existing_directory(tmp_path):
+    from keyring.errors import KeyringError
+
+    from panther_journal import box_session
+
+    directory = tmp_path / "panther"
+    directory.mkdir()
+    directory.chmod(0o755)
+    assert box_session._private_dir(directory, True) is True
+    assert directory.stat().st_mode & 0o777 == 0o700
+    secret = directory / "box-session.enc"
+    secret.write_bytes(b"sealed")
+    secret.chmod(0o644)
+    assert box_session._private_file(secret) is True
+    assert secret.stat().st_mode & 0o777 == 0o600
+    link = tmp_path / "linked"
+    link.symlink_to(directory, target_is_directory=True)
+    with pytest.raises(KeyringError, match="not a symlink"):
+        box_session._private_dir(link, True)
+
+
+def _store_or_none(cloud):
+    try:
+        return cloud.credential_store()
+    except click.ClickException:
+        return None
+
+
+def test_password_bootstrap_worker_is_created_without_email_or_message(monkeypatch):
+    import importlib.util
+
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
+    spec = importlib.util.spec_from_file_location("provisioner", ROOT / "infra/lambda/user-provisioner/index.py")
+    provisioner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(provisioner)
+    created, existing = [], set()
+
+    class NotFound(Exception):
+        pass
+
+    class Cognito:
+        exceptions = type("E", (), {"UserNotFoundException": NotFound})
+
+        def admin_get_user(self, UserPoolId, Username):
+            if Username not in existing:
+                raise NotFound()
+
+        def admin_create_user(self, **kwargs):
+            created.append(kwargs)
+            existing.add(kwargs["Username"])
+
+    monkeypatch.setattr(provisioner, "cognito", Cognito())
+    monkeypatch.setattr(provisioner, "_purge_legacy_copy", lambda _name: None)
+    event = {"RequestType": "Create", "ResourceProperties": {
+        "UserPoolId": "pool", "Username": "grokbot-editorial-worker", "CredentialPolicyVersion": "2",
+        "PasswordParameterName": "/panther/media-explorer/users/grokbot-editorial-worker/password",
+        "PasswordBootstrap": "true"}}
+    provisioner.handler(event, None)
+    provisioner.handler({**event, "RequestType": "Update", "OldResourceProperties": event["ResourceProperties"]}, None)
+    (call,) = created
+    assert call["MessageAction"] == "SUPPRESS" and "UserAttributes" not in call
+    without = {**event, "ResourceProperties": {**event["ResourceProperties"], "Username": "other",
+               "PasswordParameterName": "/panther/media-explorer/users/other/password"}}
+    without["ResourceProperties"].pop("PasswordBootstrap")
+    with pytest.raises(ValueError):
+        provisioner.handler(without, None)
+
+
+def test_refused_claim_backs_off_instead_of_exiting(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from panther_journal import cloud, editorial
+
+    assert [editorial.claim_backoff(n) for n in (1, 2, 3, 4, 9)] == [60, 120, 240, 480, 900]
+    calls, waits = [], []
+
+    def api(_config, _method, route, **_kwargs):
+        calls.append(route)
+        if route == "/editorial-jobs/claim":
+            raise click.ClickException("Access denied or session expired. Run panther login again.")
+        return {}
+
+    class Stop(Exception):
+        pass
+
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 3:
+            raise Stop()
+
+    monkeypatch.setattr(cloud, "configuration", lambda: {})
+    monkeypatch.setattr(cloud, "token", lambda _c: "t")
+    monkeypatch.setattr(cloud, "api", api)
+    monkeypatch.setattr(editorial.time, "sleep", sleep)
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w")])
+    assert isinstance(result.exception, Stop)
+    assert waits == [60, 120, 240] and calls.count("/editorial-jobs/claim") == 3

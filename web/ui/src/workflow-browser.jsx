@@ -7,11 +7,12 @@ import { Dialog, DialogTrigger, DialogContent, DialogHeader, DialogTitle, Dialog
 import { GlassCard } from "./components/liquid-glass/glass-card.tsx";
 import { GlassBadge } from "./components/liquid-glass/glass-badge.tsx";
 import { PANTHER_CARD_OPTICS } from "./components/ui/glass-theme.js";
+import { formatTimestamp } from "./format-time.js";
 
 const labels = { done: "Complete", failed: "Failed", running: "Running", queued: "Queued", paused: "Paused", pending: "Pending", unknown: "Unknown" };
 function date(value) {
   if (!value) return "—";
-  return new Date(typeof value === "number" ? value * 1000 : value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  return formatTimestamp(typeof value === "number" ? value * 1000 : value) || "—";
 }
 function Link({ href, onNavigate, children, ...props }) {
   return (

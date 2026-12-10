@@ -6,6 +6,7 @@ import { Button } from "./components/ui/button.jsx";
 import { GlassCard } from "./components/liquid-glass/glass-card.tsx";
 import { GlassBadge } from "./components/liquid-glass/glass-badge.tsx";
 import { PANTHER_CARD_OPTICS } from "./components/ui/glass-theme.js";
+import { formatTimestamp } from "./format-time.js";
 
 function Notice({ notice, onOpen, busy }) {
   return (
@@ -14,7 +15,7 @@ function Notice({ notice, onOpen, busy }) {
       <span>
         <strong>{notice.title}</strong>
         <span>{notice.description}</span>
-        <time dateTime={new Date(notice.createdAt * 1000).toISOString()}>{new Date(notice.createdAt * 1000).toLocaleString()}</time>
+        <time dateTime={new Date(notice.createdAt * 1000).toISOString()}>{formatTimestamp(notice.createdAt * 1000) || ""}</time>
       </span>
     </button>
   );

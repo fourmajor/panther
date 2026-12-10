@@ -22,7 +22,7 @@ def ensure_title(store, record_kind, identity, job, folder, client):
     request_file, response_file = folder / 'title-request.json', folder / 'title-response.json'
     if request_file.is_symlink() or response_file.is_symlink():
         raise ValueError('Symlinked title checkpoint rejected')
-    request = request_for(job['type'], job['prompt'], os.environ.get('PANTHER_TITLE_MODEL', 'gpt-5-mini'))
+    request = request_for(job['type'], job['prompt'], os.environ.get('PANTHER_TITLE_MODEL', 'gpt-6.1-terra'))
     if request_file.exists():
         retained = json.loads(request_file.read_text())
         if retained.get('input') != request['input']:

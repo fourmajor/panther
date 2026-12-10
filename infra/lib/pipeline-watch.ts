@@ -7,8 +7,12 @@ import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as iam from "aws-cdk-lib/aws-iam";
 import * as logs from "aws-cdk-lib/aws-logs";
+import * as destinations from "aws-cdk-lib/aws-lambda-destinations";
 import * as sns from "aws-cdk-lib/aws-sns";
+import { opsAlertsTopic } from "./ops-alerts";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 /** Notices only. This does not claim work, refresh a login, or start paid generation.
  * It lives in the existing notifications nested stack so the parent stays deployable. */
@@ -33,7 +37,7 @@ export class PipelineWatch extends Construct {
       targets: [new targets.SnsTopic(topic)],
     });
     const fn = new lambda.Function(this, "Watch", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "pipeline_watch.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
@@ -41,7 +45,7 @@ export class PipelineWatch extends Construct {
       }),
       timeout: Duration.seconds(60),
       memorySize: 256,
-      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_WEEK }),
       environment: {
         WORKSHOP_TABLE: props.workshopTable.tableName,
         TOPIC_ARN: topic.topicArn,
@@ -50,6 +54,9 @@ export class PipelineWatch extends Construct {
           Object.entries(props.jobs).map(([kind, table]) => [kind, table.tableName]))),
       },
     });
+    // The scheduled and event-driven invocations are asynchronous, so a failure would otherwise
+    // go unnoticed. Alert the org ops topic after the default retries are exhausted.
+    fn.configureAsyncInvoke({ onFailure: new destinations.SnsDestination(opsAlertsTopic(this)) });
     props.workshopTable.grantReadWriteData(fn);
     for (const table of Object.values(props.jobs)) table.grantReadData(fn);
     topic.grantPublish(fn);

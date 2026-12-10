@@ -1,0 +1,85 @@
+"""Keep the Grafana reader's access key in Parameter Store, never in a response or log.
+
+The key is a SecureString parameter encrypted with the AWS-managed ``aws/ssm`` key.
+A new key is only created when the parameter does not exist yet (a fresh account).
+"""
+
+import json
+
+import boto3
+from botocore.exceptions import ClientError
+
+USER_NAME = "panther-grafana-readonly"
+PARAMETER_NAME = "/panther/grafana-cloudwatch-readonly"
+
+
+def _clients():
+    return boto3.client("iam"), boto3.client("ssm")
+
+
+def _code(error):
+    return error.response.get("Error", {}).get("Code", "AWS service error")
+
+
+def _complete(raw, label):
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        raise RuntimeError(f"{label} Grafana credential is unreadable") from None
+    if not isinstance(payload, dict) or not payload.get("accessKeyId") or not payload.get("secretAccessKey"):
+        raise RuntimeError(f"{label} Grafana credential is incomplete")
+    return json.dumps({"accessKeyId": payload["accessKeyId"], "secretAccessKey": payload["secretAccessKey"]})
+
+
+def _stored(ssm):
+    try:
+        raw = ssm.get_parameter(Name=PARAMETER_NAME, WithDecryption=True)["Parameter"]["Value"]
+    except ClientError as error:
+        if _code(error) == "ParameterNotFound":
+            return False
+        raise RuntimeError(_code(error)) from None
+    _complete(raw, "Stored")
+    return True
+
+
+def _put(ssm, body):
+    # No KeyId: SecureString uses the AWS-managed aws/ssm key, not a customer key.
+    ssm.put_parameter(
+        Name=PARAMETER_NAME, Value=body, Type="SecureString", Tier="Standard", Overwrite=False,
+        Description="Read-only CloudWatch access key for Grafana. Never print the value.",
+    )
+
+
+def ensure_grafana_key(event, *, iam, ssm):
+    if event.get("RequestType") not in {"Create", "Update", "Delete"}:
+        raise ValueError("Invalid provisioning operation")
+    physical = event.get("PhysicalResourceId") or PARAMETER_NAME
+    result = {"PhysicalResourceId": physical, "Data": {"ParameterName": PARAMETER_NAME}}
+    if event["RequestType"] == "Delete":
+        return {"PhysicalResourceId": physical}
+    props = event.get("ResourceProperties") or {}
+    if props.get("UserName") != USER_NAME:
+        raise ValueError("Unexpected principal")
+    if _stored(ssm):
+        return result
+    try:
+        created = iam.create_access_key(UserName=USER_NAME)["AccessKey"]
+    except ClientError as error:
+        raise RuntimeError(_code(error)) from None
+    try:
+        _put(ssm, json.dumps({
+            "accessKeyId": created["AccessKeyId"],
+            "secretAccessKey": created["SecretAccessKey"],
+        }))
+    except Exception:
+        try:
+            iam.delete_access_key(UserName=USER_NAME, AccessKeyId=created["AccessKeyId"])
+        except ClientError:
+            pass
+        raise RuntimeError("Could not store the Grafana credential") from None
+    return result
+
+
+def handler(event, _context):
+    iam, ssm = _clients()
+    return ensure_grafana_key(event, iam=iam, ssm=ssm)

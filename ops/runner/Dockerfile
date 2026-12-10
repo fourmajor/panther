@@ -1,9 +1,9 @@
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 ARG TARGETARCH
 ARG RUNNER_VERSION=2.337.0
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl git jq libicu74 libkrb5-3 liblttng-ust1 \
+    ca-certificates curl git jq libicu78 libkrb5-3 liblttng-ust1t64 \
     libssl3t64 libunwind8 zlib1g python3 python3-venv \
     libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libdrm2 libdbus-1-3 \
     libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \

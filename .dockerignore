@@ -16,5 +16,13 @@
 !src/
 !src/panther_journal/
 !src/panther_journal/editorial-plan.json
+# Root CLI image (Dockerfile at repo root)
+!pyproject.toml
+!README.md
+!src/**
+!config/**
+!prompts/**
+!schemas/**
+!fixtures/**
 **/__pycache__/**
 **/*.pyc

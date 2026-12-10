@@ -11,6 +11,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as tasks from "aws-cdk-lib/aws-stepfunctions-tasks";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 /** A completed set is the durable outbox event; individual uploads never start assembly. */
 export class PlaybackProcessing extends Construct {
@@ -25,7 +26,7 @@ export class PlaybackProcessing extends Construct {
       sortKey: { name: "sk", type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       stream: dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
-      encryption: dynamodb.TableEncryption.AWS_MANAGED, removalPolicy: RemovalPolicy.RETAIN,
+      encryption: dynamodb.TableEncryption.DEFAULT, removalPolicy: RemovalPolicy.RETAIN,
     });
     const code = lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
       exclude: ["**/__pycache__/**", "**/*.pyc"],
@@ -33,10 +34,10 @@ export class PlaybackProcessing extends Construct {
     const environment = { ASSET_BUCKET_NAME: props.bucket.bucketName, PLAYBACK_TABLE: table.tableName,
       MODEL_PUBLISHERS: props.accessEnvironment.MODEL_PUBLISHERS, MODEL_WORKERS: props.accessEnvironment.MODEL_WORKERS };
     const broker = new lambda.Function(this, "Broker", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "playback_jobs.handler", code, environment,
       memorySize: 256, timeout: Duration.seconds(60),
-      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_WEEK }),
     });
     table.grantReadWriteData(broker);
     props.bucket.grantRead(broker, "games/*");
@@ -59,10 +60,10 @@ export class PlaybackProcessing extends Construct {
       logs: { destination: props.executionLogs, level: sfn.LogLevel.ALL, includeExecutionData: false },
     });
     const trigger = new lambda.Function(this, "Trigger", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "playback_jobs.stream", code, memorySize: 128, timeout: Duration.seconds(30),
       environment: { ...environment, STATE_MACHINE_ARN: machine.stateMachineArn },
-      logGroup: new logs.LogGroup(this, "TriggerLogs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "TriggerLogs", { retention: logs.RetentionDays.ONE_WEEK }),
     });
     machine.grantStartExecution(trigger);
     trigger.addToRolePolicy(new iam.PolicyStatement({ actions: ["states:SendTaskSuccess"], resources: ["*"] }));

@@ -39,6 +39,14 @@ Automatic deploy on `main` reads this same JSON from the GitHub Actions secret
 Settings → Secrets and variables → Actions. Do not commit the file, paste it into a workflow, or
 store AWS access keys in GitHub. It is the only secret the deploy needs.
 
+Optional `passwordBootstrap` lists worker-only accounts (in `workers`, not in `publishers` or
+`migrationAdmins`, and without an invitation email) for headless machines such as Grok Bot's box.
+The provisioner creates them with no email and no message. After CDK, Deploy runs
+`ops/bootstrap-worker-passwords.py`, which sets the first password from the GitHub Actions secret
+`PANTHER_BOOTSTRAP_PASSWORDS` (JSON `{"username": "password"}`) only while the account is still
+`FORCE_CHANGE_PASSWORD`. The password is never printed or stored in AWS; keep the worker's copy
+owner-only on that machine. The current entry is `grokbot-editorial-worker`.
+
 Production synthesis refuses missing, malformed, in-repository or broadly readable configuration.
 Only the non-deployable `000000000000` account permits synthetic CI defaults. Tests pass fictional
 configuration explicitly. Never give the CI runner the production file or publish production synth
@@ -54,10 +62,13 @@ deploying: this cutover must not delete/replace account resources, change provis
 or expand permissions. Inspect real accounts and a signed-in API read afterward without publishing
 the roster, credentials or private content. No game asset schema changes are involved.
 
-Adding an account changes this private file, not GitHub source. Adding it to `users` alone does not
-grant publisher, worker or migration access, create a Player record, or infer an administrator role.
-The catalog's `CATALOG_READERS` is derived from `users`: configured members can browse games,
-players and character details. Catalog writes still require a publisher; migration inventory,
+Adding an account changes this private file, not GitHub source. Adding it to `users` grants catalog
+reading and browser recording. It does not grant publisher, worker, or migration access, create a
+Player record, or infer an administrator role. The catalog's `CATALOG_READERS` is derived from
+`users`: configured members can browse games, players and character details. Browser recording uses
+a separate `RECORDING_STARTERS` list, also derived at deploy: every configured account in `users`,
+excluding headless password-bootstrap workers. The synthetic catalog viewer is added only to
+`CATALOG_READERS` and cannot start a recording. Catalog writes still require a publisher; migration inventory,
 verification and writes still require a migration administrator. Deploy the CDK stack to update
 these lists; a Cognito invitation alone does not update a running Lambda's configuration.
 Infrastructure definitions remain reviewed through PRs; private account inputs remain outside them.

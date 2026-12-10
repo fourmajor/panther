@@ -11,6 +11,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as secrets from "aws-cdk-lib/aws-secretsmanager";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 /** Optional, explicitly configured API transcription; the long-lived key stays server-side; browsers receive bounded ephemeral credentials. */
 export class BrowserRecordings extends Construct {
@@ -25,7 +26,7 @@ export class BrowserRecordings extends Construct {
     const table = this.table = new dynamodb.Table(this,"Jobs",{
       partitionKey:{name:"pk",type:dynamodb.AttributeType.STRING},sortKey:{name:"sk",type:dynamodb.AttributeType.STRING},
       billingMode:dynamodb.BillingMode.PAY_PER_REQUEST,stream:dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
-      encryption:dynamodb.TableEncryption.AWS_MANAGED,removalPolicy:RemovalPolicy.RETAIN,
+      encryption:dynamodb.TableEncryption.DEFAULT,removalPolicy:RemovalPolicy.RETAIN,
     });
     const dead = new sqs.Queue(this,"Failures",{retentionPeriod:Duration.days(14)});
     const queue = new sqs.Queue(this,"Queue",{visibilityTimeout:Duration.minutes(31),retentionPeriod:Duration.days(4),deadLetterQueue:{queue:dead,maxReceiveCount:4}});
@@ -34,8 +35,8 @@ export class BrowserRecordings extends Construct {
       PLAYBACK_TABLE:props.playbackTable.tableName,BROWSER_TRANSCRIPTION_TABLE:table.tableName,
       OPENAI_TRANSCRIPTION_SECRET_ARN:props.secretArn || "",BROWSER_TRANSCRIPTION_QUEUE:queue.queueUrl};
     const create=(name:string,handler:string,timeout:number,memorySize:number)=>new lambda.Function(this,name,{
-      runtime:lambda.Runtime.PYTHON_3_13,architecture:lambda.Architecture.ARM_64,handler,code,environment,memorySize,
-      timeout:Duration.seconds(timeout),logGroup:new logs.LogGroup(this,name+"Logs",{retention:logs.RetentionDays.ONE_MONTH}),
+      runtime:PYTHON_RUNTIME,architecture:lambda.Architecture.ARM_64,handler,code,environment,memorySize,
+      timeout:Duration.seconds(timeout),logGroup:new logs.LogGroup(this,name+"Logs",{retention:logs.RetentionDays.ONE_WEEK}),
     });
     const broker=create("Api","browser_transcription.handler",60,256);
     table.grantReadWriteData(broker); props.playbackTable.grantReadData(broker); broker.addToRolePolicy(new iam.PolicyStatement({actions:["dynamodb:PutItem"],resources:[props.playbackTable.tableArn],conditions:{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["SETS"]}}})); props.bucket.grantRead(broker,"games/*");

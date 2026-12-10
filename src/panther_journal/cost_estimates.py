@@ -4,13 +4,20 @@ from decimal import Decimal, InvalidOperation
 import re
 
 VERSION = 1
-AS_OF = '2026-10-03'
-TEXT_RATES = {'gpt-5-mini': ('0.25', '0.025', '2')}
+AS_OF = '2026-12-06'
+# OpenAI Standard API rates (USD per 1M tokens) checked 2026-12-06 at
+# https://developers.openai.com/api/docs/pricing
+TEXT_RATES = {
+    'gpt-6.1-terra': ('1', '0.05', '5'),
+    'gpt-5-mini': ('0.25', '0.025', '2'),
+}
 IMAGE_RATES = {
-    'gpt-image-2': ('2.5', '4', '15', '0.053'),
-    'gpt-image-1': ('5', '10', '40', '0.042'),
-    'gpt-image-1.5': ('5', '8', '32', '0.034'),
-    'gpt-image-1-mini': ('2', '2.5', '8', '0.011'),
+    'gpt-image-2.6-flare': ('5', '8', '30', '0.044'),  # 1024x1024 medium fallback from Dec 6, 2026 comparison
+    'gpt-image-2': ('5', '8', '30', '0.053'),
+    # Retired / shut down models: last published Standard rates kept for historical assets.
+    'gpt-image-1': ('5', '10', '40', '0.042'),  # shut down 2026-10-23
+    'gpt-image-1.5': ('5', '8', '32', '0.034'),  # retired
+    'gpt-image-1-mini': ('2', '2.5', '8', '0.011'),  # retired
 }
 
 

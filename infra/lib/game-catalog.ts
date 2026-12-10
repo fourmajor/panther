@@ -10,6 +10,7 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import { CharacterAppearances } from "./character-appearances";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 export class GameCatalog extends Construct {
   readonly table: dynamodb.Table;
@@ -21,16 +22,16 @@ export class GameCatalog extends Construct {
       partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
       sortKey: { name: "sk", type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
-      encryption: dynamodb.TableEncryption.AWS_MANAGED,
+      encryption: dynamodb.TableEncryption.DEFAULT,
       removalPolicy: RemovalPolicy.RETAIN,
     });
     const fn = new lambda.Function(this, "Api", {
-      runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+      runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
       handler: "catalog.handler", memorySize: 256, timeout: Duration.seconds(30),
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
         exclude: ["**/__pycache__/**", "**/*.pyc"],
       }),
-      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_MONTH }),
+      logGroup: new logs.LogGroup(this, "Logs", { retention: logs.RetentionDays.ONE_WEEK }),
       environment: { ASSET_BUCKET_NAME: props.bucket.bucketName,
         CATALOG_TABLE: table.tableName, CATALOG_EDITORS: props.accessEnvironment.MODEL_PUBLISHERS,
         CATALOG_READERS: props.accessEnvironment.CATALOG_READERS,

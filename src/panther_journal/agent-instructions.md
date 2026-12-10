@@ -886,7 +886,7 @@ The image laptop worker runs with
 `panther assets worker --work-dir /private/path/asset-generation` and uses a private
 `OPENAI_API_KEY` to call the selected OpenAI Images model directly. Local Generate Asset also supports configured `FAL_API_KEY` text-to-image
 models discovered from the complete active fal catalog. The user-facing image picker offers
-FLUX 1.1 Pro, FLUX 1 Schnell, GPT Image 1.5 and GPT Image Mini only; unsupported or inactive
+FLUX 1.1 Pro and GPT Image 2 only; unsupported or inactive
 fal choices are omitted. Video offers MiniMax H3 Max and Kling 3 Pro, with
 an optional starting image explicitly choosing the corresponding image-to-video endpoint.
 Older queued selections retain their exact contracts. Jobs pin executable prompt

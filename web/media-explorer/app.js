@@ -435,13 +435,19 @@ async function apiRequest(path, parameters = {}, options = {}) {
   for (const [key, value] of Object.entries(parameters)) {
     if (value) url.searchParams.set(key, value);
   }
-  const requestSignal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000);
-  let response = await fetch(url, {
+  const requestSignal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs || 30000)]) : AbortSignal.timeout(options.timeoutMs || 30000);
+  let response;
+  try {
+    response = await fetch(url, {
     signal: requestSignal,
     method: options.body ? "POST" : "GET",
     body: options.body ? JSON.stringify(options.body) : undefined,
     headers: { authorization: `Bearer ${state.tokens.id_token}`, ...(options.body ? {"content-type":"application/json"} : {}) },
   });
+  } catch (error) {
+    if (error?.name === "TimeoutError") throw new Error("This is taking longer than usual. Retry.");
+    throw error;
+  }
   if (response.status === 401) {
     await ensureSession({ force: true });
     response = await fetch(url, { signal: requestSignal, method: options.body ? "POST" : "GET",
@@ -573,8 +579,8 @@ async function revalidateForeground() {
     else if (section === "characters") {
       if (!elements.characterProfile.hidden && state.currentCharacter) await loadCharacterFacts(state.currentCharacter.gameId, state.currentCharacter.characterId, epoch);
       else await loadCharacters();
-    } else if (section === "novel") await loadNovel(null, epoch);
-    else if (["sessions", "videos"].includes(section)) await loadLibrary(section, epoch);
+    }     else if (section === "novel") await loadNovel(null, epoch);
+    else if (section === "videos") await loadLibrary(section, epoch);
   })().catch(() => { /* Retain visible content through a temporary refresh failure. */ }).finally(() => {foregroundRefresh = null;});
   return foregroundRefresh;
 }
@@ -741,6 +747,7 @@ async function selectGame(requested, epoch) {
     const detail = await api("/game", { gameId: selected });
     if (epoch !== routeEpoch || state.gameId !== selected) return false;
     state.gameDetail = detail;
+    document.getElementById("game-create-button").hidden = detail?.canCreateGame !== true;
 
   }
   try { sessionStorage.setItem("panther.game", selected); } catch { /* Optional preference. */ }
@@ -852,6 +859,7 @@ async function loadDashboardRecent(epoch) {
 
 function applyGameDetail(detail) {
   state.gameDetail = detail;
+  document.getElementById("game-create-button").hidden = detail?.canCreateGame !== true;
   const entry = state.games.find(g => g.id === state.gameId); if (entry) Object.assign(entry, detail.game);
   const option = Array.from(elements.gameSelector.options).find(o => o.value === state.gameId);
   if (option) option.textContent = detail.game.name;
@@ -1945,10 +1953,66 @@ async function renderRoute() {
     else {const folder=new URLSearchParams(location.search).get('folder');await loadPrefix(folder?.startsWith(`games/${state.gameId}/`)?folder:`games/${state.gameId}/`);}
     const key=new URLSearchParams(location.search).get('asset');if(epoch===routeEpoch&&sameGameKey(key))await previewFile({key,name:key.split('/').at(-1)});return;
   }
-  if (["sessions", "videos"].includes(section)) {
-    setActiveNavigation(section);
+  if (section === "sessions") {
+    setActiveNavigation("sessions");
     elements.characters.hidden = true;
     elements.explorer.hidden = true;
+    const library = document.getElementById("session-library");
+    library.hidden = false;
+    const sessionId = gameRoute?.[3] || null;
+    document.getElementById("library-list").hidden = true;
+    document.getElementById("library-status").hidden = true;
+    const title = document.getElementById("library-title");
+    title.hidden = Boolean(sessionId);
+    title.textContent = "Sessions";
+    document.getElementById("live-transcript").hidden = !liveReaderOpen;
+    const host = document.getElementById("session-pages");
+    host.hidden = false;
+    window.PantherUI.mountSessionPages(host, {
+      gameId: state.gameId,
+      scope: apiScope(),
+      sessionId,
+      onLoad: ({sessionId: selected, part, signal}) => api("/workflows", {gameId: state.gameId, view: "session-pages", part: part || "shell", ...(selected ? {sessionId: selected} : {})}, {signal, timeoutMs: 28000}),
+      onNavigate: href => navigate(href),
+      onPreview: key => { void previewFile({key, name: key.split("/").at(-1)}); },
+      onSign: key => api("/object-url", {key}),
+      onDownload: async key => {
+        if (!key) return;
+        const result = await api("/object-url", {key, download: "true"});
+        const link = document.createElement("a");
+        link.href = result.url;
+        link.download = result.filename || key.split("/").at(-1);
+        document.body.append(link);
+        link.click();
+        link.remove();
+      },
+      onSummary: ({key, signal}) => api("/transcript-summaries", {gameId: state.gameId, key}, {signal}),
+      onExcerpt: async key => {
+        const signed = await api("/object-url", {key});
+        if (!signed?.url || Number(signed.size) > 350000) return null;
+        const response = await fetch(signed.url, {signal: AbortSignal.timeout(15000)});
+        if (!response.ok) throw new Error("Excerpt unavailable");
+        const body = await response.text();
+        try { return JSON.parse(body); } catch { return body; }
+      },
+      onImage: async key => {
+        try {
+          const linked = await thumbnailUrl(state.gameId, {key, contentType: "image/jpeg", thumbnailKey: key});
+          if (linked) return linked;
+        } catch { /* A signed object URL still shows the image. */ }
+        const signed = await api("/object-url", {key});
+        return signed.contentType?.startsWith("image/") && signed.url ? signed.url : "";
+      },
+    });
+    return;
+  }
+  if (section === "videos") {
+    setActiveNavigation("videos");
+    elements.characters.hidden = true;
+    elements.explorer.hidden = true;
+    document.getElementById("session-pages").hidden = true;
+    window.PantherUI.unmountSessionPages?.(document.getElementById("session-pages"));
+    document.getElementById("library-title").hidden = false;
     await loadLibrary(section, epoch);
     return;
   }
@@ -2005,12 +2069,16 @@ function appendFolder(prefix) {
   elements.entries.append(fragment);
 }
 
+function formatStamp(value) {
+  return window.PantherUI.formatTimestamp(value) || "";
+}
+
 function appendFile(file) {
   const fragment = elements.fileTemplate.content.cloneNode(true);
   const button = fragment.querySelector(".entry");
   fragment.querySelector(".entry-name").textContent = file.name;
   fragment.querySelector(".file-kind").textContent = fileGlyph(file.name);
-  fragment.querySelector(".entry-meta").textContent = `${formatBytes(file.size)} · ${new Date(file.lastModified).toLocaleString()}`;
+  fragment.querySelector(".entry-meta").textContent = `${formatBytes(file.size)} · ${formatStamp(file.lastModified)}`;
   button.addEventListener("click", () => previewFile(file));
   elements.entries.append(fragment);
 }
@@ -2957,6 +3025,9 @@ function clearLibrary() {
   for(const host of document.querySelectorAll("[data-multi-filter]"))window.PantherUI.unmountMultiSelect?.(host);
   for(const native of document.querySelectorAll('#episode-workspace select[data-react-select]'))window.PantherUI.destroySelect(native);
   document.getElementById("session-library").hidden = true;
+  window.PantherUI.unmountSessionPages?.(document.getElementById("session-pages"));
+  const sessionPages = document.getElementById("session-pages");
+  if (sessionPages) sessionPages.hidden = true;
   document.getElementById("library-list").replaceChildren();
   document.getElementById("library-list").hidden = false;
   document.getElementById("library-status").hidden = false;
@@ -3329,7 +3400,7 @@ function restoreSessionCaptureResult(){
 function sessionName(asset,date){
   const title=asset?.recording?.sessionName||asset?.metadata?.sessionName||asset?.metadata?.title;
   if(typeof title==='string'&&title.trim()&&!/^(recording(?:-manifest|-playback)?|(?:raw-|corrected-|edited-)?transcript)$/i.test(title)&&!/[a-f0-9]{24,}|\.(json|wav|mp3|flac|md)$/i.test(title))return title;
-  const parsed=new Date(date||NaN);return !Number.isNaN(parsed.valueOf())?parsed.toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}):'Session';
+  const parsed=new Date(date||NaN);return !Number.isNaN(parsed.valueOf())?formatStamp(parsed):'Session';
 }
 function sessionPlaybackRow(parent,player,key,current=()=>true){
  let row=parent.querySelector(':scope > .session-playback-row');
@@ -3419,7 +3490,7 @@ async function loadLibrary(section, epoch, previousAssets = [], cursor = null) {
       const group=ensureSessionGroup(list,id,sessionName(primary,date),date),meta=document.createElement('p');meta.className='session-asset-meta';
       const duration=recording?.recording?.durationSeconds??audio?.metadata?.extra?.mediaProbe?.duration;
       const names=[...new Set(transcripts.flatMap(asset=>(asset.transcript?.participants||[]).map(person=>person.name).filter(Boolean)))];
-      const parsedDate=new Date(date||NaN),dateLabel=!Number.isNaN(parsedDate.valueOf())?parsedDate.toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}):'';
+      const parsedDate=new Date(date||NaN),dateLabel=!Number.isNaN(parsedDate.valueOf())?formatStamp(parsedDate):'';
       meta.textContent=[group.querySelector('h2').textContent.includes(dateLabel)?'':dateLabel,!audio&&Number.isFinite(duration)&&duration>=0?timestamp(duration):'',names.join(', ')].filter(Boolean).join(' · ');if(meta.textContent)group.append(meta);
       const links=document.createElement('div');links.className='session-asset-links';
       const latest=values=>[...values].sort((a,b)=>b.lastModified.localeCompare(a.lastModified)||a.key.localeCompare(b.key))[0];
@@ -3879,7 +3950,7 @@ class RoomRecorder {
       this.capabilities ||= await api('/browser-recording/capabilities');
       if(epoch!==routeEpoch) return;
       if((this.recording || this.stopping || this.archiving) && this.draft?.owner!==this.owner()) {this.host.hidden=true;this.controls.hidden=true;return;}
-      if(!this.capabilities.canRecord) {this.host.hidden=true;this.controls.hidden=true; return;}
+      if(!this.capabilities.canRecord || !this.capabilities.transcriptionAvailable) {this.host.hidden=true;this.controls.hidden=true; return;}
       if(!this.loadedGame || this.loadedGame!==state.gameId || this.loadedOwner!==this.owner()) {
         this.loadedGame=state.gameId;this.loadedOwner=this.owner();clearTimeout(this.pollTimer);this.nodes.clear();this.dialog.close();this.el['live-text'].replaceChildren();this.el.live.hidden=true;this.el.result.hidden=true;this.el.audio.pause();this.el.audio.remove();this.el.audio.hidden=true;this.el.audio.removeAttribute('src');this.audioKey=null;this.el['final-status'].hidden=true;this.el['final-link'].hidden=true;this.el.recovery.hidden=true;this.el.resume.hidden=false;
         const held=await navigator.locks?.query();
@@ -3890,7 +3961,7 @@ class RoomRecorder {
         if(this.draft) {if(this.draft.status==='archived'){this.processingStarted=this.draft.processingStarted || Date.now();this.showResult('Audio saved','ready');this.el.resume.hidden=true;this.el.recovery.hidden=false;this.el.download.hidden=false;this.transcriptionAvailability();this.schedulePoll();}else {if(this.draft.status==='recording'){this.draft.status='interrupted';this.draft.captureWarnings.push('Capture did not finish in this tab; only persisted parts are available.');}await this.persist();this.showResult('Not saved','error');this.el.recovery.hidden=false;this.say('Audio is saved in this browser. Retry saving or download it.',true);}}
         await this.listRetained();
       }
-      this.buttons();if(!this.capabilities.transcriptionAvailable)this.say('Live transcription unavailable. Recording cannot start.',true);
+      this.buttons();
       if (this.draft?.status === 'archived' && this.capabilities.playbackAvailable === false) this.processingUnavailable();
     } catch(error) {this.say(error.message,true);this.el.start.disabled=true;}
   }
@@ -3907,7 +3978,7 @@ class RoomRecorder {
         if(this.context.sampleRate!==32000) throw new Error('This browser cannot provide the supported 32 kHz capture format.');
         await this.context.audioWorklet.addModule(document.querySelector('meta[name="panther-pcm-worklet"]').content);
         const track=this.stream.getAudioTracks()[0];
-        this.draft={owner:this.owner(),id:'recording-'+crypto.randomUUID().replaceAll('-',''),gameId:state.gameId,sessionId:'session-'+new Date().toISOString().slice(0,10)+'-'+crypto.randomUUID().slice(0,8),sessionName:'Session · '+new Date().toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}),startedAt:new Date().toISOString(),device:track.label || 'Browser microphone',status:'recording',parts:[],captureWarnings:['Browser capture does not verify hardware continuity or identify speakers.']};
+        this.draft={owner:this.owner(),id:'recording-'+crypto.randomUUID().replaceAll('-',''),gameId:state.gameId,sessionId:'session-'+new Date().toISOString().slice(0,10)+'-'+crypto.randomUUID().slice(0,8),sessionName:'Session · '+formatStamp(new Date()),startedAt:new Date().toISOString(),device:track.label || 'Browser microphone',status:'recording',parts:[],captureWarnings:['Browser capture does not verify hardware continuity or identify speakers.']};
         this.writeChain=Promise.resolve(); this.storageError=null; await this.persist(); this.uploadError=false; this.nodes.clear(); this.el['live-text'].replaceChildren(); this.el.result.hidden=true;this.el.audio.pause();this.el.audio.remove();this.el.audio.hidden=true;this.el.audio.removeAttribute('src');this.audioKey=null;this.el['final-status'].hidden=true; this.el.recovery.hidden=true;this.el.resume.hidden=false;this.el['final-link'].hidden=true;
         this.liveFailed=false;this.liveAuditFailed=false;this.liveStarting=true;
         const liveSession={draft:this.draft,events:[],batches:[],chain:Promise.resolve(),operationId:crypto.randomUUID().replaceAll('-','')};this.liveSession=liveSession;
@@ -4145,7 +4216,14 @@ elements.primaryNav.addEventListener("click", (event) => {
   const link = event.target.closest("a");
   if (!link || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
+  elements.primaryNav.dataset.open = "false";
+  document.getElementById("nav-menu")?.setAttribute("aria-expanded", "false");
   navigate(link.getAttribute("href"));
+});
+document.getElementById("nav-menu")?.addEventListener("click", () => {
+  const open = elements.primaryNav.dataset.open !== "true";
+  elements.primaryNav.dataset.open = String(open);
+  document.getElementById("nav-menu").setAttribute("aria-expanded", String(open));
 });
 document.querySelector(".brand").addEventListener("click", (event) => {
   if (!state.tokens || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -4367,6 +4445,12 @@ async function start() {
     document.documentElement.removeAttribute("data-booting");
     return;
   }
+  // The site answers on a retired domain only to forward visitors; keep the path.
+  const canonicalOrigin = new URL(config.redirectUri, location.href).origin;
+  if (!config.development && location.origin !== canonicalOrigin) {
+    location.replace(canonicalOrigin + location.pathname + location.search + location.hash);
+    return;
+  }
   try {
     const initial = document.getElementById("page-loading"); initial.hidden = false;
     showLoading(initial, "Restoring your Panther session…");
@@ -4431,7 +4515,7 @@ function transcriptSourceChoice(asset,destination,selected,updateSubmit,gameId,c
   const humanTitle=value=>typeof value==='string'&&value.trim()&&value.trim().length<=80&&!/\.(json|md|txt|wav|mp3|flac)$/i.test(value.trim())&&!/^[a-f0-9-]{24,}$/i.test(value.trim())?value.trim():null;
   const render=()=>{
     const recordedAt=record?.recordedAt||asset.metadata?.recordedAt,date=recordedAt||asset.lastModified,timestamp=date?new Date(date):null;
-    const formatted=timestamp&&!Number.isNaN(timestamp.valueOf())?timestamp.toLocaleString():null;
+    const formatted=timestamp&&!Number.isNaN(timestamp.valueOf())?formatStamp(timestamp):null;
     item.name=humanTitle(record?.summary?.title)||humanTitle(asset.metadata?.sessionName)||humanTitle(asset.metadata?.title)||(recordedAt&&formatted?`Session · ${formatted}`:'Session');
     const participants=record?.participants||asset.transcript?.participants||[],characters=record?.characters||[];
     item.meta=[formatted,participants.map(person=>person.name||person.id).filter(Boolean).join(', '),characters.map(character=>character.name||character.id).filter(Boolean).join(', ')].filter(Boolean).join(' · ');

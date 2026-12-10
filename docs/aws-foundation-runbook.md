@@ -55,8 +55,7 @@ Replace `ACCOUNT_ID` with the verified Panther account ID.
 ```bash
 AWS_PROFILE=panther-admin npm run deploy -- PantherFoundation \
   --context account=ACCOUNT_ID \
-  --context budgetEmail=YOUR_EMAIL \
-  --context monthlyBudgetUsd=10
+  --context budgetEmail=YOUR_EMAIL
 ```
 
 Cost alerts now require an owner email parameter and retain it on later stack updates. The
@@ -221,7 +220,7 @@ AWS_PROFILE=panther-sso-admin aws cloudformation describe-stacks \
 
 ## 11. Register and delegate the application domain
 
-The selected domain is `panther.place`. Domain registration is the narrow manual API exception:
+The originally selected domain was `panther.place`, since retired in favor of `panther.fourmajor.com` (see the architecture document's Domain and DNS section). Domain registration is the narrow manual API exception:
 CloudFormation and CDK cannot register a domain. Register it for one year with auto-renewal and
 privacy protection through the Route 53 Domains API. Do not put registrant contact details in Git,
 CDK context, shell history, or CloudFormation.

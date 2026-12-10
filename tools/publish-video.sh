@@ -15,7 +15,7 @@
 #   tools/publish-video.sh encode  INPUT.mp4 OUTPUT.mp4 [--max-mb 45]
 #   tools/publish-video.sh poster  INPUT.mp4 OUTPUT.jpg [TIME]
 #   tools/publish-video.sh page    --title T --mp4-url U --poster-url P --width W --height H
-#   tools/publish-video.sh verify  https://panther.place/videos/name.mp4
+#   tools/publish-video.sh verify  https://panther.fourmajor.com/videos/name.mp4
 #   tools/publish-video.sh publish INPUT.mp4 --slug name [--title T] [--poster-time 3]
 #                                  [--game GAME --asset ID] [--max-mb 45]
 #                                  [--skip-catalog] [--out-dir DIR]
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-DOMAIN="${PANTHER_SITE_DOMAIN:-panther.place}"
+DOMAIN="${PANTHER_SITE_DOMAIN:-panther.fourmajor.com}"
 STACK="${PANTHER_SITE_STACK:-PantherMediaExplorer}"
 MAX_MB_DEFAULT=45
 AUDIO_K=192
@@ -436,8 +436,8 @@ for needle in (
     "og:video", "og:video:type", "video/mp4", "og:image",
     "og:video:width", "1920", "og:video:height", "1080",
     "<video", "source src=",
-    "https://panther.place/videos/example.mp4",
-    "https://panther.place/videos/example.jpg",
+    "https://panther.fourmajor.com/videos/example.mp4",
+    "https://panther.fourmajor.com/videos/example.jpg",
     "Test &quot;Title&quot;",
 ):
     if needle not in page:

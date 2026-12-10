@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { webRelease } from "./web-release";
 import * as path from "node:path";
 import {
+  Aspects,
   CfnOutput,
   CustomResource,
   Duration,
@@ -31,7 +32,7 @@ import { LiveRecordings } from "./live-recordings";
 import { AssetBrowseIndex } from "./asset-browse-index";
 import * as route53Targets from "aws-cdk-lib/aws-route53-targets";
 import * as cr from "aws-cdk-lib/custom-resources";
-import { Construct } from "constructs";
+import { Construct, IConstruct } from "constructs";
 import { ModelProcessing } from "./model-processing";
 import { GameCatalog } from "./game-catalog";
 import { TVLibrary } from "./tv-library";
@@ -46,6 +47,8 @@ import { WorkflowWorkshop } from "./workflow-workshop";
 import { PipelineWatch } from "./pipeline-watch";
 
 import { DeploymentIdentities, validateIdentities } from "./deployment-identities";
+import { catalogReaders, GRAFANA_PARAMETER_NAME, ReadOnlyAccess, recordingStarters, VIEWER_PARAMETER_NAME } from "./read-only-access";
+import { PYTHON_RUNTIME } from "./lambda-runtimes";
 
 // The module build has bare Three.js imports; static hosting needs this
 // self-contained browser distribution instead.
@@ -57,8 +60,13 @@ export const MODEL_VIEWER_BUNDLE_PATH = path.join(
 export interface PantherMediaExplorerStackProps extends StackProps {
   readonly identities: DeploymentIdentities;
   readonly certificateArn: string;
+  /** Referenced only to keep its cross-region export alive for one release. */
+  readonly legacyCertificateArn: string;
   readonly cognitoDomainPrefix: string;
   readonly domainName: string;
+  /** Served by the same distribution only so it can redirect to domainName. */
+  readonly legacyDomainName: string;
+  /** Route 53 zone of the legacy domain. The primary domain's DNS is external. */
   readonly hostedZoneId: string;
 }
 
@@ -71,10 +79,11 @@ export class PantherMediaExplorerStack extends Stack {
       throw new Error("credentialCutover was retired; credential policy version 2 is unconditional");
     }
     const accessEnvironment = {
-      CATALOG_READERS: identities.users.join(","),
+      CATALOG_READERS: catalogReaders(identities.users, identities).join(","),
       MODEL_PUBLISHERS: identities.publishers.join(","),
       MODEL_WORKERS: identities.workers.join(","),
       ASSET_MIGRATORS: identities.migrationAdmins.join(","),
+      RECORDING_STARTERS: recordingStarters(identities).join(","),
     };
 
     if (this.node.tryGetContext("assetStorageMode") !== undefined) {
@@ -88,12 +97,21 @@ export class PantherMediaExplorerStack extends Stack {
     );
     const hostedZone = route53.HostedZone.fromHostedZoneAttributes(this, "HostedZone", {
       hostedZoneId: props.hostedZoneId,
-      zoneName: props.domainName,
+      zoneName: props.legacyDomainName,
     });
 
     Tags.of(this).add("Project", "Panther");
     Tags.of(this).add("ManagedBy", "AWS-CDK");
     Tags.of(this).add("Environment", "production");
+
+    // Every table here (including the nested notification stack's) holds retained application
+    // data. Deletion protection is free and updates in place; it also makes CloudFormation
+    // refuse a replacement or removal instead of silently dropping a table.
+    Aspects.of(this).add({
+      visit(node: IConstruct) {
+        if (node instanceof dynamodb.CfnTable) node.deletionProtectionEnabled = true;
+      },
+    });
 
     const privateAssetBucketName = ssm.StringParameter.valueForStringParameter(
       this,
@@ -202,23 +220,26 @@ export class PantherMediaExplorerStack extends Stack {
           ttl: Duration.minutes(1),
         },
       ],
-      domainNames: [props.domainName],
-      minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
+      domainNames: [props.domainName, props.legacyDomainName],
+      // TLS 1.3 only. CloudFront offers hybrid post-quantum key exchange only on TLS 1.3, so this
+      // also refuses TLS 1.2 clients (older than roughly Android 10 / iOS 12.2 / 2018 browsers).
+      minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_3_2025,
       priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
     });
     const siteUrl = `https://${props.domainName}`;
+    const legacySiteUrl = `https://${props.legacyDomainName}`;
 
     const distributionAlias = route53.RecordTarget.fromAlias(
       new route53Targets.CloudFrontTarget(distribution),
     );
     new route53.ARecord(this, "IPv4Alias", {
       zone: hostedZone,
-      recordName: props.domainName,
+      recordName: props.legacyDomainName,
       target: distributionAlias,
     });
     new route53.AaaaRecord(this, "IPv6Alias", {
       zone: hostedZone,
-      recordName: props.domainName,
+      recordName: props.legacyDomainName,
       target: distributionAlias,
     });
 
@@ -239,6 +260,8 @@ export class PantherMediaExplorerStack extends Stack {
         requireUppercase: true,
         tempPasswordValidity: Duration.days(7),
       },
+      // Free, updates in place, and blocks DeleteUserPool until it is switched off.
+      deletionProtection: true,
       removalPolicy: RemovalPolicy.RETAIN,
     });
 
@@ -262,8 +285,9 @@ export class PantherMediaExplorerStack extends Stack {
       oAuth: {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.PROFILE, cognito.OAuthScope.EMAIL, cognito.OAuthScope.COGNITO_ADMIN],
-        callbackUrls: [`${siteUrl}/`],
-        logoutUrls: [`${siteUrl}/`],
+        // The legacy URLs stay until the domain cutover is verified.
+        callbackUrls: [`${siteUrl}/`, `${legacySiteUrl}/`],
+        logoutUrls: [`${siteUrl}/`, `${legacySiteUrl}/`],
       },
     });
     // Explicitly disable refresh-token rotation so multi-tab requests, dropped
@@ -274,7 +298,7 @@ export class PantherMediaExplorerStack extends Stack {
     );
 
     const mediaApiLogGroup = new logs.LogGroup(this, "MediaApiLogGroup", {
-      retention: logs.RetentionDays.ONE_MONTH,
+      retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const cliClient = userPool.addClient("CliClient", {
@@ -294,7 +318,7 @@ export class PantherMediaExplorerStack extends Stack {
       { Feature: "DISABLED" },
     );
     const mediaApiFunction = new lambda.Function(this, "MediaApiFunction", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "index.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
@@ -306,6 +330,7 @@ export class PantherMediaExplorerStack extends Stack {
       environment: {
         ASSET_BUCKET_NAME: privateAssets.bucketName,
         SIGNED_URL_TTL_SECONDS: "300",
+        CATALOG_READERS: accessEnvironment.CATALOG_READERS,
         MODEL_PUBLISHERS: accessEnvironment.MODEL_PUBLISHERS,
       },
     });
@@ -367,7 +392,7 @@ export class PantherMediaExplorerStack extends Stack {
     for (const publicAccess of [false, true]) {
       const name = publicAccess ? "PublicAssetShares" : "ManageAssetShares";
       const fn = new lambda.Function(this, name, {
-        runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+        runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
         handler: `asset_shares.${publicAccess ? "public" : "manage"}`,
         code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
           exclude: ["**/__pycache__/**", "**/*.pyc"],
@@ -410,7 +435,7 @@ export class PantherMediaExplorerStack extends Stack {
       removalPolicy: RemovalPolicy.RETAIN,
     });
     const migrations = new lambda.Function(this, "AssetMigrations", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "asset_migrations.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
@@ -453,7 +478,7 @@ export class PantherMediaExplorerStack extends Stack {
         throw new Error("assetRelocationPlan requires 1–20 unique reviewed request SHA-256 hashes");
       }
       const relocation = new lambda.Function(this, "AssetRelocationV1", {
-        runtime: lambda.Runtime.PYTHON_3_13, architecture: lambda.Architecture.ARM_64,
+        runtime: PYTHON_RUNTIME, architecture: lambda.Architecture.ARM_64,
         handler: "asset_relocation.handler",
         code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/media-api"), {
           exclude: ["**/__pycache__/**", "**/*.pyc"],
@@ -498,10 +523,10 @@ export class PantherMediaExplorerStack extends Stack {
     new TranscriptSummaries(this,"TranscriptSummaries",{bucket:privateAssets,api:mediaApi,authorizer,catalogTable:gameCatalog.table,accessEnvironment});
     const assetGeneration = new AssetGeneration(this,"AssetGeneration",{bucket:privateAssets,api:mediaApi,authorizer,catalogTable:gameCatalog.table,browseTable:assetBrowse.table,accessEnvironment});
     const editorial = new EditorialProcessing(this, "EditorialProcessing", { bucket: privateAssets, api: mediaApi, authorizer, accessEnvironment, browseTable: assetBrowse.table, catalogTable: gameCatalog.table, executionLogs: notifications.executionLogs });
-    new AssetArchive(this,"AssetArchive",{bucket:privateAssets,api:mediaApi,authorizer,browseTable:assetBrowse.table,catalogTable:gameCatalog.table,jobTables:[modeling.table,editorial.table,assetGeneration.table],accessEnvironment});
+    new AssetArchive(this,"AssetArchive",{bucket:privateAssets,api:mediaApi,authorizer,browseTable:assetBrowse.table,catalogTable:gameCatalog.table,jobTables:[modeling.table,editorial.table,assetGeneration.table],accessEnvironment,apiLogs:notifications.archiveApiLogs,maintenanceLogs:notifications.archiveMaintenanceLogs});
     const playback = new PlaybackProcessing(this, "PlaybackProcessing", { bucket: privateAssets, api: mediaApi, authorizer, accessEnvironment, executionLogs: notifications.executionLogs });
     const browserRecording = new BrowserRecordings(this, "BrowserRecordings", {bucket: privateAssets, api: mediaApi, authorizer, accessEnvironment, playbackTable: playback.table, secretArn: this.node.tryGetContext("browserTranscriptionSecretArn")});
-    workshop.bind({accessEnvironment,tables:{editorial:editorial.table,model:modeling.table,playback:playback.table,transcription:browserRecording.table}});
+    workshop.bind({accessEnvironment,browseTable:assetBrowse.table,tables:{editorial:editorial.table,model:modeling.table,playback:playback.table,transcription:browserRecording.table}});
     new PipelineWatch(notifications, "PipelineWatch", {
       api: mediaApi,
       authorizer,
@@ -541,11 +566,11 @@ export class PantherMediaExplorerStack extends Stack {
     // browser JavaScript storage. These public routes authenticate with the
     // refresh credential and reject requests from any other Origin.
     const webSessionLogs = new logs.LogGroup(this, "WebSessionLogGroup", {
-      retention: logs.RetentionDays.ONE_MONTH,
+      retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const webSession = new lambda.Function(this, "WebSessionFunction", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "index.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/web-session"), {
@@ -574,11 +599,11 @@ export class PantherMediaExplorerStack extends Stack {
 
     const passwordParameterPrefix = "/panther/media-explorer/users";
     const provisionerLogGroup = new logs.LogGroup(this, "UserProvisionerLogGroup", {
-      retention: logs.RetentionDays.ONE_MONTH,
+      retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const provisionerFunction = new lambda.Function(this, "UserProvisionerFunction", {
-      runtime: lambda.Runtime.PYTHON_3_13,
+      runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
       handler: "index.handler",
       code: lambda.Code.fromAsset(path.join(__dirname, "../../lambda/user-provisioner")),
@@ -609,7 +634,7 @@ export class PantherMediaExplorerStack extends Stack {
     );
 
     const providerLogGroup = new logs.LogGroup(this, "UserProviderLogGroup", {
-      retention: logs.RetentionDays.ONE_MONTH,
+      retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: RemovalPolicy.DESTROY,
     });
     const userProvider = new cr.Provider(this, "UserProvider", {
@@ -627,6 +652,7 @@ export class PantherMediaExplorerStack extends Stack {
           PasswordParameterName: `${passwordParameterPrefix}/${username}/password`,
           CredentialPolicyVersion: 2,
           ...(identities.invitationEmails?.[username] ? {InvitationEmail: identities.invitationEmails[username]} : {}),
+          ...(identities.passwordBootstrap?.includes(username) ? {PasswordBootstrap: true} : {}),
         },
       });
       account.applyRemovalPolicy(RemovalPolicy.RETAIN);
@@ -695,9 +721,23 @@ export class PantherMediaExplorerStack extends Stack {
     });
     siteDeployment.node.addDependency(releaseFiles);
 
+    new CfnOutput(this, "LegacyCertificateArn", {
+      value: props.legacyCertificateArn,
+      description: "Previous certificate, referenced until its export can be removed",
+    });
     new CfnOutput(this, "MediaExplorerUrl", {
       value: siteUrl,
       description: "Password-protected Panther media explorer",
+    });
+    // The parent stack is already at CloudFormation's 500-resource limit.
+    new ReadOnlyAccess(notifications, "ReadOnlyAccess", {userPool});
+    new CfnOutput(this, "ViewerCredentialsParameter", {
+      value: VIEWER_PARAMETER_NAME,
+      description: "SecureString parameter for the synthetic catalog reader. The value is not an output.",
+    });
+    new CfnOutput(this, "GrafanaCredentialsParameter", {
+      value: GRAFANA_PARAMETER_NAME,
+      description: "SecureString parameter for the Grafana CloudWatch key. The value is not an output.",
     });
     new CfnOutput(this, "UserPoolId", {
       value: userPool.userPoolId,
