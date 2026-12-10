@@ -32,8 +32,14 @@ import { SortableScenes } from "./sortable-scenes.jsx";
 import { MultiSelect } from "./components/ui/multi-select.jsx";
 import { buttonVariants } from "./components/ui/button.jsx";
 import { Accordion, AccordionItem, AccordionTrigger, AccordionContent } from "./components/ui/accordion.jsx";
+import { setGlassTempo } from "./components/liquid-glass/engine.ts";
+import { toast } from "./components/liquid-glass/glass-toast.tsx";
+import { GlassPrimaryNav, PantherGlassToaster, GlassSignInButton } from "./glass-nav.jsx";
 import { ThumbsUp, ThumbsDown, Pencil, Download, Users, Mic, BookOpen, Clapperboard, Folder, ChevronRight, Upload, Sparkles, Search, CirclePlus, Play } from "lucide-react";
 import "./styles.css";
+
+setGlassTempo("quick");
+export { toast };
 
 const chapterReviewRoots=new WeakMap();
 export function mountChapterReview(host,props){host.className="sticky top-4 z-20 mb-4 flex justify-end";let root=chapterReviewRoots.get(host);if(!root){root=createRoot(host);chapterReviewRoots.set(host,root);}root.render(<QueryClientProvider client={client}><ChapterReview key={props.gameId+props.chapterId} {...props}/></QueryClientProvider>);}
@@ -182,6 +188,29 @@ document.addEventListener("DOMContentLoaded", () => {
   enhanceActionButtons();
   const native = document.getElementById("game-selector");
   if (native) new MutationObserver(syncGameSelector).observe(native, { childList: true, subtree: true, characterData: true, attributes: true });
+  const nav = document.getElementById("primary-nav");
+  if (nav && !nav.dataset.glassNavMounted) {
+    nav.dataset.glassNavMounted = "true";
+    const host = document.createElement("div");
+    host.className = "panther-glass-nav-root";
+    nav.append(host);
+    createRoot(host).render(<GlassPrimaryNav nav={nav} />);
+  }
+  const loginButton = document.getElementById("login-button");
+  if (loginButton && !loginButton.dataset.glassMounted) {
+    loginButton.dataset.glassMounted = "true";
+    loginButton.classList.add("sr-only");
+    const host = document.createElement("span");
+    host.className = "inline-flex";
+    loginButton.after(host);
+    createRoot(host).render(<GlassSignInButton label={loginButton.textContent.trim() || "Sign in"} onClick={() => loginButton.click()} />);
+  }
+  if (!document.getElementById("panther-glass-toaster")) {
+    const toasterHost = document.createElement("div");
+    toasterHost.id = "panther-glass-toaster";
+    document.body.append(toasterHost);
+    createRoot(toasterHost).render(<PantherGlassToaster />);
+  }
 });
 
 const workflowRoots=new WeakMap();

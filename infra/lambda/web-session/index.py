@@ -19,8 +19,8 @@ CLIENT_ID = os.environ["WEB_CLIENT_ID"]
 SITE_ORIGIN = os.environ["SITE_ORIGIN"]
 COGNITO_DOMAIN = os.environ["COGNITO_DOMAIN"]
 COOKIE = "__Host-panther-refresh"
-# Browsers cap persistent cookies; each successful renewal extends the cookie,
-# but never extends Cognito's original refresh-token lifetime (3650 days).
+# Browsers cap persistent cookies at 400 days; each renewal rolls Max-Age
+# forward against the 10-year (3650-day) non-rotating Cognito refresh token.
 COOKIE_DAYS = 400
 client = boto3.client(
     "cognito-idp",
@@ -360,9 +360,10 @@ def handler(event, _context):
                     },
                     remembered=remembered,
                 )
-        # The long-lived credential is only in Set-Cookie, never JSON. Hourly ID
-        # credentials stay in per-tab storage; rotation is persisted atomically
-        # with the response by the browser.
+        # The long-lived refresh credential stays in Set-Cookie, never JSON.
+        # Refresh-token rotation is disabled so the 10-year credential remains
+        # stable across concurrent tabs/devices and each renewal extends the
+        # 400-day browser cookie.
         return response(
             200,
             {"id_token": result["IdToken"], "expires_in": result["ExpiresIn"]},

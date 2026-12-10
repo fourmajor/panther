@@ -126,7 +126,7 @@ no always-on gateway or paid inference is added. Responses are private/no-store,
 
 **Sign out everywhere** revokes Cognito credentials and prevents refresh, clears this browser's
 remembered cookie and ends hosted sign-in. This is not instantaneous invalidation of already issued
-Panther API JWTs: the JWT authorizer can continue accepting them until their one-hour expiry. The UI
+Panther API JWTs: the JWT authorizer can continue accepting them until their 24-hour expiry. The UI
 states that limit explicitly. Do not claim that global sign-out remotely clears another browser's
 storage or overrides offline token caches.
 

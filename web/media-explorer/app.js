@@ -170,6 +170,8 @@ const state = {
   tokens: readTokens(),
 };
 let refreshingSession = null;
+let sessionRenewTimer = null;
+let pendingSessionRestore = false;
 let routeEpoch = 0;
 let listingEpoch = 0;
 let previewEpoch = 0;
@@ -194,23 +196,65 @@ function withSessionLock(action) {
 }
 
 async function sessionRequest(path, body = {}) {
-  let response;
+  const retryable = path === "/auth/refresh" || path === "/auth/session";
+  const maxAttempts = retryable ? 3 : 1;
+  let lastError = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let response;
+    try {
+      response = await fetch(path, {
+        method: "POST", credentials: "same-origin",
+        headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch {
+      lastError = new Error("Could not renew sign-in. Check your connection and try again.");
+      if (attempt + 1 < maxAttempts) {
+        await new Promise(resolve => setTimeout(resolve, 600 * (attempt + 1)));
+        continue;
+      }
+      throw lastError;
+    }
+    if (response.status === 401) {
+      pendingSessionRestore = false;
+      clearSession();
+      showWelcome("Please sign in again.");
+      throw new Error("Session expired");
+    }
+    if (!response.ok) {
+      lastError = new Error("Sign-in service temporarily unavailable. Please retry.");
+      if (response.status >= 500 && attempt + 1 < maxAttempts) {
+        await new Promise(resolve => setTimeout(resolve, 600 * (attempt + 1)));
+        continue;
+      }
+      throw lastError;
+    }
+    pendingSessionRestore = false;
+    return response.json();
+  }
+  throw lastError || new Error("Could not renew sign-in. Check your connection and try again.");
+}
+
+function scheduleSessionRenewal(tokens) {
+  clearTimeout(sessionRenewTimer);
+  sessionRenewTimer = null;
+  if (!tokens?.id_token || logoutPending()) return;
   try {
-    response = await fetch(path, {
-      method: "POST", credentials: "same-origin",
-      headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
-    });
-  } catch {
-    throw new Error("Could not renew sign-in. Check your connection and try again.");
-  }
-  if (response.status === 401) {
-    clearSession();
-    showWelcome("Please sign in again.");
-    throw new Error("Session expired");
-  }
-  if (!response.ok) throw new Error("Sign-in service temporarily unavailable. Please retry.");
-  return response.json();
+    const expMs = decodeToken(tokens.id_token).exp * 1000;
+    // Renew 10 minutes before expiry (or every 12h max) so open tabs never lapse
+    // and the 400-day persistent cookie keeps rolling forward.
+    const delay = Math.max(30_000, Math.min(expMs - Date.now() - 10 * 60_000, 12 * 60 * 60_000));
+    sessionRenewTimer = setTimeout(() => {
+      if (!logoutPending() && state.tokens) {
+        void ensureSession({ force: true }).catch(() => {
+          // Keep current session intact on transient offline/5xx; visibility/online will retry.
+          sessionRenewTimer = setTimeout(() => {
+            if (!logoutPending() && state.tokens) void ensureSession({ force: true }).catch(() => {});
+          }, 60_000);
+        });
+      }
+    }, delay);
+  } catch { /* Non-JWT or malformed token will trigger normal refresh on next request. */ }
 }
 
 async function ensureSession({ force = false } = {}) {
@@ -279,9 +323,12 @@ function storeTokens(tokens) {
   // Only the short-lived ID credential belongs in page-readable, per-tab storage.
   state.tokens = { id_token: tokens.id_token };
   sessionStorage.setItem("panther.tokens", JSON.stringify(state.tokens));
+  scheduleSessionRenewal(state.tokens);
 }
 
 function clearSession() {
+  clearTimeout(sessionRenewTimer);
+  sessionRenewTimer = null;
   headerProfile=null;headerProfileScope=null;
   window.PantherUI.unmountAccountControls(document.getElementById('header-account-controls'));
   roomCapture?.interrupt();
@@ -4361,8 +4408,35 @@ document.getElementById("recording-badge").addEventListener("click", event => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { clearTimeout(liveTimer); liveController?.abort(); }
-  else { drawLive(); void refreshLive(); }
+  else {
+    drawLive(); void refreshLive();
+    if (!logoutPending()) {
+      if (pendingSessionRestore) void restorePendingSession();
+      else if (state.tokens && !tokensAreCurrent(state.tokens)) void ensureSession({ force: true }).catch(() => {});
+      else if (state.tokens) {
+        try {
+          // Proactively renew if within 1 hour of expiry so returning to an idle tab is seamless.
+          if (decodeToken(state.tokens.id_token).exp * 1000 < Date.now() + 60 * 60_000) {
+            void ensureSession({ force: true }).catch(() => {});
+          }
+        } catch {}
+      }
+    }
+  }
 });
+window.addEventListener("online", () => {
+  if (logoutPending()) return;
+  if (pendingSessionRestore) void restorePendingSession();
+  else if (state.tokens && !tokensAreCurrent(state.tokens)) void ensureSession({ force: true }).catch(() => {});
+});
+async function restorePendingSession() {
+  if (!pendingSessionRestore || logoutPending()) return;
+  try {
+    await ensureSession({ force: true });
+    pendingSessionRestore = false;
+    await renderRoute();
+  } catch { /* Still offline or genuinely signed out; sessionRequest clears pendingSessionRestore on 401. */ }
+}
 setInterval(() => { if (!document.hidden) drawLive(); }, 5000);
 
 async function start() {
@@ -4383,10 +4457,13 @@ async function start() {
     await completeLogin();
     if (location.pathname === "/account/recovery") { await renderRoute(); return; }
     await ensureSession();
+    scheduleSessionRenewal(state.tokens);
     await renderRoute();
   } catch (error) {
     document.getElementById("page-loading").hidden = true;
-    // Offline/5xx failures must not discard a valid remembered session or route.
+    // Offline/5xx failures must not discard a valid remembered session or route;
+    // auto-retry as soon as connectivity or tab visibility returns.
+    if (error.message !== "Session expired" && !logoutPending()) pendingSessionRestore = true;
     showWelcome(error.message);
   } finally {document.documentElement.removeAttribute("data-booting");}
 }
@@ -4813,7 +4890,7 @@ async function openAccountSettings(recovery=false) {
     });
     acknowledge=accountField(disable,"I understand this removes authenticator protection","checkbox");
   }
-  const sessions=accountSection(securityStack,"Sessions","Sign out everywhere revokes Cognito refresh credentials and prevents renewal. Existing Panther API tokens can remain usable until their one-hour expiry. It also signs out this browser.");
+  const sessions=accountSection(securityStack,"Sessions","Remembered sessions stay signed in for up to 10 years unless you sign out. Sign out everywhere revokes Cognito refresh credentials and prevents renewal. Existing Panther API tokens can remain usable until their 24-hour expiry. It also signs out this browser.");
   let confirmed;
   const allSessions=accountForm(sessions,"Sign out everywhere",async()=>{
     if(!confirmed.checked)throw new Error("Confirm that you want to sign out all devices.");

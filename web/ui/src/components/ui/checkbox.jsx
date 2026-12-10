@@ -1,28 +1,27 @@
-// shadcn/ui new-york registry component (MIT); TypeScript types removed.
-"use client"
+// Liquid Glass Checkbox preserving Radix-style checked/onCheckedChange props.
+"use client";
 
-import * as React from "react"
-import * as CheckboxPrimitive from "@radix-ui/react-checkbox"
-import { Check } from "lucide-react"
+import * as React from "react";
+import { Checkbox as LiquidCheckbox } from "../liquid-glass/controls/Checkbox.tsx";
+import { cn } from "../../lib/utils.js";
 
-import { cn } from "../../lib/utils.js"
+const Checkbox = React.forwardRef(({ className, checked, defaultChecked, onCheckedChange, onChange, disabled, id, name, "aria-label": ariaLabel, ...props }, ref) => (
+  <span ref={ref} className={cn("inline-flex shrink-0 items-center", className)} {...props}>
+    <LiquidCheckbox
+      checked={Boolean(checked ?? defaultChecked)}
+      onChange={(next) => {
+        onCheckedChange?.(next);
+        onChange?.(next);
+      }}
+      theme="dark"
+      color="#e6b75c"
+      size="sm"
+      disabled={disabled}
+      name={name}
+      label={ariaLabel}
+    />
+  </span>
+));
+Checkbox.displayName = "Checkbox";
 
-const Checkbox = React.forwardRef(({ className, ...props }, ref) => (
-  <CheckboxPrimitive.Root
-    ref={ref}
-    className={cn(
-      "grid place-content-center peer h-4 w-4 shrink-0 rounded-sm border border-primary shadow focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground",
-      className
-    )}
-    {...props}
-  >
-    <CheckboxPrimitive.Indicator
-      className={cn("grid place-content-center text-current")}
-    >
-      <Check className="h-4 w-4" />
-    </CheckboxPrimitive.Indicator>
-  </CheckboxPrimitive.Root>
-))
-Checkbox.displayName = CheckboxPrimitive.Root.displayName
-
-export { Checkbox }
+export { Checkbox };
