@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import json
 import math
+from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -15,11 +18,59 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
-from textual.widgets import Button, Footer, Input, RichLog, Static
+from textual.screen import ModalScreen, Screen
+from textual.widgets import Button, Checkbox, Footer, Input, RichLog, Select, Static
 
 from panther_journal import cloud
 from panther_journal import recording as audio
+
+SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+CUSTOM_GAME = "__custom__"
+PREFS_PATH = Path.home() / ".local" / "state" / "panther" / "tui-prefs.json"
+
+
+def load_prefs(path: Path = PREFS_PATH) -> dict:
+    try:
+        if not path.exists() or path.is_symlink() or path.stat().st_size > 16384:
+            return {}
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_prefs(values: dict, path: Path = PREFS_PATH) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.parent.chmod(0o700)
+        safe = {
+            k: values[k]
+            for k in ("game", "device", "sync", "live")
+            if k in values and values[k] is not None
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(safe, indent=2) + "\n")
+        tmp.chmod(0o600)
+        tmp.replace(path)
+    except OSError:
+        pass  # Preference saving is convenience only; never block recording.
+
+
+def default_session_id() -> str:
+    return datetime.now().date().isoformat()
+
+
+def pick_default_device(devices: list[str], preferred: str | None) -> str | None:
+    if not devices:
+        return None
+    if preferred and preferred in devices:
+        return preferred
+    # Prefer an external/USB microphone over built-in or virtual loopback devices when present.
+    for name in devices:
+        lower = name.lower()
+        if "usb" in lower or ("macbook" not in lower and "teams" not in lower and "zoom" not in lower and "virtual" not in lower):
+            return name
+    return devices[0]
 
 
 def read_json(path, maximum=65536):
@@ -337,7 +388,6 @@ class LoginScreen(ModalScreen[dict | None]):
         with Vertical(id="login-dialog"):
             yield Static("Sign in to Panther", id="login-title", markup=False)
             yield Static(
-                "Local audio capture continues in the background while you sign in. "
                 "Session tokens are saved to your OS credential store, never your password.",
                 id="login-note",
                 markup=False,
@@ -473,6 +523,287 @@ class LoginScreen(ModalScreen[dict | None]):
         self.dismiss({"username": result.get("username", "")})
 
 
+class SetupScreen(Screen[dict | None]):
+    """Interactive pre-recording setup: pick game, confirm today's session date, pick mic, go."""
+
+    CSS = """
+    SetupScreen { background: #101914; color: #edf2e9; }
+    #setup-scroll { height: 1fr; padding: 1 2; }
+    #setup-header { height: auto; padding: 1; color: #e9c96b; border: round #697e60; margin-bottom: 1; }
+    #setup-auth {
+        height: auto; padding: 0 1; margin-bottom: 1;
+        border: round #697e60; color: #b8d8be;
+    }
+    #setup-auth.warn {
+        background: #3a1f16; color: #ffd9c7; border: round #e67e55;
+    }
+    .setup-label { color: #e9c96b; margin-top: 1; }
+    #setup-game-custom.hidden { display: none; }
+    #setup-options { height: auto; margin-top: 1; }
+    #setup-options Checkbox { margin-right: 2; }
+    #setup-error { height: auto; color: #ff9e92; margin-top: 1; }
+    #setup-actions { height: auto; padding: 0 2 1 2; }
+    #setup-actions Button { margin-right: 1; }
+    #setup-login.hidden { display: none; }
+    """
+    BINDINGS = [
+        Binding("i", "login", "Sign in"),
+        Binding("r", "refresh_mics", "Refresh mics"),
+        Binding("escape", "cancel", "Quit"),
+    ]
+
+    def __init__(
+        self,
+        *,
+        initial_game: str | None = None,
+        initial_session: str | None = None,
+        initial_device: str | None = None,
+        initial_sync: bool = True,
+        initial_live: bool = True,
+        prefs: dict | None = None,
+        auth_checker=cloud.check_session_status,
+        game_loader=cloud.list_games,
+        device_loader=audio.list_devices,
+        begin_login=cloud.begin_login,
+        complete_challenge=cloud.complete_login_challenge,
+    ):
+        super().__init__()
+        self.prefs = prefs if prefs is not None else load_prefs()
+        self.initial_game = initial_game or self.prefs.get("game") or ""
+        self.initial_session = initial_session or default_session_id()
+        self.initial_device = initial_device or self.prefs.get("device") or ""
+        self.initial_sync = initial_sync
+        self.initial_live = initial_live
+        self._auth_checker = auth_checker
+        self._game_loader = game_loader
+        self._device_loader = device_loader
+        self._begin_login = begin_login
+        self._complete_challenge = complete_challenge
+        self.auth_state = "checking"
+        self.auth_username = ""
+        self.games: list[dict] = []
+        self.devices: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="setup-scroll"):
+            yield Static(
+                " /\\_/\\  PANTHER · recording setup\n"
+                "( o.o )  Choose game, session date, and microphone — then start.\n"
+                " > ^ <   Defaults: today's date, cloud backup ON, live transcript ON.",
+                id="setup-header",
+                markup=False,
+            )
+            yield Static("Checking Panther login…", id="setup-auth", markup=False)
+            yield Static("Game", classes="setup-label", markup=False)
+            yield Select(
+                [("Enter game ID manually…", CUSTOM_GAME)],
+                value=CUSTOM_GAME,
+                allow_blank=False,
+                id="setup-game",
+            )
+            yield Input(
+                value=self.initial_game,
+                placeholder="Game slug (e.g. curse-of-the-crimson-throne)",
+                id="setup-game-custom",
+            )
+            yield Static("Session ID (defaults to today's date)", classes="setup-label", markup=False)
+            yield Input(
+                value=self.initial_session,
+                placeholder="YYYY-MM-DD",
+                id="setup-session",
+            )
+            yield Static("Microphone", classes="setup-label", markup=False)
+            yield Select(
+                [],
+                prompt="Scanning microphones…",
+                allow_blank=True,
+                id="setup-device",
+            )
+            with Horizontal(id="setup-options"):
+                yield Checkbox("Cloud backup to Panther", value=self.initial_sync, id="setup-sync")
+                yield Checkbox("Live local Whisper transcript", value=self.initial_live, id="setup-live")
+            yield Static("", id="setup-error", markup=False)
+        with Horizontal(id="setup-actions"):
+            yield Button("Start recording", id="setup-start", variant="success")
+            yield Button("Sign in", id="setup-login", variant="primary", classes="hidden")
+            yield Button("Refresh mics", id="setup-refresh")
+            yield Button("Quit", id="setup-quit")
+        yield Footer()
+
+    def on_mount(self):
+        self.query_one("#setup-start", Button).focus()
+        asyncio.create_task(self._load_all())
+
+    async def _load_all(self):
+        await asyncio.gather(self._refresh_mics(), self._check_auth_and_games())
+
+    async def _refresh_mics(self):
+        select = self.query_one("#setup-device", Select)
+        try:
+            devices = await asyncio.to_thread(self._device_loader)
+        except Exception as error:
+            self.devices = []
+            select.set_options([])
+            select.prompt = "No microphones found"
+            self.query_one("#setup-error", Static).update(Text(str(error)))
+            return
+        self.devices = devices
+        options = [(name, name) for name in devices]
+        with select.prevent(Select.Changed):
+            select.set_options(options)
+            if devices:
+                chosen = pick_default_device(devices, self.initial_device)
+                if chosen:
+                    select.value = chosen
+                self.query_one("#setup-error", Static).update(Text(""))
+            else:
+                select.prompt = "No microphones detected — plug in a mic and press R"
+
+    async def _check_auth_and_games(self):
+        auth_box = self.query_one("#setup-auth", Static)
+        login_btn = self.query_one("#setup-login", Button)
+        try:
+            result = await asyncio.to_thread(self._auth_checker)
+        except Exception as error:
+            result = {"state": "unavailable", "username": None, "message": str(error)}
+        self.auth_state = result.get("state") or "unavailable"
+        self.auth_username = result.get("username") or ""
+        if self.auth_state == "signed_in":
+            who = f" as {self.auth_username}" if self.auth_username else ""
+            auth_box.remove_class("warn")
+            auth_box.update(Text(f"● Signed in to Panther{who}"))
+            login_btn.add_class("hidden")
+            await self._load_games()
+        elif self.auth_state == "signed_out":
+            auth_box.add_class("warn")
+            auth_box.update(
+                Text("⚠ Not signed in to Panther — press I or click Sign in to load games and enable cloud backup.")
+            )
+            login_btn.remove_class("hidden")
+            if not isinstance(self.focused, Input):
+                login_btn.focus()
+        else:
+            auth_box.add_class("warn")
+            msg = result.get("message") or "Check network"
+            auth_box.update(Text(f"⚠ Could not verify Panther login ({msg}). You can still record locally or press I to sign in."))
+            login_btn.remove_class("hidden")
+
+    async def _load_games(self):
+        try:
+            games = await asyncio.to_thread(self._game_loader)
+        except Exception:
+            games = []
+        self.games = games
+        select = self.query_one("#setup-game", Select)
+        custom_input = self.query_one("#setup-game-custom", Input)
+        options = [(f"{g['name']} ({g['id']})", g["id"]) for g in games]
+        options.append(("Enter game ID manually…", CUSTOM_GAME))
+        with select.prevent(Select.Changed):
+            select.set_options(options)
+            ids = {g["id"] for g in games}
+            if self.initial_game and self.initial_game in ids:
+                select.value = self.initial_game
+                custom_input.add_class("hidden")
+            elif not self.initial_game and games:
+                select.value = games[0]["id"]
+                custom_input.add_class("hidden")
+            else:
+                select.value = CUSTOM_GAME
+                custom_input.remove_class("hidden")
+
+    def on_select_changed(self, event: Select.Changed):
+        if event.select.id == "setup-game":
+            custom_input = self.query_one("#setup-game-custom", Input)
+            if event.value == CUSTOM_GAME:
+                custom_input.remove_class("hidden")
+                if event.select.has_focus_within:
+                    custom_input.focus()
+            else:
+                custom_input.add_class("hidden")
+
+    def action_login(self):
+        if isinstance(self.app.screen, LoginScreen):
+            return
+        self.app.push_screen(
+            LoginScreen(
+                initial_username=self.auth_username,
+                begin_login=self._begin_login,
+                complete_challenge=self._complete_challenge,
+            ),
+            self._after_login,
+        )
+
+    def _after_login(self, result: dict | None):
+        if not result:
+            return
+        self.auth_state = "signed_in"
+        self.auth_username = result.get("username") or self.auth_username
+        auth_box = self.query_one("#setup-auth", Static)
+        auth_box.remove_class("warn")
+        who = f" as {self.auth_username}" if self.auth_username else ""
+        auth_box.update(Text(f"● Signed in to Panther{who}"))
+        self.query_one("#setup-login", Button).add_class("hidden")
+        self.query_one("#setup-start", Button).focus()
+        asyncio.create_task(self._load_games())
+
+    def action_refresh_mics(self):
+        asyncio.create_task(self._refresh_mics())
+
+    def action_cancel(self):
+        self.dismiss(None)
+
+    def _start(self):
+        error_box = self.query_one("#setup-error", Static)
+        game_val = self.query_one("#setup-game", Select).value
+        if game_val == CUSTOM_GAME or game_val is Select.BLANK:
+            game = self.query_one("#setup-game-custom", Input).value.strip()
+        else:
+            game = str(game_val).strip()
+        if not game or not SLUG_PATTERN.fullmatch(game):
+            error_box.update(Text("Choose a game or enter a valid game slug (lowercase letters, numbers, hyphens)."))
+            return
+        session = self.query_one("#setup-session", Input).value.strip()
+        if not session or not SLUG_PATTERN.fullmatch(session):
+            error_box.update(Text("Enter a valid session ID (e.g. 2026-12-11 — lowercase letters, numbers, hyphens)."))
+            self.query_one("#setup-session", Input).focus()
+            return
+        device_val = self.query_one("#setup-device", Select).value
+        if device_val is Select.BLANK or not device_val:
+            error_box.update(Text("Choose a microphone (plug in your mic and press Refresh mics if needed)."))
+            return
+        device = str(device_val)
+        if ":" in device or device.startswith("--"):
+            error_box.update(Text("Choose an exact macOS microphone device."))
+            return
+        sync = self.query_one("#setup-sync", Checkbox).value
+        live = self.query_one("#setup-live", Checkbox).value
+        self.dismiss(
+            {
+                "game": game,
+                "session": session,
+                "device": device,
+                "sync": sync,
+                "live": live,
+                "auth_state": self.auth_state,
+                "auth_username": self.auth_username,
+            }
+        )
+
+    def on_input_submitted(self, event: Input.Submitted):
+        if event.input.id in {"setup-game-custom", "setup-session"}:
+            self._start()
+
+    def on_button_pressed(self, event: Button.Pressed):
+        if event.button.id == "setup-start":
+            self._start()
+        elif event.button.id == "setup-login":
+            self.action_login()
+        elif event.button.id == "setup-refresh":
+            self.action_refresh_mics()
+        elif event.button.id == "setup-quit":
+            self.action_cancel()
+
+
 class RecordingApp(App):
     TITLE = "Panther · recording den"
     CSS = """
@@ -504,16 +835,26 @@ class RecordingApp(App):
 
     def __init__(
         self,
-        backend,
+        backend=None,
         *,
         reduced_motion=False,
+        setup_options: dict | None = None,
+        backend_factory=None,
+        prefs_path: Path = PREFS_PATH,
         auth_checker=cloud.check_session_status,
+        game_loader=cloud.list_games,
+        device_loader=audio.list_devices,
         begin_login=cloud.begin_login,
         complete_challenge=cloud.complete_login_challenge,
     ):
         super().__init__()
         self.backend, self.reduced_motion = backend, reduced_motion
+        self._setup_options = setup_options
+        self._backend_factory = backend_factory
+        self._prefs_path = prefs_path
         self._auth_checker = auth_checker
+        self._game_loader = game_loader
+        self._device_loader = device_loader
         self._begin_login = begin_login
         self._complete_challenge = complete_challenge
         self.latest, self.transcript = {}, ""
@@ -522,11 +863,12 @@ class RecordingApp(App):
         self.following = True
         self.tick = 0
         self.exit_when_ready = False
-        self.auth_state = "checking" if backend.sync else "disabled"
+        self.auth_state = "checking" if (backend and backend.sync) else "disabled"
         self.auth_username = ""
         self.auth_message = ""
         self.auth_checking = False
         self._last_sync_error = None
+        self._interval = None
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="body"):
@@ -544,7 +886,7 @@ class RecordingApp(App):
                 "Sign in",
                 id="login",
                 variant="primary",
-                classes="" if self.backend.sync else "hidden",
+                classes="" if (self.backend and self.backend.sync) else "hidden",
             )
         yield Footer()
 
@@ -553,6 +895,60 @@ class RecordingApp(App):
             "#transcript"
         ).border_title = "Live transcript · provisional · entire history"
         self.query_one("#events").border_title = "Persistent events & recovery"
+        if self.backend is None:
+            opts = self._setup_options or {}
+            self.push_screen(
+                SetupScreen(
+                    initial_game=opts.get("game"),
+                    initial_session=opts.get("session"),
+                    initial_device=opts.get("device"),
+                    initial_sync=opts.get("sync", True),
+                    initial_live=opts.get("live", True),
+                    prefs=load_prefs(self._prefs_path),
+                    auth_checker=self._auth_checker,
+                    game_loader=self._game_loader,
+                    device_loader=self._device_loader,
+                    begin_login=self._begin_login,
+                    complete_challenge=self._complete_challenge,
+                ),
+                self._after_setup,
+            )
+            return
+        self._begin_recording()
+
+    def _after_setup(self, chosen: dict | None):
+        if not chosen:
+            self.exit()
+            return
+        save_prefs(
+            {
+                "game": chosen["game"],
+                "device": chosen["device"],
+                "sync": chosen["sync"],
+                "live": chosen["live"],
+            },
+            self._prefs_path,
+        )
+        factory = self._backend_factory
+        if factory is None:
+            opts = self._setup_options or {}
+            self.backend = RecorderBackend(
+                chosen["game"],
+                chosen["session"],
+                chosen["device"],
+                opts.get("seconds"),
+                opts.get("root", audio.DEFAULT_ROOT),
+                opts.get("chunk_seconds", 30),
+                chosen["sync"],
+                chosen["live"],
+            )
+        else:
+            self.backend = factory(chosen)
+        self.auth_state = chosen.get("auth_state") or ("checking" if self.backend.sync else "disabled")
+        self.auth_username = chosen.get("auth_username") or ""
+        self._begin_recording(already_checked=self.auth_state == "signed_in")
+
+    def _begin_recording(self, *, already_checked: bool = False):
         self.query_one("#identity", Static).update(
             Text(
                 f" /\\_/\\  PANTHER · recording den\n( o.o )  {self.backend.game} / {self.backend.session}\n > ^ <   Microphone: {self.backend.device}"
@@ -560,13 +956,19 @@ class RecordingApp(App):
         )
         self.backend.start()
         if self.backend.sync:
-            asyncio.create_task(self.check_auth())
-        self.set_interval(0.5, self.refresh_status)
+            self._apply_auth_ui()
+            if not already_checked:
+                asyncio.create_task(self.check_auth())
+        else:
+            self.auth_state = "disabled"
+            self._apply_auth_ui()
+        if self._interval is None:
+            self._interval = self.set_interval(0.5, self.refresh_status)
 
     def _apply_auth_ui(self):
         banner = self.query_one("#auth-banner", Static)
         login_btn = self.query_one("#login", Button)
-        if not self.backend.sync or self.auth_state == "signed_in":
+        if not self.backend or not self.backend.sync or self.auth_state == "signed_in":
             banner.remove_class("visible")
             login_btn.add_class("hidden")
             return
@@ -593,7 +995,7 @@ class RecordingApp(App):
             login_btn.remove_class("hidden")
 
     async def check_auth(self):
-        if not self.backend.sync or self.auth_checking:
+        if not self.backend or not self.backend.sync or self.auth_checking:
             return
         self.auth_checking = True
         try:
@@ -620,6 +1022,8 @@ class RecordingApp(App):
             )
 
     def action_login(self):
+        if not self.backend:
+            return
         if not self.backend.sync:
             self.add_event("Cloud sync is disabled (--no-sync); sign-in is not needed for local-only capture.")
             return
@@ -642,7 +1046,7 @@ class RecordingApp(App):
         self.auth_message = f"Signed in as {self.auth_username}." if self.auth_username else "Signed in."
         self._apply_auth_ui()
         resumed = False
-        if hasattr(self.backend, "resume_sync"):
+        if self.backend and hasattr(self.backend, "resume_sync"):
             try:
                 resumed = self.backend.resume_sync()
             except OSError:
@@ -654,7 +1058,7 @@ class RecordingApp(App):
             self.add_event(f"Signed in to Panther{who}. Cloud backup will pick up automatically on its next pass.")
 
     async def refresh_status(self):
-        if self.polling:
+        if self.polling or not self.backend:
             return
         self.polling = True
         try:
@@ -773,8 +1177,14 @@ class RecordingApp(App):
             )
 
     def action_stop(self):
+        if isinstance(self.screen, SetupScreen):
+            self.exit()
+            return
         if isinstance(self.screen, LoginScreen):
             self.screen.action_cancel()
+        if not self.backend:
+            self.exit()
+            return
         self.exit_when_ready = True
         self.query_one("#exit-status", Static).update(
             "Saving audio and checking backup — this window will close when ready."
@@ -785,6 +1195,9 @@ class RecordingApp(App):
         )
 
     def action_quit(self):
+        if isinstance(self.screen, SetupScreen) or not self.backend:
+            self.exit()
+            return
         if self.latest.get("running", True):
             self.action_stop()
         else:
@@ -808,8 +1221,22 @@ class RecordingApp(App):
             self.action_login()
 
 
-def launch(game, session, device, seconds, root, chunk_seconds, sync, live, reduced_motion):
-    if sys.platform != "darwin" or not device or ":" in device or device.startswith("--"):
+def launch(
+    game,
+    session,
+    device,
+    seconds,
+    root,
+    chunk_seconds,
+    sync,
+    live,
+    reduced_motion,
+    *,
+    interactive=False,
+):
+    if sys.platform != "darwin":
+        raise click.ClickException("Device capture currently supports macOS.")
+    if not interactive and (not device or ":" in device or device.startswith("--")):
         raise click.ClickException("Choose an exact macOS microphone device.")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise click.ClickException("--tui needs an interactive terminal; omit it for scripts.")
@@ -818,11 +1245,29 @@ def launch(game, session, device, seconds, root, chunk_seconds, sync, live, redu
     from panther_journal.native_capture import binary
 
     binary()
-    backend = RecorderBackend(game, session, device, seconds, root, chunk_seconds, sync, live)
-    try:
-        RecordingApp(backend, reduced_motion=reduced_motion).run()
-    finally:
-        backend.close()
-        click.echo(
-            f"Recording files and controller log retained in: {backend.folder or backend.root}"
+    if interactive or not (game and session and device):
+        app = RecordingApp(
+            None,
+            reduced_motion=reduced_motion,
+            setup_options={
+                "game": game,
+                "session": session,
+                "device": device,
+                "seconds": seconds,
+                "root": root,
+                "chunk_seconds": chunk_seconds,
+                "sync": sync,
+                "live": live,
+            },
         )
+    else:
+        backend = RecorderBackend(game, session, device, seconds, root, chunk_seconds, sync, live)
+        app = RecordingApp(backend, reduced_motion=reduced_motion)
+    try:
+        app.run()
+    finally:
+        if app.backend:
+            app.backend.close()
+            click.echo(
+                f"Recording files and controller log retained in: {app.backend.folder or app.backend.root}"
+            )

@@ -1,7 +1,20 @@
 # Recording den
 
-The normal recording command stays script-friendly. Add `--tui` for the keyboard-first
-Textual dashboard. Use the exact microphone name from `panther recording devices`:
+Launch the interactive recording TUI with zero options:
+
+```sh
+panther record
+```
+
+(`panther recording tui` and `panther recording start --tui` open the same interactive setup screen
+when any of `--game`, `--session`, or `--device` are omitted.) The setup screen checks Panther login
+immediately (with an inline **Sign in** button), loads your games, defaults the session ID to
+today's date (`YYYY-MM-DD`), discovers your macOS microphones (with **Refresh mics** if you plug one
+in), remembers your last-used game and microphone, and defaults cloud backup and live local
+transcription to ON.
+
+The normal scripted recording command stays unchanged. Pass all three flags (`--game`, `--session`,
+`--device`) with `--tui` to skip setup and start capturing immediately:
 
 ```sh
 panther recording start --game example-game --session example-session \

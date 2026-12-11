@@ -108,6 +108,30 @@ def generate_screenplay(run_dir: str) -> None:
     click.echo(f"Wrote screenplay recap to {run_path / 'screenplay_recap.md'}")
 
 
+@main.command("record")
+@click.option("--game", default=None, help="Optional game ID to preselect.")
+@click.option("--session", default=None, help="Optional session ID (defaults to today's date).")
+@click.option("--device", default=None, help="Optional exact microphone name to preselect.")
+@click.option("--reduced-motion", is_flag=True, help="Keep recording indicators static.")
+def record_shortcut(game: str | None, session: str | None, device: str | None, reduced_motion: bool) -> None:
+    """Launch the interactive recording TUI (prompts for game, session, and mic)."""
+    from panther_journal.recording import DEFAULT_ROOT
+    from panther_journal.recording_tui import launch
+
+    launch(
+        game,
+        session,
+        device,
+        None,
+        DEFAULT_ROOT,
+        30,
+        True,
+        True,
+        reduced_motion,
+        interactive=True,
+    )
+
+
 register(main)
 
 if __name__ == "__main__":

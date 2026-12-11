@@ -182,9 +182,8 @@ def recording():
     """Capture lossless audio, preserve it, and make player-attributed transcript versions."""
 
 
-@recording.command("devices")
-def devices():
-    """List Mac recording devices without capturing audio."""
+def list_devices():
+    """Return exact macOS microphone names without opening or capturing audio."""
     if sys.platform != "darwin":
         raise click.ClickException(
             "Device capture currently supports macOS; import supports other platforms."
@@ -194,17 +193,64 @@ def devices():
     result = subprocess.run([binary(), "--list"], capture_output=True, text=True, timeout=20)
     if result.returncode:
         raise click.ClickException("Could not list microphones; check macOS permissions.")
-    click.echo(result.stdout, nl=False)
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+@recording.command("devices")
+def devices():
+    """List Mac recording devices without capturing audio."""
+    for name in list_devices():
+        click.echo(name)
 
 
 DEFAULT_ROOT = Path.home() / "Library/Application Support/Panther/recordings"
 
 
-@recording.command("start")
-@click.option("--game", required=True)
-@click.option("--session", required=True)
+@recording.command("tui")
+@click.option("--game", default=None, help="Optional game ID to preselect.")
+@click.option("--session", default=None, help="Optional session ID (defaults to today's date).")
+@click.option("--device", default=None, help="Optional exact microphone name to preselect.")
+@click.option("--seconds", type=click.IntRange(1, 43200), help="Otherwise record until stopped.")
+@click.option("--output-root", type=click.Path(path_type=Path), default=DEFAULT_ROOT)
+@click.option("--chunk-seconds", type=click.IntRange(10, 600), default=30, show_default=True)
 @click.option(
-    "--device", required=True, help="Exact device name from recording devices; no silent fallback."
+    "--sync/--no-sync",
+    "sync_enabled",
+    default=True,
+    show_default=True,
+    help="Sync completed chunks through Panther in the background.",
+)
+@click.option(
+    "--live/--no-live",
+    "live_enabled",
+    default=True,
+    show_default=True,
+    help="Run the local live Whisper transcript preview.",
+)
+@click.option("--reduced-motion", is_flag=True, help="Keep recording indicators static.")
+def tui_command(game, session, device, seconds, output_root, chunk_seconds, sync_enabled, live_enabled, reduced_motion):
+    """Open the interactive recording TUI; asks for game, session date, and microphone."""
+    from panther_journal.recording_tui import launch
+
+    return launch(
+        game,
+        session,
+        device,
+        seconds,
+        output_root,
+        chunk_seconds,
+        sync_enabled,
+        live_enabled,
+        reduced_motion,
+        interactive=True,
+    )
+
+
+@recording.command("start")
+@click.option("--game", default=None)
+@click.option("--session", default=None)
+@click.option(
+    "--device", default=None, help="Exact device name from recording devices; no silent fallback."
 )
 @click.option("--seconds", type=click.IntRange(1, 43200), help="Otherwise record until Ctrl+C.")
 @click.option("--output-root", type=click.Path(path_type=Path), default=DEFAULT_ROOT)
@@ -212,21 +258,39 @@ DEFAULT_ROOT = Path.home() / "Library/Application Support/Panther/recordings"
 @click.option(
     "--sync/--no-sync",
     "sync_enabled",
-    default=False,
+    default=None,
     help="Sync completed chunks through Panther in the background.",
 )
 @click.option("--tui", is_flag=True, help="Open the keyboard-friendly recording dashboard.")
-@click.option("--live", is_flag=True, help="With --tui, launch the existing live transcript worker.")
+@click.option("--live/--no-live", "live_enabled", default=None, help="With --tui, launch the live transcript worker.")
 @click.option("--reduced-motion", is_flag=True, help="With --tui, keep recording indicators static.")
 def start(game, session, device, seconds, output_root, chunk_seconds, sync_enabled,
-          tui=False, live=False, reduced_motion=False):
+          tui=False, live_enabled=None, reduced_motion=False):
     """Stream to durable short FLAC parts, optionally syncing completed parts in the background."""
     if tui:
         from panther_journal.recording_tui import launch
-        return launch(game, session, device, seconds, output_root, chunk_seconds,
-                      sync_enabled, live, reduced_motion)
-    if live or reduced_motion:
+
+        missing_required = not (game and session and device)
+        resolved_sync = True if (sync_enabled is None and missing_required) else bool(sync_enabled)
+        resolved_live = True if (live_enabled is None and missing_required) else bool(live_enabled)
+        return launch(
+            game,
+            session,
+            device,
+            seconds,
+            output_root,
+            chunk_seconds,
+            resolved_sync,
+            resolved_live,
+            reduced_motion,
+            interactive=missing_required,
+        )
+    if live_enabled or reduced_motion:
         raise click.ClickException("--live and --reduced-motion require --tui.")
+    missing = [name for name, val in (("--game", game), ("--session", session), ("--device", device)) if not val]
+    if missing:
+        raise click.UsageError(f"Missing required option(s): {', '.join(missing)}. Or pass --tui (or run `panther record`) for interactive setup.")
+    sync_enabled = bool(sync_enabled)
     from panther_journal.recording_sync import checkpoint
 
     if sys.platform != "darwin" or not device or ":" in device or device.startswith("--"):
@@ -347,8 +411,11 @@ def start(game, session, device, seconds, output_root, chunk_seconds, sync_enabl
                     child.wait()
             for s, previous in previous_handlers.items():
                 signal.signal(s, previous)
+        # Open-ended capture (no --seconds) ends normally via Ctrl+C / Stop & save
+        # when the native recorder stops cleanly with exit code 0.
+        was_interrupted = bool(child.returncode) or (interrupted and seconds is not None)
         result = finish_capture(
-            folder, metadata, "interrupted" if interrupted or child.returncode else "complete"
+            folder, metadata, "interrupted" if was_interrupted else "complete"
         )
     click.echo(f"Saved and verified {len(result.parts)} FLAC part(s): {folder}")
     if uploader:
