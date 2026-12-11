@@ -53,6 +53,25 @@ export function formatWhen(value) {
   return formatTimestamp(new Date(n > 1e12 ? n : n * 1000));
 }
 
+export function sessionSlugDate(id) {
+  const raw = String(id || "").trim();
+  const hyphenated = raw.match(/(20\d{2}-\d{2}-\d{2})/);
+  if (hyphenated) return hyphenated[1];
+  const compact = raw.match(/(20\d{2})(\d{2})(\d{2})/);
+  if (compact) return `${compact[1]}-${compact[2]}-${compact[3]}`;
+  return null;
+}
+
+export function sessionDateText(item) {
+  const slugDate = sessionSlugDate(item?.id);
+  const when = formatWhen(item?.occurredAt || item?.startedAt || item?.updatedAt);
+  const headline = sessionHeadline(item?.title, item?.id);
+  if (slugDate && when) {
+    return headline.includes(slugDate) ? `Updated ${when}` : `${slugDate} · Updated ${when}`;
+  }
+  return when || slugDate || "Date unknown";
+}
+
 export function runIdentity(run) {
   if (!run?.id) return null;
   const id = String(run.id).trim();
