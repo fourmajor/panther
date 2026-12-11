@@ -195,50 +195,131 @@ def api(config, method, route, **kwargs):
         raise click.ClickException("Could not reach Panther. Check your connection and retry.")
 
 
-@click.command()
-@click.option("--username", prompt=True, help="Your existing Panther username.")
-def login(username):
-    """Sign in; keep session tokens in the OS credential store, never your password."""
-    credential_store()  # Fail before asking for a password if secure storage is unavailable.
-    config = configuration()
-    password = click.prompt("Password", hide_input=True)
+def check_session_status():
+    """Verify whether a valid Panther CLI session is stored without prompting."""
     try:
-        client = cognito(config)
-        result = client.initiate_auth(
+        session = saved_session()
+    except click.ClickException as error:
+        return {"state": "unavailable", "username": None, "message": error.message}
+    if not session:
+        return {"state": "signed_out", "username": None, "message": "Not signed in to Panther."}
+    username = session.get("username")
+    try:
+        config = configuration()
+        if session.get("clientId") != config["clientId"]:
+            return {
+                "state": "signed_out",
+                "username": username,
+                "message": "Saved Panther sign-in is outdated. Sign in again.",
+            }
+        token(config)
+        return {
+            "state": "signed_in",
+            "username": username,
+            "message": f"Signed in as {username}." if username else "Signed in.",
+        }
+    except click.ClickException as error:
+        lower = error.message.lower()
+        if "sign in" in lower or "expired" in lower:
+            return {"state": "signed_out", "username": username, "message": error.message}
+        return {"state": "unavailable", "username": username, "message": error.message}
+
+
+def _login_step_result(result, username, config):
+    challenge = result.get("ChallengeName")
+    if not challenge:
+        remember(result["AuthenticationResult"], username, config)
+        return {"status": "signed_in", "username": username}
+    if challenge not in {"SOFTWARE_TOKEN_MFA", "NEW_PASSWORD_REQUIRED"}:
+        raise click.ClickException(
+            f"Finish account or MFA setup at {SITE}, then sign in again."
+        )
+    return {
+        "status": "challenge",
+        "challenge": challenge,
+        "session": result["Session"],
+        "username": username,
+        "challengeUsername": result.get("ChallengeParameters", {}).get(
+            "USER_ID_FOR_SRP", username
+        ),
+        "config": config,
+    }
+
+
+def begin_login(username, password):
+    """Start Cognito USER_PASSWORD_AUTH login; save tokens on success, never store password."""
+    username = (username or "").strip()
+    if not username or not password:
+        raise click.ClickException("Enter both your username and password.")
+    credential_store()  # Fail before contacting Cognito if secure storage is unavailable.
+    config = configuration()
+    try:
+        result = cognito(config).initiate_auth(
             ClientId=config["clientId"],
             AuthFlow="USER_PASSWORD_AUTH",
             AuthParameters={"USERNAME": username, "PASSWORD": password},
         )
         del password
-        for _ in range(3):
-            challenge = result.get("ChallengeName")
-            if not challenge:
-                break
-            answers = {
-                "USERNAME": result.get("ChallengeParameters", {}).get("USER_ID_FOR_SRP", username)
-            }
-            if challenge == "SOFTWARE_TOKEN_MFA":
-                answers["SOFTWARE_TOKEN_MFA_CODE"] = click.prompt(
-                    "Authenticator code", hide_input=True
-                )
-            elif challenge == "NEW_PASSWORD_REQUIRED":
-                answers["NEW_PASSWORD"] = click.prompt(
-                    "New password", hide_input=True, confirmation_prompt=True
-                )
-            else:
-                raise click.ClickException(
-                    f"Finish account or MFA setup at {SITE}, then sign in again."
-                )
-            result = client.respond_to_auth_challenge(
-                ClientId=config["clientId"],
-                ChallengeName=challenge,
-                Session=result["Session"],
-                ChallengeResponses=answers,
-            )
-        remember(result["AuthenticationResult"], username, config)
+        return _login_step_result(result, username, config)
+    except click.ClickException:
+        raise
     except (BotoCoreError, ClientError, KeyError):
         raise click.ClickException("Sign-in failed. Check your username, password, and MFA code.")
-    click.echo(f"Signed in to Panther as {username}.")
+
+
+def complete_login_challenge(pending, answer):
+    """Submit an MFA code or new password for a pending Cognito login challenge."""
+    answer = (answer or "").strip() if pending.get("challenge") == "SOFTWARE_TOKEN_MFA" else answer
+    if not answer:
+        raise click.ClickException("Enter the requested verification value.")
+    challenge = pending["challenge"]
+    answers = {"USERNAME": pending["challengeUsername"]}
+    if challenge == "SOFTWARE_TOKEN_MFA":
+        answers["SOFTWARE_TOKEN_MFA_CODE"] = answer
+    elif challenge == "NEW_PASSWORD_REQUIRED":
+        answers["NEW_PASSWORD"] = answer
+    else:
+        raise click.ClickException(f"Finish account or MFA setup at {SITE}, then sign in again.")
+    del answer
+    try:
+        result = cognito(pending["config"]).respond_to_auth_challenge(
+            ClientId=pending["config"]["clientId"],
+            ChallengeName=challenge,
+            Session=pending["session"],
+            ChallengeResponses=answers,
+        )
+        return _login_step_result(result, pending["username"], pending["config"])
+    except click.ClickException:
+        raise
+    except (BotoCoreError, ClientError, KeyError):
+        raise click.ClickException("Sign-in failed. Check your username, password, and MFA code.")
+
+
+@click.command()
+@click.option("--username", prompt=True, help="Your existing Panther username.")
+def login(username):
+    """Sign in; keep session tokens in the OS credential store, never your password."""
+    credential_store()  # Fail before asking for a password if secure storage is unavailable.
+    password = click.prompt("Password", hide_input=True)
+    step = begin_login(username, password)
+    del password
+    for _ in range(3):
+        if step["status"] == "signed_in":
+            break
+        challenge = step["challenge"]
+        if challenge == "SOFTWARE_TOKEN_MFA":
+            answer = click.prompt("Authenticator code", hide_input=True)
+        elif challenge == "NEW_PASSWORD_REQUIRED":
+            answer = click.prompt("New password", hide_input=True, confirmation_prompt=True)
+        else:
+            raise click.ClickException(
+                f"Finish account or MFA setup at {SITE}, then sign in again."
+            )
+        step = complete_login_challenge(step, answer)
+        del answer
+    if step["status"] != "signed_in":
+        raise click.ClickException("Sign-in did not complete. Try again.")
+    click.echo(f"Signed in to Panther as {step['username']}.")
 
 
 @click.command()

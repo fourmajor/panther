@@ -30,6 +30,12 @@ failed meter writes do not abort recording. Its disposable local file is not upl
 - **Q:** requests the same stop-and-exit while recording. Once stopped, Q can explicitly
   exit even if backup is still pending or recovery is needed; originals remain retained.
 - **Tab / arrows / Page Up / Page Down:** focus and scroll transcript/event history.
+- **I / Sign in:** when `--sync` is enabled, the dashboard checks your saved Panther CLI
+  session immediately on startup (without delaying local audio capture) and displays a warning
+  banner if you are signed out or your session cannot be verified. Press `I` or click **Sign in**
+  to sign in (including TOTP MFA challenges) from inside the TUI while capture keeps running;
+  tokens are stored in the OS credential store and passwords are never logged or saved. Cloud
+  backup picks up automatically, or resumes immediately if capture has already stopped.
 - **L:** return to live speech. New text does not move a reader who scrolled back.
 - **H:** show help in the persistent events panel.
 - **`--reduced-motion`:** use a static recording indicator. State is always textual, not color-only.
