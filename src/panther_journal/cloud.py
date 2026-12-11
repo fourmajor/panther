@@ -195,6 +195,18 @@ def api(config, method, route, **kwargs):
         raise click.ClickException("Could not reach Panther. Check your connection and retry.")
 
 
+def list_games():
+    """Return available Panther games as [{id, name}, ...] using the saved CLI session."""
+    config = configuration()
+    data = api(config, "GET", "/games")
+    games = []
+    for item in data.get("games") or []:
+        gid = item.get("id")
+        if isinstance(gid, str) and gid:
+            games.append({"id": gid, "name": item.get("name") or gid})
+    return games
+
+
 def check_session_status():
     """Verify whether a valid Panther CLI session is stored without prompting."""
     try:
