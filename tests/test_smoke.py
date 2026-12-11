@@ -803,7 +803,7 @@ def test_refused_claim_backs_off_instead_of_exiting(tmp_path, monkeypatch):
     def api(_config, _method, route, **_kwargs):
         calls.append(route)
         if route == "/editorial-jobs/claim":
-            raise click.ClickException("Access denied or session expired. Run panther login again.")
+            raise click.ClickException("Could not reach Panther. Check your connection and retry.")
         return {}
 
     class Stop(Exception):
@@ -821,3 +821,45 @@ def test_refused_claim_backs_off_instead_of_exiting(tmp_path, monkeypatch):
     result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w")])
     assert isinstance(result.exception, Stop)
     assert waits == [60, 120, 240] and calls.count("/editorial-jobs/claim") == 3
+
+
+def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from panther_journal import cloud, editorial
+
+    for message in (
+        "Your session expired. Run panther login again.",
+        "Sign in first: panther login --username YOUR_USERNAME",
+        "Cannot read Panther credentials. Run panther login again.",
+        "Access denied or session expired. Run panther login again.",
+    ):
+        assert editorial.auth_failure(message)
+    for message in (
+        "Could not reach Panther. Check your connection and retry.",
+        "Could not reach Panther authentication. Check your connection and retry.",
+        "Cannot load Panther's CLI configuration. Check your connection.",
+        "",
+    ):
+        assert not editorial.auth_failure(message)
+
+    def fail_token(_config):
+        raise click.ClickException("Your session expired. Run panther login again.")
+
+    monkeypatch.setattr(cloud, "configuration", lambda: {})
+    monkeypatch.setattr(cloud, "token", fail_token)
+    monkeypatch.setattr(editorial.time, "sleep", lambda _s: pytest.fail("slept on auth failure"))
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w1")])
+    assert result.exit_code == editorial.AUTH_FAILURE_EXIT == 3
+    assert "session expired" in result.output.lower()
+
+    def refuse_claim(_config, _method, route, **_kwargs):
+        if route == "/editorial-jobs/claim":
+            raise click.ClickException("Access denied or session expired. Run panther login again.")
+        return {}
+
+    monkeypatch.setattr(cloud, "token", lambda _c: "t")
+    monkeypatch.setattr(cloud, "api", refuse_claim)
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w2")])
+    assert result.exit_code == editorial.AUTH_FAILURE_EXIT == 3
+    assert "access denied" in result.output.lower()

@@ -2269,6 +2269,22 @@ def _require_inference():
             raise click.ClickException(str(exc)) from exc
 
 
+AUTH_FAILURE_EXIT = 3
+_AUTH_FAILURE_MARKERS = (
+    "panther login",
+    "sign in",
+    "session expired",
+    "access denied",
+    "credentials",
+)
+
+
+def auth_failure(message):
+    """True when an error indicates an expired, missing, unreadable, or refused Panther sign-in."""
+    text = str(message or "").casefold()
+    return any(marker in text for marker in _AUTH_FAILURE_MARKERS)
+
+
 def claim_backoff(failures):
     """Seconds to wait after the nth consecutive refused claim: 60, 120, 240, then 900."""
     return min(900, 60 * 2 ** max(0, failures - 1))
@@ -2304,20 +2320,27 @@ def worker(work_dir, once):
                 click.echo(str(exc), err=True)
                 if once:
                     raise
+                if auth_failure(exc.format_message()):
+                    raise SystemExit(AUTH_FAILURE_EXIT)
                 time.sleep(900)
                 continue
             try:
                 cloud.api(config, "POST", "/workflows/heartbeat", json={"worker": "editorial"})
             except click.ClickException as exc:
                 click.echo(str(exc), err=True)
+                if not once and auth_failure(exc.format_message()):
+                    raise SystemExit(AUTH_FAILURE_EXIT)
             try:
                 claim = cloud.api(
                     config, "POST", "/editorial-jobs/claim", json={"workflowVersion": PLAN["version"]}
                 )
             except click.ClickException as exc:
-                # A refused or failed claim (403, outage) backs off instead of exiting.
+                # Transient failures (outage, 5xx) back off; auth/session failures exit for a supervisor.
                 if once:
                     raise
+                if auth_failure(exc.format_message()):
+                    click.echo(exc.format_message(), err=True)
+                    raise SystemExit(AUTH_FAILURE_EXIT)
                 refused += 1
                 wait = claim_backoff(refused)
                 click.echo(f"Claim refused ({exc.format_message()}); retrying in {wait}s.", err=True)

@@ -400,7 +400,9 @@ not a short refresh lifetime. Cognito rotates a refresh token and the previous t
 about 60 seconds later. Two workers refreshing the same saved session can invalidate it. `panther`
 now takes an exclusive lock on `~/.local/state/panther/cli-refresh.lock` and reads the saved session
 again inside that lock before refreshing. Recovery from a token that was already invalidated is
-`panther login`. There is no API-key fallback for this worker.
+`panther login`. There is no API-key fallback for this worker. When its Panther sign-in is expired,
+missing, or refused, the long-running worker prints the error and exits non-zero (exit code 3) so a
+supervisor can sign in again and restart it. Transient network errors still back off and retry.
 
 Browser room transcription produces an unreviewed `BrowserTranscript`, with unassigned speakers
 and window-boundary timestamps. It can be selected explicitly for editorial creation. Preserve its raw evidence, capture
