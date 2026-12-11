@@ -27,7 +27,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { GlassCard } from "./components/liquid-glass/glass-card.tsx";
 import { GlassBadge } from "./components/liquid-glass/glass-badge.tsx";
 import { PANTHER_CARD_OPTICS } from "./components/ui/glass-theme.js";
-import { cardText, cardTone, formatWhen, presentation, runIdentity, sessionHeadline, statusText, workerLabel } from "./session-pipeline-model.js";
+import { cardText, cardTone, formatWhen, presentation, runIdentity, sessionDateText, sessionHeadline, statusText, workerLabel } from "./session-pipeline-model.js";
 
 const icons = {
   mic: Mic,
@@ -304,6 +304,11 @@ export function SessionPipeline({ gameId, scope, sessionId, onLoad, onNavigate, 
         <div>
           {opened && headline !== "Session" && <p className="pipeline-kicker">Session</p>}
           <Heading>{headline}</Heading>
+          {opened && (
+            <p className="pipeline-card-time">
+              {sessionDateText({ id: sessionId, title: session?.title || data?.manifest?.title, occurredAt: session?.occurredAt, updatedAt: session?.updatedAt || data?.manifest?.updatedAt })}
+            </p>
+          )}
           {opened && <Finals finals={session?.finals} />}
         </div>
         <div className="pipeline-tools">
@@ -377,6 +382,7 @@ export function SessionPipeline({ gameId, scope, sessionId, onLoad, onNavigate, 
         <ul className="pipeline-cards" aria-label="Sessions">
           {sessions.map((item) => {
             const tone = cardTone(item.status);
+            const dateLabel = sessionDateText(item);
             return (
               <li key={item.id}>
                 <GlassCard tint={0.54} blur={5} optics={PANTHER_CARD_OPTICS} className="rounded-[24px] p-0">
@@ -384,7 +390,7 @@ export function SessionPipeline({ gameId, scope, sessionId, onLoad, onNavigate, 
                     type="button"
                     className="pipeline-card border-0 bg-transparent"
                     data-status={tone}
-                    aria-label={`${sessionHeadline(item.title, item.id)}, ${cardText(item)}`}
+                    aria-label={`${sessionHeadline(item.title, item.id)}, ${dateLabel}, ${cardText(item)}`}
                     onClick={() => onNavigate(`${listPath}/${encodeURIComponent(item.id)}`)}
                   >
                     <span className="pipeline-mark" aria-hidden="true">
@@ -395,6 +401,7 @@ export function SessionPipeline({ gameId, scope, sessionId, onLoad, onNavigate, 
                         <strong className="pipeline-card-name">{sessionHeadline(item.title, item.id)}</strong>
                         {tone === "active" && <GlassBadge className="w-18 bg-[#e6b75c] text-[#1c1406]">Active</GlassBadge>}
                       </span>
+                      <span className="pipeline-card-time">{dateLabel}</span>
                       <span className="pipeline-card-stage">{cardText(item)}</span>
                       <Finals finals={item.finals} />
                     </span>
