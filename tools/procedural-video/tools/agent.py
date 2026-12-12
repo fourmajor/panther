@@ -277,32 +277,68 @@ def post(status, severity, summary, details):
 
 
 def read_state(spool):
+    """Full state: status, reason (job-failed, unit-failure, sign-in, quota) and jobFailed, which
+    stays set until a later job succeeds."""
     try:
-        return json.loads((Path(spool) / STATE_FILE).read_text(encoding="utf-8")).get(
-            "status", "up"
-        )
+        data = json.loads((Path(spool) / STATE_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return "up"
+        data = {}
+    data.setdefault("status", "up")
+    data.setdefault("reason", None)
+    data.setdefault("jobFailed", data["reason"] == "job-failed")
+    return data
 
 
-def write_state(spool, status):
+def write_state(spool, status, reason=None, job_failed=False):
     path = Path(spool) / STATE_FILE
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"status": status, "since": datetime.now(timezone.utc).isoformat()}))
+    tmp.write_text(
+        json.dumps(
+            {
+                "status": status,
+                "reason": reason,
+                "jobFailed": job_failed,
+                "since": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+    )
     os.replace(tmp, path)
 
 
-def report(spool, status, summary, details=None):
+def report(spool, status, summary, details=None, reason=None):
     # Post on a change to down/degraded, and once on recovery to up; repeats are suppressed.
-    previous = read_state(spool)
+    state = read_state(spool)
+    previous = state["status"]
+    job_failed = state["jobFailed"] or reason == "job-failed"
+    if status == "up":
+        job_failed = False
     if status == previous:
+        if job_failed and not state["jobFailed"]:
+            write_state(spool, status, state["reason"], True)  # needs a later success to recover
         return False
     if status == "up":
         summary = f"Panther video worker recovered: {summary}"
     sent = post(status, LEVELS[status], summary, {"host": os.uname().nodename, **(details or {})})
     if sent:
-        write_state(spool, status)
+        write_state(spool, status, reason if status != "up" else None, job_failed)
     return sent
+
+
+def idle_recovery(spool):
+    """Empty inbox: a unit failure recovers on a clean tick; a failed job waits for a later success;
+    degraded recovers once sign-in and quota are fine again."""
+    state = read_state(spool)
+    status, reason = state["status"], state["reason"]
+    if status == "up":
+        return
+    if state["jobFailed"] or (status == "down" and reason != "unit-failure"):
+        return  # a failed job recovers only when a later job succeeds
+    if status == "degraded":
+        try:
+            preflight(child_env())
+        except (Stop, OSError, subprocess.TimeoutExpired):
+            return
+    report(spool, "up", "tick completed cleanly", {"reason": "idle", "after": reason or status})
 
 
 def memory_ok():
@@ -321,8 +357,8 @@ def worker_tick(spool):
         (p for p in (spool / "inbox").iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime
     )
     if not jobs:
-        if read_state(spool) != "up" and memory_ok():
-            report(spool, "up", "no jobs pending", {"reason": "idle"})
+        if memory_ok():
+            idle_recovery(spool)
         return OK
     if not memory_ok():
         print(
@@ -358,6 +394,7 @@ def _claim(spool, inbox_job):
                 "degraded",
                 f"Panther video worker waiting ({reason}): {stop}",
                 {"reason": reason, "job": job.name},
+                reason=reason,
             )
             print(stop, file=sys.stderr)
             return stop.code
@@ -367,6 +404,7 @@ def _claim(spool, inbox_job):
             "down",
             f"Panther video job {job.name} failed: {stop}",
             {"reason": "job-failed", "job": job.name},
+            reason="job-failed",
         )
         print(stop, file=sys.stderr)
         return FAILED
@@ -405,7 +443,11 @@ def main(argv=None):
             )
         else:
             report(
-                spool, "down", "panther-procedural-video.service failed", {"reason": "unit-failure"}
+                spool,
+                "down",
+                "panther-procedural-video.service failed",
+                {"reason": "unit-failure"},
+                reason="unit-failure",
             )
             ok = True
         return OK if ok else FAILED
