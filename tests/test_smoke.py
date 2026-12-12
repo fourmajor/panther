@@ -665,6 +665,51 @@ def test_long_session_correction_and_corrected_transcript_window_within_budget(t
     )
 
 
+def test_non_speech_stage_prompt_budget_counts_schema_and_trims_prior_transcript():
+    from panther_journal import editorial
+
+    segments = [
+        {
+            "start": float(i),
+            "end": float(i + 1),
+            "playerId": "person",
+            "text": f"Utterance {i:04d}: " + ("steady travel along the north road " * 5).strip(),
+        }
+        for i in range(2000)
+    ]
+    transcript = {**raw(), "artifactType": "corrected-transcript", "segments": segments}
+    assert len(json.dumps(transcript).encode()) >= 450_000
+    prior_stages = {
+        "correction": {"markdown": "Names fixed.", "edits": [], "passed": True},
+        "corrected-transcript": {
+            "transcript": transcript,
+            "review": {"markdown": "Reviewed transcript.", "passed": True},
+        },
+        "novel-brief": {"markdown": "Brief prose. " * 2_000, "passed": True},
+        "novel-options": {"markdown": "Option prose. " * 2_000, "passed": True},
+        "novel-outline": {"markdown": "Outline prose. " * 2_000, "passed": True},
+        "novel-draft": {"markdown": "Draft prose. " * 2_000, "passed": True},
+        "novel-revision": {"markdown": "Revised chapter prose. " * 2_000, "passed": True},
+    }
+    inputs = {
+        "raw": raw(),
+        "context": {
+            "catalog": {
+                "game": {"id": "test-game"},
+                "characters": [{"id": "c1", "name": "Captain Kade"}],
+                "players": [{"id": "person", "name": "Alex"}],
+            }
+        },
+        "priorStages": prior_stages,
+    }
+    budgeted, notes, _contract, prompt = editorial._prepare_agent_prompt("novel-continuity", inputs)
+    limit = editorial.stage_prompt_limit("novel-continuity")
+    assert len(prompt.encode()) <= limit
+    assert len(prompt.encode()) <= int(limit * 0.9)
+    assert notes
+    assert "transcript" not in (budgeted.get("priorStages", {}).get("corrected-transcript") or {})
+
+
 def test_grok_bot_handoff_validates_answers_and_resumes(tmp_path, monkeypatch):
     from click.testing import CliRunner
 

@@ -1316,17 +1316,25 @@ def select_stage_inputs(stage, inputs):
 
 
 def _prompt_bytes(stage, inputs):
-    return len(_render_prompt(stage, inputs).encode())
+    return len(
+        _render_prompt(stage, inputs, schema_text=json.dumps(stage_schema(stage, inputs))).encode()
+    )
 
 
-def _with_budget_notes(stage, inputs, notes):
+def _prompt_budget_target(stage):
+    limit = stage_prompt_limit(stage)
+    return limit if stage in SPEECH_STAGES else int(limit * 0.9)
+
+
+def _with_budget_notes(stage, inputs, notes, limit=None):
+    target = stage_prompt_limit(stage) if limit is None else limit
     if not notes:
-        return _prompt_bytes(stage, inputs) <= stage_prompt_limit(stage), inputs
+        return _prompt_bytes(stage, inputs) <= target, inputs
     noted = copy.deepcopy(inputs)
     noted["promptBudget"] = notes
-    if _prompt_bytes(stage, noted) <= stage_prompt_limit(stage):
+    if _prompt_bytes(stage, noted) <= target:
         return True, noted
-    return _prompt_bytes(stage, inputs) <= stage_prompt_limit(stage), inputs
+    return _prompt_bytes(stage, inputs) <= target, inputs
 
 
 def _shrink_markdown(payload, cap):
@@ -1338,6 +1346,23 @@ def _shrink_markdown(payload, cap):
     payload["markdown"] = markdown.encode()[:cap].decode("utf-8", "ignore")
     payload["excerpt"] = "Excerpted to fit the prompt budget. The pinned stage output is unchanged."
     return True
+
+
+def _shrink_prior_payload(stage, payload, cap):
+    if not isinstance(payload, dict):
+        return False
+    changed = _shrink_markdown(payload, cap)
+    if stage not in SPEECH_STAGES and isinstance(payload.get("transcript"), dict):
+        if len(json.dumps(payload["transcript"], ensure_ascii=False).encode()) > cap:
+            payload.pop("transcript", None)
+            payload["excerpt"] = (
+                "Excerpted to fit the prompt budget. The pinned stage output is unchanged."
+            )
+            changed = True
+    review = payload.get("review")
+    if isinstance(review, dict) and _shrink_markdown(review, cap):
+        changed = True
+    return changed
 
 
 def _protected_prior(stage):
@@ -1365,9 +1390,10 @@ def plan_prompt_budget(stage, inputs):
     still split into windows when the speech itself does not fit.
     """
     planned, notes = select_stage_inputs(stage, inputs)
+    target = _prompt_budget_target(stage)
 
     def ready():
-        fits, value = _with_budget_notes(stage, planned, notes)
+        fits, value = _with_budget_notes(stage, planned, notes, limit=target)
         return value if fits else None
 
     fitted = ready()
@@ -1403,7 +1429,7 @@ def plan_prompt_budget(stage, inputs):
         protected = _protected_prior(stage)
         for cap in (8_000, 2_000, 500, 0):
             for name in order:
-                if _shrink_markdown(prior.get(name), cap):
+                if _shrink_prior_payload(stage, prior.get(name), cap):
                     notes.append(
                         {
                             "part": "priorStages",
