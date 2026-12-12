@@ -1418,3 +1418,82 @@ def test_watch_records_a_stopped_execution_apart_from_a_crash(monkeypatch):
 
     assert pipeline_watch._end_code("ABORTED") == "aborted"
     assert pipeline_watch._end_code("FAILED") == "execution-ended"
+
+
+def test_terminal_failures_set_completed_at_for_model_and_playback_jobs(broker, monkeypatch):
+    import time
+
+    before = int(time.time())
+    model_id = "a" * 64
+    broker.table.put_item(
+        Item={
+            "pk": "JOBS",
+            "sk": model_id,
+            "jobId": model_id,
+            "status": "RUNNING",
+            "workflowVersion": 2,
+            "appearanceSelection": {"appearanceId": "original"},
+            "lease": "lease-1",
+            "leaseActor": "test-owner",
+            "leaseUntil": before + 600,
+            "createdAt": before - 3600,
+        }
+    )
+    reply = unpack(
+        request(
+            broker,
+            "POST /model-jobs/complete",
+            {
+                "jobId": model_id,
+                "lease": "lease-1",
+                "result": {
+                    "passed": False,
+                    "webKey": "k/web.glb",
+                    "sourceKey": "k/src.blend",
+                    "provenanceKey": "k/prov.json",
+                    "evidenceKey": "k/ev.json",
+                },
+            },
+        )
+    )
+    assert reply == {"status": "FAILED"}
+    model_item = broker.get_job(model_id)
+    assert model_item["status"] == "FAILED"
+    assert int(model_item["completedAt"]) >= before
+
+    monkeypatch.setenv("PLAYBACK_TABLE", "test-jobs")
+    monkeypatch.delitem(sys.modules, "playback_jobs", raising=False)
+    playback = importlib.import_module("playback_jobs")
+
+    exhausted_id = "b" * 64
+    playback.table.put_item(
+        Item={
+            "pk": "SETS",
+            "sk": exhausted_id,
+            "jobId": exhausted_id,
+            "status": "QUEUED",
+            "workflowVersion": 1,
+            "attempts": 3,
+            "leaseUntil": 0,
+            "createdAt": before - 3600,
+        }
+    )
+    assert playback.claim("test-owner", workflow_version=1) == {"job": None}
+    exhausted_item = playback.read(exhausted_id)
+    assert exhausted_item["status"] == "FAILED"
+    assert int(exhausted_item["completedAt"]) >= before
+
+    internal_id = "c" * 64
+    playback.table.put_item(
+        Item={
+            "pk": "SETS",
+            "sk": internal_id,
+            "jobId": internal_id,
+            "status": "QUEUED",
+            "createdAt": before - 3600,
+        }
+    )
+    playback.internal({"operation": "fail", "jobId": internal_id})
+    internal_item = playback.read(internal_id)
+    assert internal_item["status"] == "FAILED"
+    assert int(internal_item["completedAt"]) >= before

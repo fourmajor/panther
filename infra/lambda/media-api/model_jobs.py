@@ -389,11 +389,12 @@ def finish(job, body, claims):
     if not result["passed"]:
         table.update_item(
             Key=job_key(job["jobId"]),
-            UpdateExpression="SET #s = :s",
+            UpdateExpression="SET #s = :s, completedAt = :now",
             ConditionExpression="lease = :lease AND #s = :running",
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={
                 ":s": "FAILED",
+                ":now": int(time.time()),
                 ":lease": body["lease"],
                 ":running": "RUNNING",
             },
@@ -519,9 +520,9 @@ def finish(job, body, claims):
                 "Update": {
                     "TableName": table.name,
                     "Key": wire(job_key(job["jobId"])),
-                    "UpdateExpression": "SET #s = :s",
+                    "UpdateExpression": "SET #s = :s, completedAt = :now",
                     "ExpressionAttributeNames": {"#s": "status"},
-                    "ExpressionAttributeValues": wire({":s": status}),
+                    "ExpressionAttributeValues": wire({":s": status, ":now": int(time.time())}),
                 }
             },
         ]
