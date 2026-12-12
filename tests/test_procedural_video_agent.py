@@ -4,6 +4,7 @@ import http.server
 import importlib.util
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import stat
 import sys
@@ -139,7 +140,7 @@ print(json.dumps({"event": "result", "result": {"conversation_id": conv_id, "sta
 
 FAKE = """#!/bin/sh
 echo "$@" >> "$FAKE_LOG"
-env | grep -E '^(GEMINI_API_KEY|OPENROUTER_API_KEY|AWS_[A-Z_]+)=' >> "$FAKE_LOG.env"
+env | grep -E '^(GEMINI_API_KEY|OPENROUTER_API_KEY|AWS_[A-Z_]+|DISCORD_[A-Z_]+|PANTHER_DISCORD_WEBHOOK_FILE)=' >> "$FAKE_LOG.env"
 case "$1" in
   login) exit ${FAKE_LOGIN:-0} ;;
   usage) echo "Gemini Models	Weekly Limit Remaining	${FAKE_LEFT:-80}%	x"; echo "Gemini Models	Five Hour Limit Remaining	90%	x" ;;
@@ -163,6 +164,9 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "x")
     monkeypatch.setenv("OPENROUTER_API_KEY", "x")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "x")
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.invalid/secret")
+    monkeypatch.setenv("PANTHER_DISCORD_WEBHOOK_FILE", str(tmp_path / "no-discord.url"))
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
     monkeypatch.delenv("AGENT_MODEL", raising=False)
     monkeypatch.delenv("AGENT_REVIEW_MODEL", raising=False)
     monkeypatch.delenv("FAKE_CHECK_FAIL", raising=False)
@@ -762,3 +766,161 @@ def test_degraded_recovers_when_condition_clears(tmp_path, fake, stub_media, hoo
     monkeypatch.setenv("FAKE_LOGIN", "0")
     assert agent.worker_tick(spool) == agent.OK
     assert statuses(hook)[2:] == [("degraded", "warning"), ("up", "info")]
+
+
+# --- Discord approval alerts --------------------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, status=204):
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+@pytest.fixture
+def discord_stub(tmp_path, monkeypatch):
+    sent = []
+    creds = tmp_path / "discord-creds"
+    creds.mkdir()
+    secret_url = "https://discord.invalid/api/webhooks/000/discord-secret-token"
+    (creds / "discord-webhook.url").write_text(secret_url + "\n", encoding="utf-8")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(creds))
+    monkeypatch.delenv("PANTHER_DISCORD_WEBHOOK_FILE", raising=False)
+
+    def _urlopen(req, timeout=20):
+        sent.append(
+            {
+                "url": req.full_url,
+                "body": json.loads(req.data.decode("utf-8")),
+                "timeout": timeout,
+            }
+        )
+        return _FakeResponse(204)
+
+    monkeypatch.setattr(agent.urllib.request, "urlopen", _urlopen)
+    return sent, secret_url
+
+
+def test_discord_approval_alert_once_on_entry_and_deduped(
+    tmp_path, fake, stub_media, discord_stub
+):
+    sent, secret_url = discord_stub
+    spool = tmp_path / "spool"
+    session(spool / "inbox", "job-approve-1")
+
+    assert agent.worker_tick(spool) == agent.OK  # plan -> directions
+    assert sent == []
+    assert agent.worker_tick(spool) == agent.OK  # directions -> awaiting-approval
+    assert len(sent) == 1
+    assert sent[0]["url"] == secret_url
+    content = sent[0]["body"]["content"]
+    rev = json.loads(
+        (spool / "awaiting-approval/job-approve-1/out/approval-request.json").read_text()
+    )["storyboardRevision"]
+    assert "job-approve-1" in content
+    assert f"approve --spool {spool.resolve()} --job job-approve-1 --direction a|b|c --revision {rev}" in content
+    assert not (spool / "alert-state.json").exists()  # Valkyrie state machine untouched
+
+    # Second tick (empty inbox): does not repost
+    assert agent.worker_tick(spool) == agent.OK
+    assert len(sent) == 1
+    tracked = json.loads((spool / "approval-alerts.json").read_text())
+    assert tracked["job-approve-1"]["revision"] == rev
+    assert tracked["job-approve-1"]["reminders"] == 0
+
+    # Revision change while waiting: treated as a new request (alerts again)
+    req_path = spool / "awaiting-approval/job-approve-1/out/approval-request.json"
+    req_data = json.loads(req_path.read_text())
+    req_data["storyboardRevision"] = "b" * 64
+    req_path.write_text(json.dumps(req_data))
+    assert agent.worker_tick(spool) == agent.OK
+    assert len(sent) == 2
+    assert "--revision " + "b" * 64 in sent[1]["body"]["content"]
+
+    # Once job leaves awaiting-approval/, its entry is dropped on next tick
+    (spool / "awaiting-approval/job-approve-1").rename(spool / "done/job-approve-1")
+    assert agent.worker_tick(spool) == agent.OK
+    assert json.loads((spool / "approval-alerts.json").read_text()) == {}
+
+
+def test_discord_approval_reminder_after_24h(tmp_path, fake, stub_media, discord_stub, monkeypatch):
+    sent, _ = discord_stub
+    spool = tmp_path / "spool"
+    session(spool / "inbox", "job-remind")
+    t0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+    clock = [t0]
+    monkeypatch.setattr(agent, "utc_now", lambda: clock[0])
+
+    assert agent.worker_tick(spool) == agent.OK  # plan
+    assert agent.worker_tick(spool) == agent.OK  # directions -> awaiting-approval
+    assert len(sent) == 1
+
+    # 23 hours later: no reminder yet
+    clock[0] = t0 + timedelta(hours=23)
+    assert agent.worker_tick(spool) == agent.OK
+    assert len(sent) == 1
+
+    # 24 hours later: one reminder, not more
+    clock[0] = t0 + timedelta(hours=24, minutes=1)
+    assert agent.worker_tick(spool) == agent.OK
+    assert len(sent) == 2
+    assert "job-remind" in sent[1]["body"]["content"]
+    tracked = json.loads((spool / "approval-alerts.json").read_text())
+    assert tracked["job-remind"]["reminders"] == 1
+    assert tracked["job-remind"]["firstSent"] == "2026-12-01T12:00:00Z"
+
+    # Immediate next tick: no second reminder
+    clock[0] = t0 + timedelta(hours=24, minutes=6)
+    assert agent.worker_tick(spool) == agent.OK
+    assert len(sent) == 2
+
+
+def test_discord_approval_missing_credential_skips_cleanly(
+    tmp_path, fake, stub_media, monkeypatch, capsys
+):
+    sent = []
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    monkeypatch.setenv("PANTHER_DISCORD_WEBHOOK_FILE", str(tmp_path / "missing.url"))
+    monkeypatch.setattr(agent.urllib.request, "urlopen", lambda *a, **k: sent.append(a))
+
+    spool = tmp_path / "spool"
+    session(spool / "inbox", "job-nocred")
+    assert agent.worker_tick(spool) == agent.OK  # plan
+    assert agent.worker_tick(spool) == agent.OK  # directions -> awaiting-approval
+    assert (spool / "awaiting-approval/job-nocred").is_dir()
+    assert sent == []
+    assert not (spool / "approval-alerts.json").exists()
+    err = capsys.readouterr().err
+    assert "discord approval alert skipped: no discord credential configured" in err
+    assert not Path(str(fake) + ".env").read_text().strip()  # DISCORD_* / PANTHER_DISCORD_WEBHOOK_FILE stripped
+
+
+def test_alert_test_approval_flag(tmp_path, discord_stub, monkeypatch, capsys):
+    sent, secret_url = discord_stub
+    spool = tmp_path / "spool"
+    assert agent.main(["alert", "--test-approval", "--spool", str(spool)]) == agent.OK
+    assert len(sent) == 1
+    assert sent[0]["url"] == secret_url
+    assert sent[0]["body"] == {"content": "Panther procedural video approval alert test"}
+    assert not (spool / "alert-state.json").exists()
+    assert not (spool / "approval-alerts.json").exists()
+
+    # Error path must not leak the webhook URL
+    def _boom(req, timeout=20):
+        raise OSError(f"cannot reach {secret_url}")
+
+    monkeypatch.setattr(agent.urllib.request, "urlopen", _boom)
+    assert agent.main(["alert", "--test-approval", "--spool", str(spool)]) == agent.FAILED
+    captured = capsys.readouterr()
+    assert secret_url not in (captured.out + captured.err)
+
+    # Missing credential returns 1 and posts nothing
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    monkeypatch.setenv("PANTHER_DISCORD_WEBHOOK_FILE", str(tmp_path / "missing.url"))
+    assert agent.main(["alert", "--test-approval", "--spool", str(spool)]) == agent.FAILED
+    assert len(sent) == 1

@@ -27,6 +27,7 @@ Commands:
   python3 tools/agent.py approve (--spool DIR --job NAME | --session DIR) --changes "notes"
   python3 tools/agent.py alert --unit-failure [--spool DIR]
   python3 tools/agent.py alert --test [--spool DIR]
+  python3 tools/agent.py alert --test-approval [--spool DIR]
 
 Environment:
   AGY                  agy binary (default: agy on PATH)
@@ -34,12 +35,16 @@ Environment:
   AGENT_REVIEW_MODEL   gemini-4-neon-low|medium|high|xhigh (default gemini-4-neon-xhigh)
   AGENT_TIMEOUT        agy --print-timeout (default 45m)
   AGENT_MIN_REMAINING  refuse to start below this Gemini quota percentage remaining (default 25)
-  CREDENTIALS_DIRECTORY  set by systemd (LoadCredential): holds site-outage-webhook.env
-  PANTHER_WEBHOOK_CREDENTIAL_FILE  by-hand fallback credential file
+  CREDENTIALS_DIRECTORY  set by systemd (LoadCredential): holds site-outage-webhook.env and
+                         discord-webhook.url
+  PANTHER_WEBHOOK_CREDENTIAL_FILE  by-hand fallback site-outage credential file
                          (default ~/.local/share/panther-creds/site-outage-webhook.env)
+  PANTHER_DISCORD_WEBHOOK_FILE  by-hand fallback Discord approval webhook file
+                         (default ~/.local/share/panther-creds/discord-webhook.url)
 
-Alerts go to the site-outage ops webhook (Authorization: Bearer <SITE_OUTAGE_WEBHOOK_KEY>). The URL and
-key are never logged. A small state file in the spool suppresses repeats; recovery is sent once.
+Outage/recovery alerts go to the site-outage ops webhook (Authorization: Bearer <SITE_OUTAGE_WEBHOOK_KEY>).
+Approval-needed alerts go to Discord only (separate spool/approval-alerts.json, at most once per 24 h).
+Webhook URLs and keys are never logged.
 
 Exit codes: 0 done (or nothing to do), 1 failed, 3 agy needs a sign-in, 4 quota too low (retry later).
 """
@@ -86,8 +91,9 @@ STRIP_EXACT = {
     "SITE_OUTAGE_WEBHOOK_URL",
     "SITE_OUTAGE_WEBHOOK_KEY",
     "PANTHER_SESSION_CREDENTIAL_FILE",
+    "PANTHER_DISCORD_WEBHOOK_FILE",
 }
-STRIP_PREFIX = ("AWS_",)
+STRIP_PREFIX = ("AWS_", "DISCORD_")
 MEM_FLOOR_KIB = 1536 * 1024
 LOCK = Path.home() / ".local/state/panther/workers.lock"
 
@@ -109,8 +115,12 @@ class Stop(Exception):
         self.details = details or {}
 
 
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
 def utc_now_iso():
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return utc_now().isoformat().replace("+00:00", "Z")
 
 
 def _validate_model_name(name, env_name):
@@ -1545,6 +1555,176 @@ def memory_ok():
     return True
 
 
+# --- Discord approval alerts --------------------------------------------------------------
+# Approval alerts go to Discord only, never to the site-outage (Valkyrie) webhook: Valkyrie
+# treats status down/degraded/up as outage state transitions (there is no non-state info event,
+# so posting "up" would look like a recovery and "degraded" would fire a warning state change).
+
+DISCORD_CREDENTIAL_NAME = "discord-webhook.url"
+APPROVAL_ALERTS_FILE = "approval-alerts.json"
+APPROVAL_REMINDER_SECONDS = 24 * 3600
+
+
+def discord_credential_path():
+    creds = os.environ.get("CREDENTIALS_DIRECTORY")
+    if creds and (Path(creds) / DISCORD_CREDENTIAL_NAME).is_file():
+        return Path(creds) / DISCORD_CREDENTIAL_NAME
+    override = os.environ.get("PANTHER_DISCORD_WEBHOOK_FILE")
+    return (
+        Path(override)
+        if override
+        else Path.home() / ".local/share/panther-creds" / DISCORD_CREDENTIAL_NAME
+    )
+
+
+def discord_webhook_url():
+    # Bare Discord webhook URL from the credential file, or None. Never logs the URL.
+    path = discord_credential_path()
+    try:
+        url = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return url or None
+
+
+def post_discord(message):
+    url = discord_webhook_url()
+    if not url:
+        print("discord approval alert skipped: no discord credential configured", file=sys.stderr)
+        return False
+    request = urllib.request.Request(
+        url,
+        data=json.dumps({"content": message}).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "panther-video-worker/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return 200 <= response.status < 300
+    except urllib.error.HTTPError as exc:
+        print(f"discord approval alert failed: HTTP {exc.code}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        # Exception text can contain the webhook URL, so log only the type.
+        print(f"discord approval alert failed: {type(exc).__name__}", file=sys.stderr)
+    return False
+
+
+def _read_approval_alerts(spool):
+    path = Path(spool) / APPROVAL_ALERTS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_approval_alerts(spool, data):
+    atomic_write_json(Path(spool) / APPROVAL_ALERTS_FILE, data)
+
+
+def _awaiting_revision(job_dir: Path):
+    for rel in (Path("out/approval-request.json"), Path("out/state.json")):
+        path = job_dir / rel
+        if not path.is_file():
+            continue
+        try:
+            rev = json.loads(path.read_text(encoding="utf-8")).get("storyboardRevision")
+            if isinstance(rev, str) and rev.strip():
+                return rev.strip()
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _parse_iso_utc(text):
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _approval_alert_message(spool: Path, job_name: str, revision: str, *, reminder: bool = False):
+    spool = spool.resolve()
+    job_dir = spool / "awaiting-approval" / job_name
+    agent_py = Path(__file__).resolve()
+    prefix = "Reminder: " if reminder else ""
+    return (
+        f"{prefix}Panther procedural video job {job_name} is waiting for a style direction pick "
+        f"(a|b|c). Review {job_dir}/out/approval.md and {job_dir}/out/style/directions.png, then "
+        f"run: python3 {agent_py} approve --spool {spool} --job {job_name} "
+        f"--direction a|b|c --revision {revision}"
+    )
+
+
+def notify_awaiting_approvals(spool):
+    """Alert on Discord for jobs in awaiting-approval/ (once on entry, remind at most every 24 h)."""
+    spool = Path(spool).resolve()
+    awaiting_dir = spool / "awaiting-approval"
+    waiting = (
+        sorted(p for p in awaiting_dir.iterdir() if p.is_dir())
+        if awaiting_dir.is_dir()
+        else []
+    )
+    waiting_names = {p.name for p in waiting}
+    tracked = _read_approval_alerts(spool)
+    changed = False
+
+    for stale in [name for name in tracked if name not in waiting_names]:
+        del tracked[stale]
+        changed = True
+
+    now = utc_now()
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    for job_dir in waiting:
+        job_name = job_dir.name
+        revision = _awaiting_revision(job_dir)
+        if not revision:
+            continue
+        entry = tracked.get(job_name)
+        is_new_or_changed = not isinstance(entry, dict) or entry.get("revision") != revision
+        if is_new_or_changed:
+            msg = _approval_alert_message(spool, job_name, revision, reminder=False)
+            if post_discord(msg):
+                tracked[job_name] = {
+                    "revision": revision,
+                    "firstSent": now_iso,
+                    "lastSent": now_iso,
+                    "reminders": 0,
+                }
+                changed = True
+            continue
+
+        last_dt = _parse_iso_utc(entry.get("lastSent"))
+        if last_dt is not None and (now - last_dt).total_seconds() < APPROVAL_REMINDER_SECONDS:
+            continue
+        msg = _approval_alert_message(spool, job_name, revision, reminder=True)
+        if post_discord(msg):
+            tracked[job_name] = {
+                "revision": revision,
+                "firstSent": entry.get("firstSent") or now_iso,
+                "lastSent": now_iso,
+                "reminders": int(entry.get("reminders", 0)) + 1,
+            }
+            changed = True
+
+    if changed:
+        _write_approval_alerts(spool, tracked)
+
+
+def safe_notify_awaiting_approvals(spool):
+    """Run approval alert checks without ever failing a worker tick or leaking URLs."""
+    try:
+        notify_awaiting_approvals(spool)
+    except Exception as exc:  # noqa: BLE001
+        print(f"discord approval alert error: {type(exc).__name__}", file=sys.stderr)
+
+
 # --- Spool worker -------------------------------------------------------------------------
 
 
@@ -1559,11 +1739,13 @@ def worker_tick(spool):
     if not jobs:
         if memory_ok():
             idle_recovery(spool)
+        safe_notify_awaiting_approvals(spool)
         return OK
     if not memory_ok():
         print(
             "MemAvailable is below 1.5 GiB; leaving this tick for the household.", file=sys.stderr
         )
+        safe_notify_awaiting_approvals(spool)
         return OK
     LOCK.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
@@ -1571,9 +1753,12 @@ def worker_tick(spool):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         print("Another Kiwi worker holds the shared lock.", file=sys.stderr)
+        safe_notify_awaiting_approvals(spool)
         return OK
     try:
-        return _claim(spool, jobs[0])
+        code = _claim(spool, jobs[0])
+        safe_notify_awaiting_approvals(spool)
+        return code
     finally:
         os.close(lock)
 
@@ -1662,6 +1847,7 @@ def main(argv=None):
     kind = note.add_mutually_exclusive_group(required=True)
     kind.add_argument("--unit-failure", action="store_true")
     kind.add_argument("--test", action="store_true")
+    kind.add_argument("--test-approval", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "alert":
@@ -1674,6 +1860,8 @@ def main(argv=None):
                 "Panther video worker test alert",
                 {"host": os.uname().nodename, "test": True},
             )
+        elif args.test_approval:
+            ok = post_discord("Panther procedural video approval alert test")
         else:
             report(
                 spool,
