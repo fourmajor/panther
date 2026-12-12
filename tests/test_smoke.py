@@ -560,6 +560,111 @@ def test_video_stages_keep_only_an_excerpt_of_earlier_sessions():
     assert len(kept["context"]["prior.txt"]["content"]) == 50_000
 
 
+def test_long_session_correction_and_corrected_transcript_window_within_budget(tmp_path, monkeypatch):
+    from panther_journal import editorial
+
+    total = 5000
+    segments = [
+        {
+            "start": float(i),
+            "end": float(i + 1),
+            "playerId": "person",
+            "text": f"Utterance {i:04d}: " + ("steady travel along the north road " * 5).strip(),
+        }
+        for i in range(total)
+    ]
+    raw_doc = {**raw(), "segments": segments}
+    catalog = {
+        "game": {"id": "test-game"},
+        "characters": [{"id": "c1", "name": "Captain Kade"}],
+        "players": [{"id": "person", "name": "Alex"}],
+    }
+    edits = [
+        {
+            "segmentIndex": i,
+            "before": segments[i]["text"],
+            "after": segments[i]["text"] + "!",
+            "reason": "punctuation",
+            "evidenceIds": ["raw"],
+        }
+        for i in range(0, total, 20)
+    ]
+    candidate = {
+        **raw_doc,
+        "artifactType": "corrected-transcript",
+        "reviewStatus": "ai-reviewed-unverified",
+        "segments": [
+            {**seg, "text": seg["text"] + "!"} if i % 20 == 0 else dict(seg)
+            for i, seg in enumerate(segments)
+        ],
+        "corrections": edits,
+        "uncertainties": [],
+    }
+    prior_stages = {
+        "correction": {
+            "passed": True,
+            "title": "Transcript correction",
+            "markdown": "ok",
+            "evidenceIds": ["raw"],
+            "uncertainties": [],
+            "decisions": [],
+            "selectedKeys": [],
+            "shots": [],
+            "edits": edits,
+        }
+    }
+
+    for stage in ("correction", "corrected-transcript"):
+        recorded = []
+        covered = 0
+
+        def fake_stage(_folder, call_stage, window_inputs, _heartbeat):
+            nonlocal covered
+            _budgeted, _notes, _contract, prompt = editorial._prepare_agent_prompt(call_stage, window_inputs)
+            recorded.append(len(prompt.encode()))
+            covered += len(window_inputs["raw"]["segments"])
+            report = {
+                "passed": True,
+                "title": "t",
+                "markdown": "ok",
+                "evidenceIds": ["raw"],
+                "uncertainties": [],
+                "decisions": [],
+                "selectedKeys": [],
+                "shots": [],
+                "edits": [],
+            }
+            window_candidate = window_inputs.get("candidate") if call_stage == "corrected-transcript" else None
+            return report, window_candidate, [], "accepted"
+
+        monkeypatch.setattr(editorial, "autonomous_stage", fake_stage)
+        inputs = {
+            "raw": raw_doc,
+            "context": {"catalog": catalog},
+            "priorStages": prior_stages if stage == "corrected-transcript" else {},
+            "candidate": candidate if stage == "corrected-transcript" else None,
+        }
+        stage_dir = tmp_path / stage
+        stage_dir.mkdir()
+        merged, transcript, _history, publication = editorial.paginated_review(
+            stage_dir, stage, inputs, lambda: None
+        )
+        assert publication == "accepted"
+        assert len(recorded) > 1
+        assert all(size <= editorial.window_budget(stage) for size in recorded)
+        assert covered == total
+        if stage == "corrected-transcript":
+            assert len(transcript["segments"]) == total
+            assert str(editorial.stage_prompt_limit(stage)) in merged["markdown"]
+
+    small = {"raw": raw(), "context": {"catalog": catalog}, "priorStages": {}}
+    assert editorial.render_prompt_size("corrected-transcript", small) > len(
+        editorial._render_prompt(
+            "corrected-transcript", editorial.plan_prompt_budget("corrected-transcript", small)[0]
+        ).encode()
+    )
+
+
 def test_grok_bot_handoff_validates_answers_and_resumes(tmp_path, monkeypatch):
     from click.testing import CliRunner
 
