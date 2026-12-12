@@ -112,6 +112,7 @@ export class PantherStallAlertsStack extends Stack {
         DISCORD_WEBHOOK_PARAMETER,
         MACHINE_PREFIXES: JSON.stringify(WORKFLOW_PREFIXES),
         REALERT_SECONDS: "43200",
+        FAILED_LOOKBACK_SECONDS: "900",
         EDITORIAL_TABLE: props.tables.editorial.tableName,
         MODEL_TABLE: props.tables.model.tableName,
         PLAYBACK_TABLE: props.tables.playback.tableName,
@@ -136,8 +137,8 @@ export class PantherStallAlertsStack extends Stack {
       targets: [new targets.LambdaFunction(fn)],
     });
     new events.Rule(this, "StuckCheck", {
-      description: "Flag Panther workflow runs with no progress",
-      schedule: events.Schedule.rate(Duration.minutes(15)),
+      description: "Flag stalled Panther workflows and failed job records",
+      schedule: events.Schedule.rate(Duration.minutes(5)),
       targets: [new targets.LambdaFunction(fn)],
     });
   }
