@@ -71,6 +71,9 @@ export interface PantherMediaExplorerStackProps extends StackProps {
 }
 
 export class PantherMediaExplorerStack extends Stack {
+  /** Read by PantherStallAlerts to find orphaned records and offline workers. */
+  readonly pipelineTables: { editorial: dynamodb.ITable; model: dynamodb.ITable; playback: dynamodb.ITable; workshop: dynamodb.ITable };
+
   constructor(scope: Construct, id: string, props: PantherMediaExplorerStackProps) {
     super(scope, id, props);
     const identities = validateIdentities(props.identities);
@@ -527,6 +530,7 @@ export class PantherMediaExplorerStack extends Stack {
     const playback = new PlaybackProcessing(this, "PlaybackProcessing", { bucket: privateAssets, api: mediaApi, authorizer, accessEnvironment, executionLogs: notifications.executionLogs });
     const browserRecording = new BrowserRecordings(this, "BrowserRecordings", {bucket: privateAssets, api: mediaApi, authorizer, accessEnvironment, playbackTable: playback.table, secretArn: this.node.tryGetContext("browserTranscriptionSecretArn")});
     workshop.bind({accessEnvironment,browseTable:assetBrowse.table,tables:{editorial:editorial.table,model:modeling.table,playback:playback.table,transcription:browserRecording.table}});
+    this.pipelineTables = { editorial: editorial.table, model: modeling.table, playback: playback.table, workshop: workshop.index };
     new PipelineWatch(notifications, "PipelineWatch", {
       api: mediaApi,
       authorizer,

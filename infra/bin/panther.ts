@@ -9,6 +9,7 @@ import { PantherMediaExplorerStack } from "../lib/panther-media-explorer-stack";
 import { PantherCostAnomaliesStack } from "../lib/panther-cost-anomalies-stack";
 import { loadIdentities } from "../lib/deployment-identities";
 import { loadMachineAccess, PantherMachineAccessStack } from "../lib/panther-machine-access-stack";
+import { PantherStallAlertsStack } from "../lib/panther-stall-alerts-stack";
 import { PantherWatchdogStack } from "../lib/panther-watchdog-stack";
 
 const app = new cdk.App();
@@ -126,6 +127,13 @@ new PantherWatchdogStack(app, "PantherWatchdog", {
   env: { account, region },
   terminationProtection: true,
   description: "Read-only IAM identity for unattended Panther pipeline watchdog checks",
+});
+
+new PantherStallAlertsStack(app, "PantherStallAlerts", {
+  env: { account, region },
+  tables: mediaExplorer.pipelineTables,
+  terminationProtection: true,
+  description: "Discord and ops alerts for failed or stalled Panther workflows",
 });
 
 const configuredProvider = app.node.tryGetContext("githubOidcProviderArn");

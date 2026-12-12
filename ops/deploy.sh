@@ -82,7 +82,7 @@ elif [[ "$requested" == hotswap ]]; then
   domain=0
 fi
 
-stacks=(PantherMediaExplorer)
+stacks=(PantherMediaExplorer PantherStallAlerts)
 flags=(--exclusively --require-approval never)
 if [[ "$mode" == full ]]; then
   stacks+=(PantherGitHubDeploy PantherWatchdog)
