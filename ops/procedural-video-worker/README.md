@@ -11,8 +11,38 @@ bot or other computer. See `tools/procedural-video/tools/agent.py`.
 - Before each pass the worker checks `agy login --status` and `agy usage`; it waits
   (exit 4) when Gemini quota remaining is below `AGENT_MIN_REMAINING` (default 25 %). Keep the
   Antigravity "AI Credit Overages" setting on **Never** so the plan cannot spend credits.
-- A sign-in problem leaves the job in the inbox and alerts the ops webhook once. Any other failure moves
-  the job to `failed/` and alerts. A unit failure also alerts through `OnFailure=`.
+- `Slice=panther.slice` in this **user** unit creates a user-scoped slice; it does not share the
+  system `panther.slice` 3G limit used by the other Kiwi workers. The unit's own `MemoryMax=1.5G`
+  still applies.
+
+## Alerts
+
+Alerts go to the site-outage ops webhook with `Authorization: Bearer <SITE_OUTAGE_WEBHOOK_KEY>`.
+
+| Event | status | severity |
+|---|---|---|
+| Job failed, or the unit failed (`OnFailure=`) | `down` | `critical` |
+| Waiting for an agy sign-in, or Gemini quota below the floor | `degraded` | `warning` |
+| A job completes, or an idle tick, after down/degraded | `up` | `info` |
+| `alert --test` | `up` | `info`, `details.test: true` |
+
+Payload: `{"source":"kiwi","check":"panther-video-worker","status":...,"severity":...,"summary":"one line","timestamp":ISO 8601 UTC,"details":{...}}`.
+The spool keeps `alert-state.json`: a repeat of the same status is not sent, and recovery is sent
+once. The webhook URL and key are never logged. If a post fails, the state is not advanced, so the
+next tick tries again.
+
+Credential file: `~/.local/share/panther-creds/site-outage-webhook.env`, owned by the worker's user,
+directory mode 0700, file mode 0600, in env-file format:
+
+```
+SITE_OUTAGE_WEBHOOK_URL=https://...
+SITE_OUTAGE_WEBHOOK_KEY=...
+```
+
+The units load it with `LoadCredential=site-outage-webhook.env:%h/.local/share/panther-creds/site-outage-webhook.env`,
+and `agent.py` reads it from `$CREDENTIALS_DIRECTORY`. Run by hand, it falls back to
+`$PANTHER_WEBHOOK_CREDENTIAL_FILE` or the path above. `WEBHOOK_URL`/`URL` and
+`VALKYRIE_WEBHOOK_SECRET` are accepted as fallbacks for the URL and key names.
 
 ## Spool
 
@@ -21,6 +51,7 @@ bot or other computer. See `tools/procedural-video/tools/agent.py`.
                                 running/<job>/  claimed
                                 done/<job>/     out/<output>.mp4, out/agent/*.jsonl, out/render.log
                                 failed/<job>/   same logs
+                                alert-state.json
 ```
 
 A job that already has `out/agent/conversation.json` resumes that conversation in iterate mode
@@ -32,13 +63,28 @@ game material: they stay on the host and with the session's other artifacts, nev
 1. Node 20+, ffmpeg, python3, Google Chrome (the renderer's Puppeteer), then
    `npm ci` in `tools/procedural-video` of a clean checkout of merged main at
    `~/panther-procedural-video/repo`.
-2. Install agy for the worker's user, then sign in once with the owner's Google account:
-   `agy login --no-browser` (open the printed URL, sign in, paste the code). The token stays in agy's
-   own store under `~/.gemini/antigravity-cli/`; never copy it elsewhere. Check with
-   `agy login --status` and `agy models | grep gemini-4-neon-medium`.
-3. Write the ops webhook URL to `~/.config/panther/alert-webhook` (mode 0600) and copy
+2. Install agy for the worker's user with the official installer (user-level, into `~/.local/bin`;
+   verify the downloaded script's checksum against the value published on the download page before
+   running it):
+   ```
+   curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh
+   sha256sum /tmp/agy-install.sh
+   bash /tmp/agy-install.sh
+   ```
+   Then sign in once with the owner's Google account: `agy login --no-browser` (open the printed URL,
+   sign in, paste the code). The token stays in agy's own store under `~/.gemini/antigravity-cli/`;
+   never copy it elsewhere. Check with `agy login --status` and `agy models | grep gemini-4-neon-medium`.
+3. Create the credential file above (copy it from the host's root-owned site-outage env file with
+   `sudo install -o "$USER" -g "$USER" -m 600 ...`, without printing it), and copy
    `procedural-video.env.example` to `~/.config/panther/procedural-video.env` with `%h` expanded.
 4. Copy the three units to `~/.config/systemd/user/`, then
    `systemctl --user daemon-reload && systemctl --user enable --now panther-procedural-video.timer`.
-5. Smoke: drop a tiny session with a one-shot brief in `inbox/` and watch
+5. Test alert (by hand, uses the fallback credential path):
+   ```
+   python3 ~/panther-procedural-video/repo/tools/procedural-video/tools/agent.py alert --test
+   ```
+   or through the unit's credential:
+   `systemd-run --user --wait --pipe -p LoadCredential=site-outage-webhook.env:%h/.local/share/panther-creds/site-outage-webhook.env python3 ~/panther-procedural-video/repo/tools/procedural-video/tools/agent.py alert --test`.
+   Exit 0 means the webhook accepted it.
+6. Smoke: drop a tiny session with a one-shot brief in `inbox/` and watch
    `journalctl --user -u panther-procedural-video`.
