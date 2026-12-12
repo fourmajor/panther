@@ -14,6 +14,7 @@ TimeoutStartSec=6h
 WorkingDirectory=%h/panther-procedural-video/repo/tools/procedural-video
 EnvironmentFile=%h/.config/panther/procedural-video.env
 LoadCredential=site-outage-webhook.env:%h/.local/share/panther-creds/site-outage-webhook.env
+LoadCredential=discord-webhook.url:%h/.local/share/panther-creds/discord-webhook.url
 ExecStart=/usr/bin/python3 %h/panther-procedural-video/repo/tools/procedural-video/tools/agent.py worker --spool %h/panther-procedural-video/spool
 # Exit 3 (sign-in needed) and 4 (quota low) are expected waits, not unit failures.
 SuccessExitStatus=3 4

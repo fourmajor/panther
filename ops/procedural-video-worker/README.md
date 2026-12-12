@@ -49,6 +49,42 @@ and `agent.py` reads it from `$CREDENTIALS_DIRECTORY`. Run by hand, it falls bac
 `$PANTHER_WEBHOOK_CREDENTIAL_FILE` or the path above. `WEBHOOK_URL`/`URL` and
 `VALKYRIE_WEBHOOK_SECRET` are accepted as fallbacks for the URL and key names.
 
+### Approval Alerts (Discord only)
+
+When a job waits in `spool/awaiting-approval/<job>/` for a style-direction pick (`a|b|c`), the
+worker sends a plain-text Discord alert containing the job ID and the exact `approve` command with
+its `storyboardRevision` (no images attached, no game/session title). Approval alerts go to Discord
+only and never call the site-outage webhook, keeping Valkyrie's outage state machine untouched.
+
+- Sent once when a job enters `awaiting-approval/` (or if an unalerted job is already waiting), and
+  re-reminded at most once every 24 hours while still waiting (or immediately if the revision changes).
+- Tracked per job in `spool/approval-alerts.json`, separate from `alert-state.json`; entries are
+  dropped once the job leaves `awaiting-approval/`. Failed posts are not recorded and retry next tick.
+- If the Discord credential is missing or empty, the alert is skipped without failing the tick.
+- Credential file: `~/.local/share/panther-creds/discord-webhook.url` (mode `0600`, containing a
+  bare Discord webhook URL). Loaded via
+  `LoadCredential=discord-webhook.url:%h/.local/share/panther-creds/discord-webhook.url` in
+  `panther-procedural-video.service` (`$CREDENTIALS_DIRECTORY/discord-webhook.url`), with fallbacks
+  `$PANTHER_DISCORD_WEBHOOK_FILE` and `~/.local/share/panther-creds/discord-webhook.url`. Never
+  logged or passed into `agy`.
+
+Staging the Discord credential on Kiwi (for Haley, assuming worker user `penelope`; never `cat` or
+print the file):
+
+```
+sudo install -d -o penelope -g penelope -m 700 /home/penelope/.local/share/panther-creds
+sudo install -o penelope -g penelope -m 600 /etc/unicorn-crew/secrets/discord-webhook.url /home/penelope/.local/share/panther-creds/discord-webhook.url
+```
+
+Then copy the updated `panther-procedural-video.service` to `/home/penelope/.config/systemd/user/`,
+run `systemctl --user daemon-reload`, and verify with (note: `systemd-run -p` does not expand `%h`,
+so pass absolute paths here; the unit files keep `%h`):
+
+```
+systemd-run --user --wait --pipe -p LoadCredential=discord-webhook.url:/home/penelope/.local/share/panther-creds/discord-webhook.url /usr/bin/python3 /home/penelope/panther-procedural-video/repo/tools/procedural-video/tools/agent.py alert --test-approval --spool /home/penelope/panther-procedural-video/spool
+```
+Exit 0 means Discord accepted the test message.
+
 ## Spool and Stages
 
 ```
@@ -58,6 +94,7 @@ and `agent.py` reads it from `$CREDENTIALS_DIRECTORY`. Run by hand, it falls bac
                                  done/<job>/              out/<output>.mp4, out/review/findings.json, out/state.json, logs
                                  failed/<job>/            failed or flagged jobs + logs
                                  alert-state.json
+                                 approval-alerts.json
 ```
 
 Each 5-minute timer tick claims the oldest job in `inbox/`, advances it by **one** stage (tracked in
