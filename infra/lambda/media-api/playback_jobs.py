@@ -164,7 +164,8 @@ def claim(actor, workflow_version=1):
             failed = job["attempts"] >= 3
             try:
                 result = table.update_item(Key=key(job["jobId"]),
-                    UpdateExpression="SET #s = :state, leaseUntil = :until, leaseActor = :actor, lease = :lease ADD attempts :one",
+                    UpdateExpression="SET #s = :state, leaseUntil = :until, leaseActor = :actor, lease = :lease"
+                    + (", completedAt = :now" if failed else "") + " ADD attempts :one",
                     ConditionExpression="#s = :old AND leaseUntil <= :now",
                     ExpressionAttributeNames={"#s": "status"},
                     ExpressionAttributeValues={":state": "FAILED" if failed else "RUNNING", ":until": now + 600,
@@ -228,9 +229,9 @@ def internal(event):
                 ":submitted": "SUBMITTED", ":complete": "COMPLETE"})
     elif job["status"] != "DONE":
         try:
-            table.update_item(Key=key(job["jobId"]), UpdateExpression="SET #s = :failed",
+            table.update_item(Key=key(job["jobId"]), UpdateExpression="SET #s = :failed, completedAt = :now",
                 ConditionExpression="#s <> :done", ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={":failed": "FAILED", ":done": "DONE"})
+                ExpressionAttributeValues={":failed": "FAILED", ":done": "DONE", ":now": int(time.time())})
         except ClientError as exc:
             if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
                 raise
