@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 import click
@@ -14,6 +15,21 @@ import jsonschema
 from panther_journal import cloud, editorial, generation_metadata, model_workflow
 from panther_journal.character_details import private_file
 from panther_journal.audio_storage import lock
+
+
+def _codex_base():
+    executable = shutil.which("codex")
+    if not executable:
+        raise click.ClickException("Install Codex CLI and sign in with ChatGPT first.")
+    return [
+        executable,
+        "-c",
+        'forced_login_method="chatgpt"',
+        "-c",
+        'model_provider="openai"',
+        "-c",
+        'approval_policy="never"',
+    ]
 
 
 def reference(config, game, key, maximum):
@@ -155,7 +171,7 @@ def agent(folder, role, inputs, contract):
     )
     if len(prompt.encode()) > 900_000:
         raise click.ClickException("Illustration inputs exceed the complete prompt bound.")
-    command = [*model_workflow.codex_base(), "exec", "--ignore-user-config", "--ephemeral",
+    command = [*_codex_base(), "exec", "--ignore-user-config", "--ephemeral",
                "--skip-git-repo-check", "--sandbox", "read-only"]
     for feature in ("shell_tool", "unified_exec", "apps", "multi_agent", "image_generation"):
         command.extend(["--disable", feature])
@@ -220,7 +236,7 @@ def command(game, chapter_id, work_dir):
     if folder.is_symlink():
         raise click.ClickException("Illustration work must not be a symbolic link.")
     # Refuse API-key inference before accessing game data.
-    status = subprocess.run([*model_workflow.codex_base(), "login", "status"],
+    status = subprocess.run([*_codex_base(), "login", "status"],
                             env=model_workflow.clean_environment(), capture_output=True,
                             text=True, timeout=20)
     if status.returncode or "Logged in using ChatGPT" not in status.stdout + status.stderr:

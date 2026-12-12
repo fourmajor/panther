@@ -10,9 +10,10 @@ Optional facts are `model` (actual model/version, not the assistant or tool's na
 (service through which inference was obtained), `inference` and `execution` (`local`, `remote`,
 `unknown`, `not-applicable`), `tool`, and `evidence` (short source attribution). An omitted fact is
 unknown. Do not infer a model version from a file name, today's default, or a generic tool name.
-For Codex + Blender: OpenAI inference is remote, Blender/coordination execute locally. For a
-locally loaded speech model both inference and processing are local. Fal is the provider even
-when an underlying model vendor hosts the actual compute; do not invent its datacenter.
+For Antigravity Gemini 4 Neon + Blender: Google Gemini inference is remote, Blender/coordination
+execute locally. For a locally loaded speech model both inference and processing are local. Fal is
+the provider even when an underlying model vendor hosts the actual compute; do not invent its
+datacenter.
 
 Methods: `ai`, `ai-assisted`, `procedural`, `capture`, `human`, `unknown`. An uploaded photograph,
 reference drawing or PDF is not presumed AI-generated or human-created merely from its format.

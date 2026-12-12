@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -12,13 +13,19 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from urllib.parse import urlparse
 
 import click
 import requests
-from panther_journal import cloud, generation_metadata as generation
+from panther_journal import cloud, generation_metadata as generation, neon
 
 VIEWS = ("front", "front-right", "right", "back-right", "back", "back-left", "left", "front-left")
+ALERT_CREDENTIAL_NAME = "site-outage-webhook.env"
+ALERT_CHECK = "panther-model-worker"
+UNIT_FAILURE_MARKER = "unit-failure.marker"
+STAGE_TIMEOUT_GRACE_SECONDS = 120
 RESULT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -39,21 +46,6 @@ def clean_environment():
     # In particular, do not inherit AWS/OpenAI/provider keys, proxies, or plugin configuration.
     names = {"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TERM"}
     return {k: v for k, v in os.environ.items() if k in names}
-
-
-def codex_base():
-    executable = shutil.which("codex")
-    if not executable:
-        raise click.ClickException("Install Codex CLI and sign in with ChatGPT first.")
-    return [
-        executable,
-        "-c",
-        'forced_login_method="chatgpt"',
-        "-c",
-        'model_provider="openai"',
-        "-c",
-        'approval_policy="never"',
-    ]
 
 
 def docker_base():
@@ -82,15 +74,8 @@ def preflight(repo, qa_image="panther-model-qa:local"):
     repo = repo.resolve()
     if not (repo / ".agents/skills/panther-blender-local/SKILL.md").is_file():
         raise click.ClickException("--repo must point to the trusted Panther checkout.")
-    status = subprocess.run(
-        [*codex_base(), "login", "status"],
-        env=clean_environment(),
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    if status.returncode or "Logged in using ChatGPT" not in status.stdout + status.stderr:
-        raise click.ClickException("Codex must be signed in with ChatGPT; API-key auth is refused.")
+    neon.model()
+    neon.check_quota(neon.child_env())
     blender = native_blender()
     docker = subprocess.run(
         [*docker_base(), "image", "inspect", qa_image],
@@ -186,41 +171,93 @@ def run_process(command, *, folder, log, heartbeat, timeout, stdin=None, env=Non
 
 
 def agent(folder, images, prompt, heartbeat, stage):
-    schema = folder / "result-schema.json"
-    save_json(schema, RESULT_SCHEMA)
-    result = folder / f"{stage}-result.json"
+    folder = Path(folder).resolve()
+    chosen = neon.model()
+    timeout_spec = neon.agent_timeout()
+    hard_timeout = neon.timeout_seconds(timeout_spec) + STAGE_TIMEOUT_GRACE_SECONDS
+    env = neon.child_env()
+    try:
+        neon.check_quota(env)
+    except (neon.NotSignedIn, neon.QuotaBelowFloor) as exc:
+        raise Deferred(str(exc)) from exc
+
+    result_path = folder / f"{stage}-result.json"
     log = folder / f"{stage}.jsonl"
+
+    rel_images = []
+    for image in images:
+        img_path = Path(image).resolve()
+        try:
+            rel_images.append(img_path.relative_to(folder).as_posix())
+        except ValueError:
+            rel_images.append(img_path.name)
+
+    sections = [prompt.rstrip()]
+    if rel_images:
+        image_list = "\n".join(f"- {path}" for path in rel_images)
+        sections.append(
+            "Open and inspect these image files in the working directory:\n" + image_list
+        )
+    sections.append(
+        f"Write your final JSON report to `{result_path.name}` in the working directory matching "
+        'this exact schema with no extra keys: {"passed": boolean, "assessment": string, '
+        '"issues": string[]}.'
+    )
+    full_prompt = "\n\n".join(sections)
+
     command = [
-        *codex_base(),
-        "exec",
-        "--ignore-user-config",
-        "--skip-git-repo-check",
+        neon.agy(),
+        "-p",
+        full_prompt,
+        "--model",
+        chosen,
+        "--output-format",
+        "stream-json",
+        "--print-timeout",
+        timeout_spec,
+        "--dangerously-skip-permissions",
         "--sandbox",
-        "read-only" if stage == "review" else "workspace-write",
-        "-c",
-        "sandbox_workspace_write.network_access=false",
-        "--json",
-        "--output-schema",
-        str(schema),
-        "--output-last-message",
-        str(result),
-        "--cd",
+        "--add-dir",
         str(folder),
     ]
-    for image in images:
-        command.extend(["--image", str(image)])
-    command.append("-")
+    start_offset = log.stat().st_size if log.exists() else 0
     code = run_process(
-        command, folder=folder, log=log, heartbeat=heartbeat, timeout=1800, stdin=prompt
+        command, folder=folder, log=log, heartbeat=heartbeat, timeout=hard_timeout, env=env
     )
-    if code:
+    with log.open("rb") as stream:
+        stream.seek(start_offset)
+        output_text = stream.read().decode("utf-8", errors="replace")
+
+    if "authentication required" in output_text.lower():
+        raise Deferred("agy reported 'authentication required'; no paid fallback was used.")
+
+    result_event = None
+    for line in output_text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("event") == "result":
+            result_event = event.get("result")
+
+    if code or not isinstance(result_event, dict) or result_event.get("status") != "SUCCESS":
         # Never purchase credits, request resets, switch providers, or fall back to an API key.
         raise Deferred(
-            "Codex paused or failed. Inspect the private local log; no paid fallback was used."
+            "agy paused or failed. Inspect the private local log; no paid fallback was used."
         )
-    report = json.loads(result.read_text())
-    if set(report) != {"passed", "assessment", "issues"} or not isinstance(report["passed"], bool):
-        raise click.ClickException("Codex returned an invalid quality report.")
+    try:
+        report = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f"agy did not write a valid {result_path.name}.") from exc
+    if (
+        not isinstance(report, dict)
+        or set(report) != {"passed", "assessment", "issues"}
+        or not isinstance(report["passed"], bool)
+        or not isinstance(report["assessment"], str)
+        or not isinstance(report["issues"], list)
+        or not all(isinstance(item, str) for item in report["issues"])
+    ):
+        raise click.ClickException("agy returned an invalid quality report.")
     return report
 
 
@@ -243,7 +280,7 @@ def upload_file(config, file, job, attempt):
             "jobId": job["jobId"],
             "sha256": checksum,
             "appearanceId": job["appearanceId"],
-            "generation": generation.subscription("Codex CLI + Blender"),
+            "generation": generation.subscription("Antigravity Gemini 4 Neon + Blender"),
             "relationshipRole": "finished" if file.suffix in {".blend", ".glb"} else "intermediate",
         },
     }
@@ -575,8 +612,8 @@ def process_job(repo, root, blender, config, claim_result, qa_image="panther-mod
                 "appearanceId": job["appearanceId"],
                 "workflowVersion": job["workflowVersion"],
                 "appearanceSelection": job["appearanceSelection"],
-                "inference": "Codex CLI / ChatGPT subscription",
-                "generator": "native Blender directed by Codex",
+                "inference": "Antigravity CLI (agy) / Gemini 4 Neon subscription",
+                "generator": "native Blender directed by Gemini 4 Neon",
                 "quality": review,
                 "inferredDetails": "See saved modeling report; multi-view images are not calibrated photogrammetry.",
             },
@@ -626,6 +663,102 @@ def process_job(repo, root, blender, config, claim_result, qa_image="panther-mod
     except Deferred:
         cloud.api(config, "POST", "/model-jobs/defer", json={"jobId": job["jobId"], "lease": lease})
         raise
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def webhook_credential_path() -> Path:
+    creds = os.environ.get("CREDENTIALS_DIRECTORY")
+    if creds and (Path(creds) / ALERT_CREDENTIAL_NAME).is_file():
+        return Path(creds) / ALERT_CREDENTIAL_NAME
+    override = os.environ.get("PANTHER_WEBHOOK_CREDENTIAL_FILE")
+    return (
+        Path(override)
+        if override
+        else Path.home() / ".local/share/panther-creds" / ALERT_CREDENTIAL_NAME
+    )
+
+
+def _parse_env_file(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key.strip()] = value
+    return values
+
+
+def webhook_config() -> tuple[str, str] | None:
+    # (url, key) from the credential file, or None. Never prints or logs the values.
+    path = webhook_credential_path()
+    try:
+        values = _parse_env_file(path.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    url = values.get("SITE_OUTAGE_WEBHOOK_URL") or values.get("WEBHOOK_URL") or values.get("URL")
+    key = values.get("SITE_OUTAGE_WEBHOOK_KEY") or values.get("VALKYRIE_WEBHOOK_SECRET")
+    return (url, key) if url and key else None
+
+
+def post_alert(status: str, severity: str, summary: str, details: dict) -> bool:
+    config = webhook_config()
+    if not config:
+        click.echo("alert skipped: no webhook credential configured", err=True)
+        return False
+    url, key = config
+    payload = {
+        "source": "kiwi",
+        "check": ALERT_CHECK,
+        "status": status,
+        "severity": severity,
+        "summary": summary[:200],
+        "timestamp": _utc_now_iso(),
+        "details": details,
+    }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return 200 <= response.status < 300
+    except urllib.error.HTTPError as exc:
+        click.echo(f"alert failed: HTTP {exc.code}", err=True)
+    except (OSError, ValueError) as exc:
+        # Exception text can contain the webhook URL, so log only the type.
+        click.echo(f"alert failed: {type(exc).__name__}", err=True)
+    return False
+
+
+def recover_unit_failure(work_dir: Path) -> bool:
+    marker = work_dir / UNIT_FAILURE_MARKER
+    if not marker.is_file():
+        return False
+    sent = post_alert(
+        "up",
+        "info",
+        "Panther model worker recovered: tick completed cleanly",
+        {"host": os.uname().nodename, "reason": "recovery", "after": "unit-failure"},
+    )
+    if sent:
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+    return sent
 
 
 @click.group()
@@ -697,7 +830,7 @@ def worker(repo, work_dir, once, qa_image, allow_unsandboxed_blender):
         )
     if not allow_unsandboxed_blender:
         raise click.ClickException(
-            "Native Blender requires explicit --allow-unsandboxed-blender authorization. Codex remains sandboxed."
+            "Native Blender requires explicit --allow-unsandboxed-blender authorization. agy runs in its --sandbox."
         )
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.umask(0o077)
@@ -706,7 +839,16 @@ def worker(repo, work_dir, once, qa_image, allow_unsandboxed_blender):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise click.ClickException("A worker already owns this directory.")
-        blender = preflight(repo, qa_image)
+        try:
+            blender = preflight(repo, qa_image)
+        except neon.NotSignedIn as exc:
+            click.echo(str(exc), err=True)
+            sys.exit(3)
+        except neon.QuotaBelowFloor as exc:
+            click.echo(str(exc), err=True)
+            sys.exit(4)
+        except neon.NeonError as exc:
+            raise click.ClickException(str(exc)) from exc
         while True:
             try:
                 config = cloud.configuration()
@@ -722,6 +864,7 @@ def worker(repo, work_dir, once, qa_image, allow_unsandboxed_blender):
             except click.ClickException as exc:
                 click.echo(str(exc), err=True)
             claimed = cloud.api(config, "POST", "/model-jobs/claim", json={"workerVersion": 2})
+            tick_ok = True
             if claimed.get("job"):
                 click.echo(f"Working on {claimed['job']['jobId']}")
                 try:
@@ -731,6 +874,7 @@ def worker(repo, work_dir, once, qa_image, allow_unsandboxed_blender):
                 except Deferred as exc:
                     click.echo(str(exc), err=True)
                 except Exception as exc:
+                    tick_ok = False
                     message = " ".join(f"{type(exc).__name__}: {exc}".split())[:500]
                     click.echo(message, err=True)
                     try:
@@ -746,6 +890,42 @@ def worker(repo, work_dir, once, qa_image, allow_unsandboxed_blender):
                         )
                     except click.ClickException as report_error:
                         click.echo(str(report_error), err=True)
+            if tick_ok:
+                recover_unit_failure(root)
             if once:
                 return
             time.sleep(300)
+
+
+@model.command("alert")
+@click.option(
+    "--work-dir",
+    default=lambda: Path.home() / ".local/state/panther/model-worker/jobs",
+    type=click.Path(path_type=Path),
+    help="Worker jobs directory used to store the unit-failure recovery marker.",
+)
+@click.option("--unit-failure", is_flag=True, help="Send a unit-failure alert and write the recovery marker.")
+@click.option("--test", "is_test", is_flag=True, help="Send a test alert to the site-outage webhook.")
+def alert(work_dir, unit_failure, is_test):
+    """Send site-outage ops webhook alerts for the model worker."""
+    if unit_failure == is_test:
+        raise click.UsageError("Pass exactly one of --unit-failure or --test.")
+    if is_test:
+        ok = post_alert(
+            "up",
+            "info",
+            "Panther model worker test alert",
+            {"host": os.uname().nodename, "test": True},
+        )
+        if not ok:
+            sys.exit(1)
+        return
+    root = work_dir.resolve()
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (root / UNIT_FAILURE_MARKER).write_text(_utc_now_iso() + "\n", encoding="utf-8")
+    post_alert(
+        "down",
+        "critical",
+        "panther-model.service failed",
+        {"host": os.uname().nodename, "reason": "unit-failure"},
+    )
