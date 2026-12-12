@@ -3,7 +3,7 @@
 // and Puppeteer, outputting <session>/out/style/direction-{a,b,c}.png and side-by-side out/style/directions.png.
 // Usage: SESSION=sessions/<name> node tools/styleboard.js   (or --session <dir>)
 const http = require('http'), fs = require('fs'), path = require('path'), cp = require('child_process');
-const puppeteer = require('puppeteer'), { session } = require('./session');
+const { launchPage } = require('./browser'), { session } = require('./session');
 const SES = session();
 const root = path.join(__dirname, '..');
 const FF = fs.existsSync('/opt/homebrew/bin/ffmpeg') ? '/opt/homebrew/bin/ffmpeg' : 'ffmpeg';
@@ -29,15 +29,8 @@ const server = http.createServer((req, res) => {
   }
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
-  const chromeArgs = [
-    ...(process.platform === 'darwin' ? ['--use-angle=metal'] : []),
-    '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--hide-scrollbars',
-    '--force-device-scale-factor=1', '--window-size=1920,1080',
-    '--disable-background-timer-throttling', '--force-color-profile=srgb',
-  ];
-  const browser = await puppeteer.launch({ headless: true, args: chromeArgs });
-  const page = await browser.newPage();
-  await page.setViewport({ width: 1920, height: 1080, deviceScaleFactor: 1 });
+  const { browser, page, allowOrigin } = await launchPage();
+  allowOrigin(`http://127.0.0.1:${port}`);
   page.on('pageerror', e => { console.error('[pageerror]', e.message); process.exit(1); });
   const cdp = await page.createCDPSession();
   const stills = [];
