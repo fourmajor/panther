@@ -81,7 +81,7 @@ def stalled_alerts(now):
     return alerts
 
 
-def _open_update(table, key, reason, now, names=None):
+def _open_update(table, key, reason, now, names=None, code="execution-ended"):
     """Mark one open item FAILED. False when it is missing or already settled."""
     try:
         table.update_item(
@@ -91,7 +91,7 @@ def _open_update(table, key, reason, now, names=None):
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={
                 ":failed": "FAILED", ":now": now, ":zero": 0, ":a": OPEN[0], ":b": OPEN[1], ":c": OPEN[2],
-                ":failure": {"code": "execution-ended", "message": reason[:500]},
+                ":failure": {"code": code, "message": reason[:500]},
             },
         )
         return True
@@ -101,7 +101,7 @@ def _open_update(table, key, reason, now, names=None):
         raise
 
 
-def fail_run(kind, job_id, reason, now):
+def fail_run(kind, job_id, reason, now, code="execution-ended"):
     """Fail a run and its open stages once its execution is gone. Returns the number of items changed."""
     table = boto3.resource("dynamodb").Table(TABLES[kind])
     changed = 0
@@ -111,8 +111,8 @@ def fail_run(kind, job_id, reason, now):
             Limit=100, ConsistentRead=True,
         )
         for task in page.get("Items", []):
-            changed += _open_update(table, {"pk": "TASKS", "sk": task["sk"]}, reason, now)
-    changed += _open_update(table, {"pk": RUN_PARTITIONS[kind], "sk": job_id}, reason, now)
+            changed += _open_update(table, {"pk": "TASKS", "sk": task["sk"]}, reason, now, code=code)
+    changed += _open_update(table, {"pk": RUN_PARTITIONS[kind], "sk": job_id}, reason, now, code=code)
     return changed
 
 
@@ -130,6 +130,11 @@ def machines():
             return found
 
 
+def _end_code(status):
+    """A person stopping an execution is recorded apart from a crash, so recovery can refuse it."""
+    return "aborted" if status == "ABORTED" else "execution-ended"
+
+
 def reconcile_event(event, now):
     """An execution ended: fail its run immediately (the event name is the run's job id)."""
     detail = event.get("detail") or {}
@@ -139,7 +144,7 @@ def reconcile_event(event, now):
     kind = next((k for k, prefix in MACHINE_PREFIXES.items() if ":stateMachine:" + prefix in arn), None)
     if not kind or kind not in TABLES:
         return 0
-    return fail_run(kind, detail["name"], f"Step Functions execution {detail['status']}; the run did not finish.", now)
+    return fail_run(kind, detail["name"], f"Step Functions execution {detail['status']}; the run did not finish.", now, code=_end_code(detail["status"]))
 
 
 def reconcile_sweep(now):
@@ -175,7 +180,7 @@ def reconcile_sweep(now):
                     continue
                 status = "MISSING"
             if status in ENDED or status == "MISSING":
-                changed += fail_run(kind, job_id, f"Step Functions execution {status}; the run did not finish.", now)
+                changed += fail_run(kind, job_id, f"Step Functions execution {status}; the run did not finish.", now, code=_end_code(status))
     return changed
 
 

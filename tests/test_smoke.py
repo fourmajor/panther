@@ -995,3 +995,82 @@ def test_legacy_submit_refuses_duplicate_active_session_unless_forced(editorial)
     )
     assert after_terminal["jobId"] not in {first["jobId"], forced["jobId"]}
 
+
+
+def second_raw(module, letter):
+    key = f"games/test-game/assets/test-recording-{letter}/original/raw.json"
+    put(module, key, json.dumps({**raw(), "recordingId": "recording-" + letter * 32}).encode(), "application/json")
+    return {"gameId": "test-game", "rawKey": key}
+
+
+def set_run(module, job_id, **fields):
+    names = {f"#{k}": k for k in fields}
+    module.table.update_item(
+        Key={"pk": "RUNS", "sk": job_id},
+        UpdateExpression="SET " + ", ".join(f"#{k} = :{k}" for k in fields),
+        ExpressionAttributeNames=names,
+        ExpressionAttributeValues={f":{k}": v for k, v in fields.items()},
+    )
+
+
+def test_submit_and_recovery_refuse_a_session_with_a_completed_result_unless_forced(editorial):
+    first_body, first = submitted(editorial)
+    set_run(editorial, first["jobId"], status="READY_FOR_VIDEO_DISCUSSION")
+
+    second_body = second_raw(editorial, "b")
+    refused = request(editorial, "POST /editorial-jobs", second_body)
+    assert refused["statusCode"] == 400
+    assert json.loads(refused["body"])["error"].startswith(
+        f"A job for session test-session already completed ({first['jobId'][:8]})"
+    )
+    forced = unpack(request(editorial, "POST /editorial-jobs", {**second_body, "force": True}))
+    assert forced["jobId"] != first["jobId"]
+
+    # A failed rerun must not be recoverable while the session already has a finished result.
+    editorial.internal({"operation": "fail", "jobId": forced["jobId"]})
+    for target in ("both", "video"):
+        blocked = request(
+            editorial, "POST /editorial-jobs", {"recovery": {"jobId": forced["jobId"], "target": target}}
+        )
+        assert blocked["statusCode"] == 400
+        assert "already has a completed" in json.loads(blocked["body"])["error"]
+    bad_force = request(
+        editorial, "POST /editorial-jobs", {"recovery": {"jobId": forced["jobId"], "target": "both", "force": "yes"}}
+    )
+    assert bad_force["statusCode"] == 400
+    recovered = unpack(
+        request(
+            editorial,
+            "POST /editorial-jobs",
+            {"recovery": {"jobId": forced["jobId"], "target": "both", "force": True}},
+        )
+    )
+    assert recovered["recovery"]["parentJobId"] == forced["jobId"]
+
+
+def test_recovery_refuses_a_run_that_was_aborted_on_purpose_unless_forced(editorial):
+    _body, parent = submitted(editorial)
+    editorial.internal({"operation": "fail", "jobId": parent["jobId"]})
+    set_run(editorial, parent["jobId"], failure={"code": "aborted", "message": "Step Functions execution ABORTED"})
+    refused = request(
+        editorial, "POST /editorial-jobs", {"recovery": {"jobId": parent["jobId"], "target": "video"}}
+    )
+    assert refused["statusCode"] == 400
+    assert "aborted on purpose" in json.loads(refused["body"])["error"]
+    forced = unpack(
+        request(
+            editorial,
+            "POST /editorial-jobs",
+            {"recovery": {"jobId": parent["jobId"], "target": "video", "force": True}},
+        )
+    )
+    assert forced["recovery"]["parentJobId"] == parent["jobId"]
+
+
+def test_watch_records_a_stopped_execution_apart_from_a_crash(monkeypatch):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "infra/lambda/media-api"))
+    import pipeline_watch
+
+    assert pipeline_watch._end_code("ABORTED") == "aborted"
+    assert pipeline_watch._end_code("FAILED") == "execution-ended"

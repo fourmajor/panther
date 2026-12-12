@@ -257,6 +257,12 @@ not cancel video preparation; a failed video step does not cancel the chapter. R
 requires an actual completed final chapter or video preflight, not just a successful
 coordinator callback. Exhausted worker attempts retain a structured failure reason.
 
+Completed sessions are protected. Recovery refuses when the failed run was aborted on
+purpose (its failure code is `aborted`), or when the session already has a completed result
+for that target from another run. A new raw submit is refused the same way when the session
+already has a completed run. Pass `--force` (`panther editorial recover --force`,
+`panther editorial submit --force`) to override it on purpose.
+
 Recover a failed run through Panther authentication, never by editing the job table or
 reusing an expired Step Functions callback:
 

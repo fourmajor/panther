@@ -2225,7 +2225,7 @@ def editorial():
 @editorial.command("submit")
 @click.option("--game", required=True)
 @click.option("--raw-key", required=True)
-@click.option("--force", is_flag=True, help="Start a new job even if one is already active for this session.")
+@click.option("--force", is_flag=True, help="Start a new job even if one is already active or completed for this session.")
 def submit(game, raw_key, force):
     """Commit an uploaded raw transcript. Idempotently triggers the full editorial pipeline."""
     payload = {"gameId": game, "rawKey": raw_key}
@@ -2247,10 +2247,14 @@ def submit(game, raw_key, force):
 @editorial.command("recover")
 @click.option("--job-id", required=True)
 @click.option("--target", type=click.Choice(["novel", "video", "both"]), required=True)
-def recover(job_id, target):
+@click.option("--force", is_flag=True, help="Recover even if the run was aborted or the session already has a completed result.")
+def recover(job_id, target, force):
     """Replay a failed run, a failed branch, or video planning from a finished novel."""
+    recovery = {"jobId": job_id, "target": target}
+    if force:
+        recovery["force"] = True
     click.echo(json.dumps(cloud.api(cloud.configuration(), "POST", "/editorial-jobs",
-                                   json={"recovery": {"jobId": job_id, "target": target}}), indent=2))
+                                   json={"recovery": recovery}), indent=2))
 
 
 @editorial.command("jobs")
