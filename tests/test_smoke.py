@@ -962,3 +962,36 @@ def test_expired_running_lease_takeover_does_not_increment_attempts(editorial):
     assert retried["task"]["status"] == "RUNNING"
     assert retried["task"]["attempts"] == 2
 
+
+def test_legacy_submit_refuses_duplicate_active_session_unless_forced(editorial):
+    first_body, first = submitted(editorial)
+    assert unpack(request(editorial, "POST /editorial-jobs", first_body))["jobId"] == first["jobId"]
+
+    second_key = "games/test-game/assets/test-recording-2/original/raw.json"
+    second_raw = {**raw(), "recordingId": "recording-" + "b" * 32}
+    put(editorial, second_key, json.dumps(second_raw).encode(), "application/json")
+    second_body = {"gameId": "test-game", "rawKey": second_key}
+
+    refused = request(editorial, "POST /editorial-jobs", second_body)
+    assert refused["statusCode"] == 400
+    assert json.loads(refused["body"])["error"].startswith(
+        f"A job for session test-session is already active ({first['jobId'][:8]})"
+    )
+
+    bad_force = request(editorial, "POST /editorial-jobs", {**second_body, "force": "yes"})
+    assert bad_force["statusCode"] == 400
+
+    forced = unpack(request(editorial, "POST /editorial-jobs", {**second_body, "force": True}))
+    assert forced["jobId"] != first["jobId"]
+
+    third_key = "games/test-game/assets/test-recording-3/original/raw.json"
+    third_raw = {**raw(), "recordingId": "recording-" + "c" * 32}
+    put(editorial, third_key, json.dumps(third_raw).encode(), "application/json")
+    editorial.internal({"operation": "fail", "jobId": first["jobId"]})
+    editorial.internal({"operation": "fail", "jobId": forced["jobId"]})
+
+    after_terminal = unpack(
+        request(editorial, "POST /editorial-jobs", {"gameId": "test-game", "rawKey": third_key})
+    )
+    assert after_terminal["jobId"] not in {first["jobId"], forced["jobId"]}
+

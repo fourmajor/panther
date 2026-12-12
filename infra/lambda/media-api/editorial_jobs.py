@@ -264,9 +264,15 @@ def episode_destination_writes(record, *, previous=None):
 
 
 def submit(body):
-    legacy = set(body) == {"gameId", "rawKey"}
-    if not legacy and set(body) != {"gameId", "creation"}:
+    keys = set(body)
+    legacy = keys in ({"gameId", "rawKey"}, {"gameId", "rawKey", "force"})
+    if not legacy and keys != {"gameId", "creation"}:
         raise ValueError("Expected gameId and rawKey or a creation request")
+    force = False
+    if legacy and "force" in body:
+        if type(body["force"]) is not bool:
+            raise ValueError("force must be a boolean")
+        force = body["force"]
     if not media._valid_slug(body["gameId"]):
         raise ValueError("Invalid game")
     creation, selected_scene, chapter_source = None, None, None
@@ -480,6 +486,21 @@ def submit(body):
             job["chapterSource"] = chapter_source
         destination = placeholder(job)
         job["episodeRef"] = {"episodeId": destination["id"], "revision": destination["revision"]}
+    if legacy:
+        existing = read("RUNS", job_id)
+        if existing:
+            return public(existing)
+        if job.get("sessionId") and not force:
+            for other in query("RUNS"):
+                if (
+                    other.get("gameId") == job["gameId"]
+                    and other.get("sessionId") == job["sessionId"]
+                    and other.get("status") not in TERMINAL
+                ):
+                    raise ValueError(
+                        f"A job for session {job['sessionId']} is already active "
+                        f"({other['jobId'][:8]}); wait for it to finish or resubmit with force."
+                    )
     try:
         import asset_archive
         from boto3.dynamodb.types import TypeSerializer
