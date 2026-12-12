@@ -275,7 +275,9 @@ def publish(config, job, folder, file):
     checksum = base64.b64encode(bytes.fromhex(png(file))).decode()
     asset_id = f"generated-{job['jobId'][:40]}"
     prefix = f"games/{job['gameId']}/assets/{asset_id}/original/"
-    provenance = generation_metadata.subscription("Codex CLI built-in image_gen__imagegen")
+    provenance = generation_metadata.subscription(
+        "Codex CLI built-in image_gen__imagegen", provider="OpenAI"
+    )
     provenance["method"] = "ai"
     report_path = folder / "generation-result.json"
     if report_path.is_file():

@@ -1,4 +1,4 @@
-"""Install a pinned, reviewed Panther playback worker; never copy AWS/Codex credentials."""
+"""Install a pinned, reviewed Panther playback worker; never copy AWS or agent credentials."""
 
 import argparse
 import json

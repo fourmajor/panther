@@ -33,8 +33,11 @@ paid requests or choosing an image provider. See `docs/novel-library.md`.
 
 Use `panther novels plan-illustrations --game GAME --id COMPLETED_CHAPTER_ID --work-dir
 /private/path/plans` for source-pinned optional artwork planning and independent text/metadata
-review. It uses subscription Codex, exact chapter excerpts, saved game style and selected character
-portrait/model pairs. Plans and revisions remain private and separate from manuscript text;
+review. It runs via Antigravity CLI (`agy`) on Gemini 4 Neon subscription quota (Neon-only
+allowlist, 25% quota floor, 45m stage cap, deferring when signed out or low on quota; sign in once
+on the host with `agy login --no-browser` and paste the browser code within 5 minutes), using exact
+chapter excerpts, saved game style and selected character portrait/model pairs. Plans and revisions
+remain private and separate from manuscript text;
 current artwork does not prove historical appearance. Resume the same directory without repinning
 inputs; use a new directory for a deliberate new revision. Missing references and creative staging
 stay explicit. This command cannot generate/upload images, choose a paid model, approve spending
@@ -576,8 +579,10 @@ Model output repairs use `panther assets model-output-plan` across all games, fo
 `assets migrate` dry-run/apply and a second plan verifying zero changes. Rejected candidates stay
 as intermediate evidence; completed quality failures do not publish new artwork versions.
 
-The owner-authorized local worker uses Codex CLI with ChatGPT subscription auth, native Blender,
-fresh-import checks, private self-hosted browser QA, and an independent visual review. No AWS
+The owner-authorized local worker uses Antigravity CLI (`agy`) on Gemini 4 Neon subscription quota
+(Neon-only allowlist, 25% quota floor, 45m stage cap, deferring when signed out or low on quota;
+sign in once on the host with `agy login --no-browser` and paste the browser code within 5 minutes),
+native Blender, fresh-import checks, private self-hosted browser QA, and an independent visual review. No AWS
 credentials are needed for game operations. Never fall back to API keys, paid providers, credit
 purchases, or usage resets. Limits pause/checkpoint work. Routine human quality review is not
 required; failed candidates remain unpublished and a newer reference set supersedes older jobs.
@@ -669,8 +674,8 @@ evidence before publication; word-timing changes are experiments, not guaranteed
 Every asset has `extra.generation` (schemaVersion 1). Include all known creation facts:
 `method` (ai, ai-assisted, procedural, capture, human, unknown), actual `model` version,
 `provider`, `inference` and `execution` (local, remote, unknown, not-applicable), and `tool`.
-Codex running on a laptop does NOT mean local inference: OpenAI hosts inference; Blender and
-coordination run locally. Never label the assistant/tool name as the image model if not reported.
+Antigravity (`agy`) running on a laptop or Kiwi does NOT mean local inference: Google hosts Gemini
+4 Neon inference; Blender and coordination run locally. Never label the assistant/tool name as the image model if not reported.
 Required `cost.status` is billed, estimated, subscription, not-applicable or unknown. Only
 billed/estimated records contain decimal-string `amount` and ISO `currency`, with short `evidence`
 at generation level. Subscription-covered is not a $0 invoice. Reservations are NEVER charges.
