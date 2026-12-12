@@ -548,6 +548,108 @@ def test_video_recovery_reuses_stages_inherited_from_a_prior_recovery(editorial)
     assert "video-source-brief" not in reused
 
 
+def test_recovered_job_publishes_episode_from_reused_parent_context(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "infra/lambda/media-api"))
+    import episode_destination
+
+    parent_id = "a" * 64
+    job_id = "b" * 64
+    context_pin = {
+        "key": f"games/test-game/assets/editorial-{parent_id[:32]}-context/original/context.json",
+        "sha256": "c" * 64,
+        "size": 512,
+    }
+    job = {
+        "jobId": job_id,
+        "gameId": "test-game",
+        "createdAt": 1700000000,
+        "recovery": {
+            "schemaVersion": 1,
+            "parentJobId": parent_id,
+            "mode": "reuse-valid-stages",
+            "reusedOutputs": {"context": context_pin},
+            "reusedStages": ["context"],
+        },
+    }
+    context = {
+        "jobId": parent_id,
+        "gameId": "test-game",
+        "stage": "context",
+        "workflowVersion": 2,
+        "structuralValidation": "passed",
+        "publicationStatus": "accepted",
+        "payload": {
+            "evidence": {
+                "catalog": {
+                    "game": {"id": "test-game"},
+                    "characters": [{"id": "captain-kade"}],
+                }
+            }
+        },
+    }
+    source = {
+        "key": f"games/test-game/assets/editorial-{job_id[:32]}-video-generation-packets/original/packets.json",
+        "sha256": "d" * 64,
+        "size": 1024,
+    }
+    envelope = {
+        "gameId": "test-game",
+        "jobId": job_id,
+        "stage": "video-generation-packets",
+        "workflowVersion": 2,
+        "structuralValidation": "passed",
+        "publicationStatus": "accepted",
+        "videoGenerationAuthorized": False,
+        "sourceKeys": [context_pin["key"]],
+        "inputArtifacts": {"context": context_pin},
+        "payload": {
+            "episode": {
+                "schemaVersion": 1,
+                "title": "The River Crossing",
+                "synopsis": "Kade crosses the river.",
+                "scenes": [
+                    {
+                        "id": "river-crossing",
+                        "title": "River Crossing",
+                        "prompt": "Captain Kade steps onto the ferry.",
+                        "type": "opener",
+                        "narration": "The river ran cold.",
+                        "shotIds": ["shot-1"],
+                        "characterIds": ["captain-kade"],
+                        "referenceKeys": [context_pin["key"]],
+                    }
+                ],
+            },
+            "shots": [
+                {
+                    "shotId": "shot-1",
+                    "description": "Wide shot of the ferry.",
+                    "camera": "wide",
+                    "durationSeconds": 4,
+                }
+            ],
+        },
+    }
+
+    episode, scenes = episode_destination.records(job, envelope, source, context=context)
+    assert episode["production"]["state"] == "planned"
+    assert [scene["id"] for scene in scenes] == ["river-crossing"]
+    assert scenes[0]["generationInputs"]["characterIds"] == ["captain-kade"]
+
+    with pytest.raises(ValueError, match="Raw-session cast requires validated same-run context"):
+        episode_destination.records(
+            job, envelope, source, context={**context, "jobId": "f" * 64}
+        )
+
+    with pytest.raises(ValueError, match="Raw-session cast requires validated same-run context"):
+        episode_destination.records(
+            job,
+            {**envelope, "inputArtifacts": {"context": {**context_pin, "sha256": "e" * 64}}},
+            source,
+            context=context,
+        )
+
+
 def test_video_stages_keep_only_an_excerpt_of_earlier_sessions():
     from panther_journal import editorial
 
