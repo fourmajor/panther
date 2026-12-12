@@ -1,9 +1,11 @@
 """Smoke tests for the procedural video agent hand-off: Neon only, plan quota only, spool states."""
 
+import http.server
 import importlib.util
 import json
 import os
 from pathlib import Path
+import threading
 import stat
 
 import pytest
@@ -74,11 +76,11 @@ def test_quota_floor_and_sign_in_keep_the_job(tmp_path, fake, monkeypatch):
     assert agent.worker_tick(spool) == agent.QUOTA
     assert (spool / "inbox/job").is_dir()
     monkeypatch.setenv("FAKE_LOGIN", "1")
-    alerts = []
-    monkeypatch.setattr(agent, "alert", alerts.append)
+    reports = []
+    monkeypatch.setattr(agent, "report", lambda *a, **k: reports.append(a[1]))
     assert agent.worker_tick(spool) == agent.AUTH
     assert agent.worker_tick(spool) == agent.AUTH
-    assert (spool / "inbox/job").is_dir() and len(alerts) == 1
+    assert (spool / "inbox/job").is_dir() and reports == ["degraded"] * 2
 
 
 def test_worker_files_jobs_under_done_or_failed(tmp_path, fake, monkeypatch):
@@ -90,10 +92,10 @@ def test_worker_files_jobs_under_done_or_failed(tmp_path, fake, monkeypatch):
     assert (spool / "done/good/out/agent/conversation.json").is_file() and rendered
     session(spool / "inbox", "bad")
     monkeypatch.setenv("FAKE_STATUS", "ERROR")
-    alerts = []
-    monkeypatch.setattr(agent, "alert", alerts.append)
+    reports = []
+    monkeypatch.setattr(agent, "report", lambda *a, **k: reports.append(a[1]))
     assert agent.worker_tick(spool) == agent.FAILED
-    assert (spool / "failed/bad").is_dir() and alerts
+    assert (spool / "failed/bad").is_dir() and reports == ["down"]
     assert agent.worker_tick(spool) == agent.OK  # empty inbox is a no-op
 
 
@@ -106,3 +108,122 @@ def test_usage_parser():
     )
     assert agent.remaining("nothing") is None
     assert os.environ.get("PYTEST_CURRENT_TEST")
+
+
+# --- ops webhook alerts -------------------------------------------------------------------
+
+
+KEY_SECRET = "key-secret-value"
+
+
+class Hook(http.server.BaseHTTPRequestHandler):
+    received = []
+    code = 200
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        Hook.received.append({"auth": self.headers.get("Authorization"), "body": json.loads(body)})
+        self.send_response(Hook.code)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def hook(tmp_path, monkeypatch):
+    server = http.server.HTTPServer(("127.0.0.1", 0), Hook)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    Hook.received, Hook.code = [], 200
+    creds = tmp_path / "creds"
+    creds.mkdir()
+    url = f"http://127.0.0.1:{server.server_port}/site-outage/url-secret-path"
+    (creds / "site-outage-webhook.env").write_text(
+        f'# comment\nSITE_OUTAGE_WEBHOOK_URL="{url}"\nSITE_OUTAGE_WEBHOOK_KEY={KEY_SECRET}\n'
+    )
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(creds))
+    monkeypatch.delenv("PANTHER_WEBHOOK_CREDENTIAL_FILE", raising=False)
+    yield Hook
+    server.shutdown()
+
+
+def statuses(hook):
+    return [(r["body"]["status"], r["body"]["severity"]) for r in hook.received]
+
+
+def test_failure_degraded_dedupe_and_recovery(tmp_path, fake, hook, monkeypatch):
+    spool = tmp_path / "spool"
+    monkeypatch.setattr(agent, "render", lambda s: None)
+    session(spool / "inbox", "bad")
+    monkeypatch.setenv("FAKE_STATUS", "ERROR")
+    assert agent.worker_tick(spool) == agent.FAILED
+    assert statuses(hook) == [("down", "critical")]
+    body = hook.received[0]["body"]
+    assert hook.received[0]["auth"] == f"Bearer {KEY_SECRET}"
+    assert set(body) == {"source", "check", "status", "severity", "summary", "timestamp", "details"}
+    assert body["source"] == "kiwi" and body["check"] == "panther-video-worker"
+    assert body["timestamp"].endswith("Z") and body["details"]["job"] == "bad"
+    # Unit failure while already down: suppressed.
+    assert agent.main(["alert", "--unit-failure", "--spool", str(spool)]) == 0
+    assert len(hook.received) == 1
+    # Sign-in wait: degraded once.
+    session(spool / "inbox", "later")
+    monkeypatch.setenv("FAKE_LOGIN", "1")
+    assert agent.worker_tick(spool) == agent.AUTH
+    assert agent.worker_tick(spool) == agent.AUTH
+    assert statuses(hook)[1:] == [("degraded", "warning")]
+    # Recovery: one up, then nothing while healthy.
+    monkeypatch.setenv("FAKE_LOGIN", "0")
+    monkeypatch.setenv("FAKE_STATUS", "SUCCESS")
+    assert agent.worker_tick(spool) == agent.OK
+    assert agent.worker_tick(spool) == agent.OK
+    assert statuses(hook)[2:] == [("up", "info")]
+    assert json.loads((spool / "alert-state.json").read_text())["status"] == "up"
+
+
+def test_failed_post_is_retried_and_quota_is_degraded(tmp_path, fake, hook, monkeypatch):
+    spool = tmp_path / "spool"
+    session(spool / "inbox", "job")
+    monkeypatch.setenv("FAKE_LEFT", "5")
+    hook.code = 500
+    assert agent.worker_tick(spool) == agent.QUOTA
+    assert not (spool / "alert-state.json").exists()
+    hook.code = 200
+    assert agent.worker_tick(spool) == agent.QUOTA
+    assert statuses(hook) == [("degraded", "warning")] * 2
+
+
+def test_alert_test_flag_does_not_touch_state(tmp_path, hook):
+    spool = tmp_path / "spool"
+    assert agent.main(["alert", "--test", "--spool", str(spool)]) == 0
+    body = hook.received[0]["body"]
+    assert body["details"]["test"] is True and body["severity"] == "info"
+    assert not (spool / "alert-state.json").exists()
+
+
+def test_no_secret_in_output_or_state(tmp_path, fake, hook, monkeypatch, capsys):
+    spool = tmp_path / "spool"
+    session(spool / "inbox", "bad")
+    monkeypatch.setenv("FAKE_STATUS", "ERROR")
+    agent.worker_tick(spool)
+    # Unreachable webhook: the error path must not echo the URL either.
+    (spool / "alert-state.json").unlink()
+    creds = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    (creds / "site-outage-webhook.env").write_text(
+        f"SITE_OUTAGE_WEBHOOK_URL=http://127.0.0.1:9/url-secret-path\nSITE_OUTAGE_WEBHOOK_KEY={KEY_SECRET}\n"
+    )
+    session(spool / "inbox", "bad2")
+    agent.worker_tick(spool)
+    out = capsys.readouterr()
+    text = out.out + out.err + "".join(p.read_text() for p in spool.glob("alert-state*"))
+    for secret in ("url-secret-path", KEY_SECRET):
+        assert secret not in text
+
+
+def test_credential_parsing_and_fallback(tmp_path, monkeypatch):
+    assert agent.parse_env_file("export A=1\n# c\nB='two'\nbroken\n") == {"A": "1", "B": "two"}
+    f = tmp_path / "c.env"
+    f.write_text("WEBHOOK_URL=https://x.invalid\nVALKYRIE_WEBHOOK_SECRET=k\n")
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    monkeypatch.setenv("PANTHER_WEBHOOK_CREDENTIAL_FILE", str(f))
+    assert agent.webhook_config() == ("https://x.invalid", "k")

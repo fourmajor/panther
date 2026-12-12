@@ -7,14 +7,20 @@ that plan's quota; nothing here calls a paid model API. Rendering stays plain co
 
   python3 tools/agent.py run --session sessions/<name> [--resume]      one agent pass
   python3 tools/agent.py worker --spool DIR                             one spool tick (systemd timer)
-  python3 tools/agent.py alert "message"                                post to the ops webhook
+  python3 tools/agent.py alert --unit-failure [--spool DIR]             OnFailure=: report the unit down
+  python3 tools/agent.py alert --test [--spool DIR]                     send one test alert (details.test)
 
 Environment:
   AGY                  agy binary (default: agy on PATH)
   AGENT_MODEL          gemini-4-neon-low|medium|high|xhigh (default gemini-4-neon-medium)
   AGENT_TIMEOUT        agy --print-timeout (default 45m)
   AGENT_MIN_REMAINING  refuse to start below this Gemini quota percentage remaining (default 25)
-  PANTHER_ALERT_WEBHOOK_FILE  worker only: file holding the ops webhook URL (alerts are skipped without it)
+  CREDENTIALS_DIRECTORY  set by systemd (LoadCredential): holds site-outage-webhook.env
+  PANTHER_WEBHOOK_CREDENTIAL_FILE  by-hand fallback credential file
+                         (default ~/.local/share/panther-creds/site-outage-webhook.env)
+
+Alerts go to the site-outage ops webhook (Authorization: Bearer <SITE_OUTAGE_WEBHOOK_KEY>). The URL and
+key are never logged. A small state file in the spool suppresses repeats; recovery is sent once.
 
 Exit codes: 0 done (or nothing to do), 1 failed, 3 agy needs a sign-in, 4 quota too low (retry later).
 """
@@ -30,7 +36,9 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 import time
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,7 +56,10 @@ STRIP_EXACT = {
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "XAI_API_KEY",
-    "PANTHER_ALERT_WEBHOOK_FILE",
+    "PANTHER_WEBHOOK_CREDENTIAL_FILE",
+    "CREDENTIALS_DIRECTORY",
+    "SITE_OUTAGE_WEBHOOK_URL",
+    "SITE_OUTAGE_WEBHOOK_KEY",
     "PANTHER_SESSION_CREDENTIAL_FILE",
 }
 STRIP_PREFIX = ("AWS_",)
@@ -187,20 +198,111 @@ def render(session):
         raise Stop(FAILED, f"render failed (exit {proc.returncode}); see out/render.log")
 
 
-def alert(message):
-    path = os.environ.get("PANTHER_ALERT_WEBHOOK_FILE")
-    if not path or not Path(path).is_file():
-        print(f"alert (no webhook configured): {message}", file=sys.stderr)
-        return
-    url = Path(path).read_text(encoding="utf-8").strip()
-    body = json.dumps({"source": "panther-procedural-video", "text": message, "content": message})
+CREDENTIAL_NAME = "site-outage-webhook.env"
+CHECK = "panther-video-worker"
+STATE_FILE = "alert-state.json"
+LEVELS = {"down": "critical", "degraded": "warning", "up": "info"}
+
+
+def credential_path():
+    creds = os.environ.get("CREDENTIALS_DIRECTORY")
+    if creds and (Path(creds) / CREDENTIAL_NAME).is_file():
+        return Path(creds) / CREDENTIAL_NAME
+    override = os.environ.get("PANTHER_WEBHOOK_CREDENTIAL_FILE")
+    return (
+        Path(override) if override else Path.home() / ".local/share/panther-creds" / CREDENTIAL_NAME
+    )
+
+
+def parse_env_file(text):
+    values = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key.strip()] = value
+    return values
+
+
+def webhook_config():
+    # (url, key) from the credential file, or None. Never prints the values.
+    path = credential_path()
+    try:
+        values = parse_env_file(path.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    url = values.get("SITE_OUTAGE_WEBHOOK_URL") or values.get("WEBHOOK_URL") or values.get("URL")
+    key = values.get("SITE_OUTAGE_WEBHOOK_KEY") or values.get("VALKYRIE_WEBHOOK_SECRET")
+    return (url, key) if url and key else None
+
+
+def post(status, severity, summary, details):
+    config = webhook_config()
+    if not config:
+        print("alert skipped: no webhook credential configured", file=sys.stderr)
+        return False
+    url, key = config
+    payload = {
+        "source": "kiwi",
+        "check": CHECK,
+        "status": status,
+        "severity": severity,
+        "summary": summary[:200],
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "details": details,
+    }
     request = urllib.request.Request(
-        url, data=body.encode(), method="POST", headers={"Content-Type": "application/json"}
+        url,
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
     try:
-        urllib.request.urlopen(request, timeout=20).close()
-    except OSError as exc:
-        print(f"alert failed: {exc}", file=sys.stderr)
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return 200 <= response.status < 300
+    except urllib.error.HTTPError as exc:
+        print(f"alert failed: HTTP {exc.code}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        # Exception text can contain the webhook URL, so log only the type.
+        print(f"alert failed: {type(exc).__name__}", file=sys.stderr)
+    return False
+
+
+def read_state(spool):
+    try:
+        return json.loads((Path(spool) / STATE_FILE).read_text(encoding="utf-8")).get(
+            "status", "up"
+        )
+    except (OSError, ValueError):
+        return "up"
+
+
+def write_state(spool, status):
+    path = Path(spool) / STATE_FILE
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"status": status, "since": datetime.now(timezone.utc).isoformat()}))
+    os.replace(tmp, path)
+
+
+def report(spool, status, summary, details=None):
+    # Post on a change to down/degraded, and once on recovery to up; repeats are suppressed.
+    previous = read_state(spool)
+    if status == previous:
+        return False
+    if status == "up":
+        summary = f"Panther video worker recovered: {summary}"
+    sent = post(status, LEVELS[status], summary, {"host": os.uname().nodename, **(details or {})})
+    if sent:
+        write_state(spool, status)
+    return sent
 
 
 def memory_ok():
@@ -219,6 +321,8 @@ def worker_tick(spool):
         (p for p in (spool / "inbox").iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime
     )
     if not jobs:
+        if read_state(spool) != "up" and memory_ok():
+            report(spool, "up", "no jobs pending", {"reason": "idle"})
         return OK
     if not memory_ok():
         print(
@@ -241,7 +345,6 @@ def worker_tick(spool):
 def _claim(spool, inbox_job):
     job = spool / "running" / inbox_job.name
     os.rename(inbox_job, job)
-    marker = spool / "auth-alerted"
     resume = (job / "out" / "agent" / "conversation.json").is_file()
     try:
         summary = run_session(job, resume=resume)
@@ -249,19 +352,28 @@ def _claim(spool, inbox_job):
     except Stop as stop:
         if stop.code in (AUTH, QUOTA):
             os.rename(job, spool / "inbox" / job.name)  # keep the job; retry on a later tick
-            if stop.code == AUTH and not marker.exists():
-                alert(f"Panther procedural video worker on {os.uname().nodename}: {stop}")
-                marker.touch()
+            reason = "sign-in" if stop.code == AUTH else "quota"
+            report(
+                spool,
+                "degraded",
+                f"Panther video worker waiting ({reason}): {stop}",
+                {"reason": reason, "job": job.name},
+            )
             print(stop, file=sys.stderr)
             return stop.code
         shutil.move(str(job), str(spool / "failed" / job.name))
-        alert(f"Panther procedural video job {job.name} failed: {stop}")
+        report(
+            spool,
+            "down",
+            f"Panther video job {job.name} failed: {stop}",
+            {"reason": "job-failed", "job": job.name},
+        )
         print(stop, file=sys.stderr)
         return FAILED
-    marker.unlink(missing_ok=True)
     shutil.move(str(job), str(spool / "done" / job.name))
     summary["log"] = summary["log"].replace(str(job), str(spool / "done" / job.name), 1)
     print(json.dumps({"job": job.name, **summary}))
+    report(spool, "up", f"job {job.name} completed", {"reason": "job-done", "job": job.name})
     return OK
 
 
@@ -276,11 +388,27 @@ def main(argv=None):
     tick = sub.add_parser("worker")
     tick.add_argument("--spool", required=True)
     note = sub.add_parser("alert")
-    note.add_argument("message")
+    note.add_argument("--spool", default=str(Path.home() / "panther-procedural-video/spool"))
+    kind = note.add_mutually_exclusive_group(required=True)
+    kind.add_argument("--unit-failure", action="store_true")
+    kind.add_argument("--test", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "alert":
-        alert(args.message)
-        return OK
+        spool = Path(args.spool).resolve()
+        spool.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if args.test:
+            ok = post(
+                "up",
+                "info",
+                "Panther video worker test alert",
+                {"host": os.uname().nodename, "test": True},
+            )
+        else:
+            report(
+                spool, "down", "panther-procedural-video.service failed", {"reason": "unit-failure"}
+            )
+            ok = True
+        return OK if ok else FAILED
     try:
         if args.command == "run":
             print(json.dumps(run_session(args.session, args.resume)))

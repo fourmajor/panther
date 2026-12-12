@@ -3,5 +3,5 @@ Description=Alert the ops webhook that the Panther procedural video worker faile
 
 [Service]
 Type=oneshot
-EnvironmentFile=%h/.config/panther/procedural-video.env
-ExecStart=/usr/bin/python3 %h/panther-procedural-video/repo/tools/procedural-video/tools/agent.py alert "panther-procedural-video.service failed on %H"
+LoadCredential=site-outage-webhook.env:%h/.local/share/panther-creds/site-outage-webhook.env
+ExecStart=/usr/bin/python3 %h/panther-procedural-video/repo/tools/procedural-video/tools/agent.py alert --unit-failure --spool %h/panther-procedural-video/spool
