@@ -227,3 +227,71 @@ def test_credential_parsing_and_fallback(tmp_path, monkeypatch):
     monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
     monkeypatch.setenv("PANTHER_WEBHOOK_CREDENTIAL_FILE", str(f))
     assert agent.webhook_config() == ("https://x.invalid", "k")
+
+
+def state(spool):
+    return json.loads((spool / "alert-state.json").read_text())["status"]
+
+
+def test_job_failure_waits_for_a_later_success(tmp_path, fake, hook, monkeypatch):
+    spool = tmp_path / "spool"
+    monkeypatch.setattr(agent, "render", lambda s: None)
+    session(spool / "inbox", "bad")
+    monkeypatch.setenv("FAKE_STATUS", "ERROR")
+    assert agent.worker_tick(spool) == agent.FAILED
+    assert agent.worker_tick(spool) == agent.OK  # empty inbox
+    assert agent.worker_tick(spool) == agent.OK
+    assert statuses(hook) == [("down", "critical")] and state(spool) == "down"
+    # A unit failure afterwards does not turn it into a unit-failure recovery.
+    agent.main(["alert", "--unit-failure", "--spool", str(spool)])
+    assert agent.worker_tick(spool) == agent.OK
+    assert statuses(hook) == [("down", "critical")]
+    # A sign-in wait, then the condition clearing with an empty inbox, still does not recover.
+    session(spool / "inbox", "waiting")
+    monkeypatch.setenv("FAKE_LOGIN", "1")
+    assert agent.worker_tick(spool) == agent.AUTH
+    monkeypatch.setenv("FAKE_LOGIN", "0")
+    (spool / "inbox/waiting").rename(spool / "parked")
+    assert agent.worker_tick(spool) == agent.OK
+    assert ("up", "info") not in statuses(hook)
+    (spool / "parked").rename(spool / "inbox/waiting")
+    # A later job succeeds: one recovery.
+    monkeypatch.setenv("FAKE_STATUS", "SUCCESS")
+    assert agent.worker_tick(spool) == agent.OK
+    assert statuses(hook)[-1] == ("up", "info") and state(spool) == "up"
+    assert statuses(hook).count(("up", "info")) == 1
+
+
+def test_unit_failure_recovers_on_next_clean_tick(tmp_path, fake, hook):
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    assert agent.main(["alert", "--unit-failure", "--spool", str(spool)]) == 0
+    assert statuses(hook) == [("down", "critical")]
+    assert agent.worker_tick(spool) == agent.OK  # empty inbox, clean
+    assert agent.worker_tick(spool) == agent.OK
+    assert statuses(hook) == [("down", "critical"), ("up", "info")]
+
+
+def test_degraded_recovers_when_condition_clears(tmp_path, fake, hook, monkeypatch):
+    spool = tmp_path / "spool"
+    session(spool / "inbox", "job")
+    monkeypatch.setenv("FAKE_LEFT", "5")
+    assert agent.worker_tick(spool) == agent.QUOTA
+    assert statuses(hook) == [("degraded", "warning")]
+    # Job withdrawn while quota is still low: stays degraded.
+    (spool / "inbox/job").rename(spool / "parked")
+    assert agent.worker_tick(spool) == agent.OK
+    assert statuses(hook) == [("degraded", "warning")]
+    # Quota recovers, inbox empty, a pass could proceed: up once.
+    monkeypatch.setenv("FAKE_LEFT", "80")
+    assert agent.worker_tick(spool) == agent.OK
+    assert agent.worker_tick(spool) == agent.OK
+    assert statuses(hook) == [("degraded", "warning"), ("up", "info")]
+    # Sign-in: recovers as soon as the sign-in is back and the job proceeds.
+    (spool / "parked").rename(spool / "inbox/job")
+    monkeypatch.setattr(agent, "render", lambda s: None)
+    monkeypatch.setenv("FAKE_LOGIN", "1")
+    assert agent.worker_tick(spool) == agent.AUTH
+    monkeypatch.setenv("FAKE_LOGIN", "0")
+    assert agent.worker_tick(spool) == agent.OK
+    assert statuses(hook)[2:] == [("degraded", "warning"), ("up", "info")]

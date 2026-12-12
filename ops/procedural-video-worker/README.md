@@ -23,12 +23,15 @@ Alerts go to the site-outage ops webhook with `Authorization: Bearer <SITE_OUTAG
 |---|---|---|
 | Job failed, or the unit failed (`OnFailure=`) | `down` | `critical` |
 | Waiting for an agy sign-in, or Gemini quota below the floor | `degraded` | `warning` |
-| A job completes, or an idle tick, after down/degraded | `up` | `info` |
+| Recovery after a job failure: only when a later job succeeds | `up` | `info` |
+| Recovery after a unit failure: the next tick that completes cleanly (an empty inbox counts) | `up` | `info` |
+| Recovery after degraded: the sign-in/quota condition clears and a pass can proceed (a waiting job runs, or the inbox is empty and the preflight passes) | `up` | `info` |
 | `alert --test` | `up` | `info`, `details.test: true` |
 
 Payload: `{"source":"kiwi","check":"panther-video-worker","status":...,"severity":...,"summary":"one line","timestamp":ISO 8601 UTC,"details":{...}}`.
 The spool keeps `alert-state.json`: a repeat of the same status is not sent, and recovery is sent
-once. The webhook URL and key are never logged. If a post fails, the state is not advanced, so the
+once, under the rules above; a failed job stays unrecovered through an empty inbox or a later
+degraded spell until a later job succeeds. The webhook URL and key are never logged. If a post fails, the state is not advanced, so the
 next tick tries again.
 
 Credential file: `~/.local/share/panther-creds/site-outage-webhook.env`, owned by the worker's user,
