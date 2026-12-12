@@ -132,6 +132,7 @@ new PantherWatchdogStack(app, "PantherWatchdog", {
 new PantherStallAlertsStack(app, "PantherStallAlerts", {
   env: { account, region },
   tables: mediaExplorer.pipelineTables,
+  publicSiteUrl: `https://${domainName}`,
   terminationProtection: true,
   description: "Discord and ops alerts for failed or stalled Panther workflows",
 });

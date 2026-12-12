@@ -6,6 +6,12 @@ CloudWatch alarms or metrics.
 
 - **Failures:** an EventBridge rule on Step Functions Execution Status Change (FAILED, TIMED_OUT,
   ABORTED) for the Editorial, Model and Playback workflows. Each execution alerts once.
+
+  For editorial failures, the Lambda reads the job's `RUNS` and `TASKS` records to name the game,
+  session (or creation title), failed stage, failure reason and the `panther editorial recover`
+  command (plus a link to the session page when `PUBLIC_SITE_URL` is configured). Every terminal
+  failure—including deterministic preflight failures, which fail the workflow immediately without
+  retries—alerts once; if the lookup fails, the alert falls back to the plain workflow summary.
 - **Stalled runs:** every 15 minutes the Lambda lists RUNNING executions. It flags a run with no new
   history event for longer than its **step** limit, or running longer than its **total** limit.
   Defaults are 3 h / 8 h, and 1 h / 2 h for Playback, set above the longest normal values seen

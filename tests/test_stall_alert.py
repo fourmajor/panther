@@ -109,3 +109,59 @@ def test_silent_worker_alerts_only_when_work_is_waiting(stall):
         {"kind": "editorial", "seen": now - 31 * 60, "waiting": 1}]
     assert stall.silent_workers(waiting, {"editorial": now - 29 * 60}, now) == []
     assert stall.silent_workers([], {}, now) == []
+
+
+def test_editorial_failure_includes_game_session_stage_reason_and_recover(stall, monkeypatch):
+    job_id = "abcdef1234567890fedcba9876543210"
+    detail = {
+        "status": "FAILED",
+        "stateMachineArn": "arn:aws:states:us-west-2:111111111111:stateMachine:EditorialProcessingWorkflowAB12CD34-xyz",
+        "executionArn": f"arn:aws:states:us-west-2:111111111111:execution:EditorialProcessingWorkflowAB12CD34-xyz:{job_id}",
+    }
+
+    class FakeTable:
+        def get_item(self, Key):
+            assert Key == {"pk": "RUNS", "sk": job_id}
+            return {"Item": {"pk": "RUNS", "sk": job_id, "jobId": job_id,
+                             "gameId": "example-game", "sessionId": "session-07"}}
+
+        def query(self, **kwargs):
+            return {"Items": [
+                {"pk": "TASKS", "sk": f"{job_id}:context", "stage": "context", "status": "DONE"},
+                {"pk": "TASKS", "sk": f"{job_id}:correction", "stage": "correction",
+                 "status": "FAILED", "attempts": 1,
+                 "failure": {"code": "deterministic",
+                             "message": "Prompt exceeds context limit; deterministic preflight failure."}},
+            ]}
+
+    monkeypatch.setenv("PUBLIC_SITE_URL", "https://example.invalid")
+    text, details = stall.failure_alert(detail, "us-west-2", editorial_table=FakeTable())
+    assert "example-game session session-07 (job abcdef12)" in text
+    assert "Stage: correction (deterministic, not retried)" in text
+    assert "Prompt exceeds context limit" in text
+    assert f"panther editorial recover --job-id {job_id} --target both" in text
+    assert "https://example.invalid/games/example-game/sessions/session-07" in text
+    assert details == {
+        "status": "FAILED", "executionArn": detail["executionArn"], "jobId": "abcdef12",
+        "gameId": "example-game", "sessionId": "session-07", "stage": "correction", "code": "deterministic",
+    }
+
+    aborted_text, _ = stall.failure_alert({**detail, "status": "ABORTED"}, "us-west-2", editorial_table=FakeTable())
+    assert "ABORTED (stopped on purpose?)" in aborted_text
+    assert "Recover:" not in aborted_text
+
+
+def test_editorial_failure_falls_back_to_plain_text_on_lookup_error(stall):
+    detail = {
+        "status": "FAILED",
+        "stateMachineArn": "arn:aws:states:us-west-2:111111111111:stateMachine:EditorialProcessingWorkflowAB12CD34-xyz",
+        "executionArn": "arn:aws:states:us-west-2:111111111111:execution:EditorialProcessingWorkflowAB12CD34-xyz:job1234567890",
+    }
+
+    class BrokenTable:
+        def get_item(self, **kwargs):
+            raise RuntimeError("ddb unavailable")
+
+    text, details = stall.failure_alert(detail, "us-west-2", editorial_table=BrokenTable())
+    assert text == stall.failure_text(detail, "us-west-2")
+    assert details == {"status": "FAILED", "executionArn": detail["executionArn"]}
