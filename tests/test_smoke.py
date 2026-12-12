@@ -631,23 +631,115 @@ def test_recovered_job_publishes_episode_from_reused_parent_context(monkeypatch)
         },
     }
 
-    episode, scenes = episode_destination.records(job, envelope, source, context=context)
+    parent_job = {
+        "jobId": parent_id,
+        "gameId": "test-game",
+        "createdAt": 1700000000,
+    }
+    direct_jobs = {parent_id: parent_job, job_id: job}
+    lineage = episode_destination.context_lineage_job_ids(job, envelope, direct_jobs.get)
+    assert lineage == {parent_id}
+
+    episode, scenes = episode_destination.records(
+        job, envelope, source, context=context, lineage_job_ids=lineage
+    )
     assert episode["production"]["state"] == "planned"
     assert [scene["id"] for scene in scenes] == ["river-crossing"]
     assert scenes[0]["generationInputs"]["characterIds"] == ["captain-kade"]
 
     with pytest.raises(ValueError, match="Raw-session cast requires validated same-run context"):
-        episode_destination.records(
-            job, envelope, source, context={**context, "jobId": "f" * 64}
-        )
+        episode_destination.records(job, envelope, source, context=context)
 
     with pytest.raises(ValueError, match="Raw-session cast requires validated same-run context"):
         episode_destination.records(
             job,
-            {**envelope, "inputArtifacts": {"context": {**context_pin, "sha256": "e" * 64}}},
+            envelope,
+            source,
+            context={**context, "jobId": "f" * 64},
+            lineage_job_ids=lineage,
+        )
+
+    tampered_envelope = {
+        **envelope,
+        "inputArtifacts": {"context": {**context_pin, "sha256": "e" * 64}},
+    }
+    assert episode_destination.context_lineage_job_ids(job, tampered_envelope, direct_jobs.get) == set()
+    with pytest.raises(ValueError, match="Raw-session cast requires validated same-run context"):
+        episode_destination.records(
+            job,
+            tampered_envelope,
             source,
             context=context,
+            lineage_job_ids=lineage,
         )
+
+    child_id = "1" * 64
+    child_job = {
+        "jobId": child_id,
+        "gameId": "test-game",
+        "createdAt": 1700000100,
+        "recovery": {
+            "schemaVersion": 1,
+            "parentJobId": job_id,
+            "mode": "reuse-valid-stages",
+            "reusedOutputs": {"context": context_pin},
+            "reusedStages": ["context"],
+        },
+    }
+    child_source = {
+        **source,
+        "key": f"games/test-game/assets/editorial-{child_id[:32]}-video-generation-packets/original/packets.json",
+    }
+    child_envelope = {**envelope, "jobId": child_id}
+
+    chained_jobs = {parent_id: parent_job, job_id: job, child_id: child_job}
+    chained_lineage = episode_destination.context_lineage_job_ids(
+        child_job, child_envelope, chained_jobs.get
+    )
+    assert chained_lineage == {job_id, parent_id}
+    chained_episode, chained_scenes = episode_destination.records(
+        child_job, child_envelope, child_source, context=context, lineage_job_ids=chained_lineage
+    )
+    assert chained_episode["production"]["state"] == "planned"
+    assert [scene["id"] for scene in chained_scenes] == ["river-crossing"]
+    assert chained_scenes[0]["generationInputs"]["characterIds"] == ["captain-kade"]
+
+    mismatched_middle = {
+        **job,
+        "recovery": {
+            **job["recovery"],
+            "reusedOutputs": {"context": {**context_pin, "sha256": "e" * 64}},
+        },
+    }
+    mismatched_jobs = {parent_id: parent_job, job_id: mismatched_middle, child_id: child_job}
+    mismatched_lineage = episode_destination.context_lineage_job_ids(
+        child_job, child_envelope, mismatched_jobs.get
+    )
+    assert mismatched_lineage == set()
+    with pytest.raises(ValueError, match="Raw-session cast requires validated same-run context"):
+        episode_destination.records(
+            child_job,
+            child_envelope,
+            child_source,
+            context=context,
+            lineage_job_ids=mismatched_lineage,
+        )
+
+    assert (
+        episode_destination.context_lineage_job_ids(
+            child_job, child_envelope, chained_jobs.get, max_hops=1
+        )
+        == {job_id}
+    )
+    cyclic_middle = {
+        **job,
+        "recovery": {**job["recovery"], "parentJobId": child_id},
+    }
+    cyclic_jobs = {job_id: cyclic_middle, child_id: child_job}
+    assert (
+        episode_destination.context_lineage_job_ids(child_job, child_envelope, cyclic_jobs.get)
+        == {job_id}
+    )
 
 
 def test_video_stages_keep_only_an_excerpt_of_earlier_sessions():
