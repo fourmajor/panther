@@ -263,6 +263,36 @@ def episode_destination_writes(record, *, previous=None):
     return episode_destination.writes(browse_index.table(), record, previous=previous)
 
 
+def _delivered(job):
+    """Branches (novel, video) this session-transcript job finished and kept."""
+    if job.get("creation") or job.get("status") not in {"READY_FOR_VIDEO_DISCUSSION", "NOVEL_READY"}:
+        return set()
+    target = job.get("target", "both")
+    done = set()
+    if target in {"novel", "both"} and job.get("novelFailed") is not True:
+        done.add("novel")
+    if (
+        target in {"video", "both"}
+        and job["status"] == "READY_FOR_VIDEO_DISCUSSION"
+        and job.get("videoFailed") is not True
+    ):
+        done.add("video")
+    return done
+
+
+def completed_session_job(game_id, session_id, target):
+    """The finished jobs that already cover this target for the session, or None."""
+    need = {"novel", "video"} if target == "both" else {target}
+    have, who = set(), []
+    for other in query("RUNS"):
+        if other.get("gameId") == game_id and other.get("sessionId") == session_id:
+            covered = _delivered(other) & need
+            if covered:
+                have |= covered
+                who.append(other["jobId"][:8])
+    return who if need <= have else None
+
+
 def submit(body):
     keys = set(body)
     legacy = keys in ({"gameId", "rawKey"}, {"gameId", "rawKey", "force"})
@@ -501,6 +531,12 @@ def submit(body):
                         f"A job for session {job['sessionId']} is already active "
                         f"({other['jobId'][:8]}); wait for it to finish or resubmit with force."
                     )
+            finished = completed_session_job(job["gameId"], job["sessionId"], "both")
+            if finished:
+                raise ValueError(
+                    f"A job for session {job['sessionId']} already completed "
+                    f"({', '.join(finished)}); resubmit with force to run it again."
+                )
     try:
         import asset_archive
         from boto3.dynamodb.types import TypeSerializer
@@ -668,14 +704,29 @@ def _recovery_parent(parent, target):
 
 def recover(body, actor):
     """An explicit, idempotent replay; never mutate a failed execution or its artifacts."""
-    if set(body) != {"jobId", "target"} or body["target"] not in {"novel", "video", "both"}:
+    if set(body) not in ({"jobId", "target"}, {"jobId", "target", "force"}) or body["target"] not in {"novel", "video", "both"}:
         raise ValueError("Expected failed jobId and target")
+    force = body.get("force", False)
+    if type(force) is not bool:
+        raise ValueError("force must be a boolean")
     if not isinstance(body["jobId"], str) or not re.fullmatch(r"[a-f0-9]{64}", body["jobId"]):
         raise ValueError("Invalid job")
     parent = read("RUNS", body["jobId"])
     _recovery_parent(parent, body["target"])
     if parent.get("creation") and parent["creation"]["target"] != body["target"]:
         raise ValueError("Recovery must preserve the creation target")
+    if not force and not parent.get("creation"):
+        if (parent.get("failure") or {}).get("code") == "aborted":
+            raise ValueError(
+                f"Job {parent['jobId'][:8]} was aborted on purpose; recover it with force to run it again."
+            )
+        if parent.get("sessionId"):
+            finished = completed_session_job(parent["gameId"], parent["sessionId"], body["target"])
+            if finished:
+                raise ValueError(
+                    f"Session {parent['sessionId']} already has a completed {body['target']} result "
+                    f"({', '.join(finished)}); recover with force to run it again."
+                )
     refs = parent.get("rawSources", [parent["raw"]] if parent.get("raw") else [])
     pins = [*refs, *parent.get("selectedContext", [])]
     if parent.get("chapterSource"):
