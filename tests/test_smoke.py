@@ -863,3 +863,52 @@ def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
     result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w2")])
     assert result.exit_code == editorial.AUTH_FAILURE_EXIT == 3
     assert "access denied" in result.output.lower()
+
+def test_ended_executions_fail_their_runs_and_open_stages(monkeypatch):
+    """An aborted/missing execution must not leave its run showing running or queued."""
+    for name, value in {"AWS_DEFAULT_REGION": "us-west-2", "WORKSHOP_TABLE": "test-index", "TOPIC_ARN": "arn:test",
+                        "JOB_TABLES": json.dumps({"editorial": "test-editorial"})}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.syspath_prepend(str(ROOT / "infra/lambda/media-api"))
+    machine = "arn:aws:states:us-west-2:1:stateMachine:EditorialProcessingWorkflowAB12"
+    with mock_aws():
+        dynamo = boto3.resource("dynamodb")
+        for name in ("test-index", "test-editorial"):
+            dynamo.create_table(
+                TableName=name, BillingMode="PAY_PER_REQUEST",
+                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+            )
+        jobs = dynamo.Table("test-editorial")
+        aborted, live, vanished = "a" * 64, "b" * 64, "c" * 64
+        old = int(__import__("time").time()) - 7200
+        for job in (aborted, live, vanished):
+            jobs.put_item(Item={"pk": "RUNS", "sk": job, "jobId": job, "status": "RUNNING" if job != vanished else "SUBMITTED", "createdAt": old})
+        for job in (aborted, live):
+            jobs.put_item(Item={"pk": "TASKS", "sk": job + ":context", "jobId": job, "stage": "context", "status": "RUNNING", "queuedAt": old})
+        monkeypatch.delitem(sys.modules, "pipeline_watch", raising=False)
+        watch = importlib.import_module("pipeline_watch")
+
+        class States:
+            def list_state_machines(self, **_):
+                return {"stateMachines": [{"name": "EditorialProcessingWorkflowAB12", "stateMachineArn": machine}]}
+
+            def describe_execution(self, executionArn):
+                job = executionArn.rsplit(":", 1)[1]
+                if job == vanished:
+                    raise watch.ClientError({"Error": {"Code": "ExecutionDoesNotExist"}}, "DescribeExecution")
+                return {"status": "RUNNING" if job == live else "ABORTED"}
+
+        monkeypatch.setattr(watch, "STATES", States())
+        assert watch.handler({"source": "aws.states", "detail": {
+            "status": "ABORTED", "name": aborted, "stateMachineArn": machine}}, None) == {"reconciled": 2}
+        assert jobs.get_item(Key={"pk": "RUNS", "sk": aborted})["Item"]["status"] == "FAILED"
+        assert jobs.get_item(Key={"pk": "TASKS", "sk": aborted + ":context"})["Item"]["status"] == "FAILED"
+        # An unknown execution never creates a run, and a still-running one is left alone.
+        assert watch.handler({"source": "aws.states", "detail": {
+            "status": "FAILED", "name": "smoke-test", "stateMachineArn": machine}}, None) == {"reconciled": 0}
+        assert "Item" not in jobs.get_item(Key={"pk": "RUNS", "sk": "smoke-test"})
+        monkeypatch.setattr(watch, "publish", lambda message: None)
+        assert watch.handler({}, None)["reconciled"] == 1  # the vanished run; live stays RUNNING
+        assert jobs.get_item(Key={"pk": "RUNS", "sk": vanished})["Item"]["status"] == "FAILED"
+        assert jobs.get_item(Key={"pk": "RUNS", "sk": live})["Item"]["status"] == "RUNNING"
