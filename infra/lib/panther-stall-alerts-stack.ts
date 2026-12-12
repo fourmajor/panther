@@ -29,6 +29,8 @@ export const WORKFLOW_PREFIXES = [
 export interface PantherStallAlertsProps extends StackProps {
   /** Job tables and the worker heartbeat table, read to find orphaned records and silent workers. */
   readonly tables: { editorial: dynamodb.ITable; model: dynamodb.ITable; playback: dynamodb.ITable; workshop: dynamodb.ITable };
+  /** Optional base URL of the Panther web UI, used to link session pages in failure alerts. */
+  readonly publicSiteUrl?: string;
 }
 
 export class PantherStallAlertsStack extends Stack {
@@ -92,6 +94,7 @@ export class PantherStallAlertsStack extends Stack {
     }));
 
     const topic = opsAlertsTopic(this);
+    const publicSiteUrl = props.publicSiteUrl ?? this.node.tryGetContext("publicSiteUrl");
     const fn = new lambda.Function(this, "StallAlert", {
       runtime: PYTHON_RUNTIME,
       architecture: lambda.Architecture.ARM_64,
@@ -113,6 +116,7 @@ export class PantherStallAlertsStack extends Stack {
         MODEL_TABLE: props.tables.model.tableName,
         PLAYBACK_TABLE: props.tables.playback.tableName,
         WORKSHOP_TABLE: props.tables.workshop.tableName,
+        ...(typeof publicSiteUrl === "string" && publicSiteUrl ? { PUBLIC_SITE_URL: publicSiteUrl } : {}),
       },
     });
     // A crash in the alerter itself must still reach the ops webhook.

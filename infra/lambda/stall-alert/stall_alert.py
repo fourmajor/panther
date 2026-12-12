@@ -118,6 +118,94 @@ def failure_text(detail, region):
     return text + "\n" + console_link(str(detail.get("executionArn", "")), region)
 
 
+def editorial_failure(detail, region, table):
+    """Enrich an editorial workflow failure with game, session, stage, reason and recover command."""
+    execution_arn = str(detail.get("executionArn", ""))
+    job_id = execution_arn.rsplit(":", 1)[-1]
+    if not job_id:
+        return None
+    run = table.get_item(Key={"pk": "RUNS", "sk": job_id}).get("Item")
+    if not run:
+        return None
+    tasks = table.query(
+        KeyConditionExpression=Key("pk").eq("TASKS") & Key("sk").begins_with(job_id + ":")
+    ).get("Items", [])
+    failed = sorted(
+        (t for t in tasks if t.get("status") == "FAILED"),
+        key=lambda t: (int(t.get("completedAt") or 0), str(t.get("sk") or "")),
+    )
+    primary = failed[0] if failed else None
+    stage = (primary.get("stage") or str(primary.get("sk", "")).split(":", 1)[-1]) if primary else None
+    failure = (primary.get("failure") if isinstance(primary.get("failure"), dict) else {}) if primary else {}
+    code = str(failure.get("code") or "") or None
+    message = str(failure.get("message") or "")[:400]
+
+    game_id = str(run.get("gameId") or "")
+    session_id = str(run.get("sessionId") or "")
+    creation = run.get("creation") if isinstance(run.get("creation"), dict) else {}
+    title = str(creation.get("title") or "").strip()
+    if session_id:
+        where = f"{game_id} session {session_id}".strip()
+    elif title:
+        where = f"{game_id} {title}".strip()
+    else:
+        where = game_id or "unknown game"
+
+    short_job = job_id[:8]
+    status = str(detail.get("status") or "FAILED")
+    status_label = "ABORTED (stopped on purpose?)" if status == "ABORTED" else status
+    lines = [f"🚨 Panther editorial job {status_label} — {where} (job {short_job})"]
+    if stage:
+        if code == "deterministic":
+            stage_detail = "deterministic, not retried"
+        elif code == "attempts-exhausted":
+            attempts = int(primary.get("attempts") or 3)
+            stage_detail = f"{code}, after {attempts} attempts"
+        else:
+            stage_detail = code
+        lines.append(f"Stage: {stage} ({stage_detail})" if stage_detail else f"Stage: {stage}")
+    if message:
+        lines.append(f"Reason: {message}")
+    if status != "ABORTED":
+        target = str(run.get("target") or creation.get("target") or "both")
+        lines.append(f"Recover: panther editorial recover --job-id {job_id} --target {target}")
+    site_url = os.environ.get("PUBLIC_SITE_URL", "").rstrip("/")
+    if site_url and game_id and session_id:
+        lines.append(f"{site_url}/games/{game_id}/sessions/{session_id}")
+    lines.append(console_link(execution_arn, region))
+
+    details = {
+        "status": detail["status"],
+        "executionArn": execution_arn,
+        "jobId": short_job,
+        "gameId": game_id or None,
+        "sessionId": session_id or None,
+        "stage": stage,
+        "code": code,
+    }
+    return "\n".join(lines), details
+
+
+def failure_alert(detail, region, editorial_table=None):
+    """Build (text, details) for a workflow failure, enriching editorial runs when possible."""
+    base_details = {"status": detail["status"], "executionArn": detail["executionArn"]}
+    machine = str(detail.get("stateMachineArn", "")).rsplit(":", 1)[-1]
+    if machine.startswith(KINDS["editorial"][0]):
+        try:
+            table = editorial_table
+            if table is None:
+                table_name = os.environ.get(KINDS["editorial"][1])
+                if table_name:
+                    table = boto3.resource("dynamodb").Table(table_name)
+            if table is not None:
+                enriched = editorial_failure(detail, region, table)
+                if enriched is not None:
+                    return enriched
+        except Exception:  # noqa: BLE001 - enrichment must never block alert delivery
+            pass
+    return failure_text(detail, region), base_details
+
+
 def ops_message(check, severity, summary, account, details, status="down"):
     """Pre-formatted JSON that the org ops relay passes straight through."""
     return json.dumps({
@@ -312,10 +400,10 @@ def handler(event, context):
         detail = event["detail"]
         if detail.get("status") not in FAILURE_STATUSES:
             return {"ignored": detail.get("status")}
+        text, details = failure_alert(detail, region)
         # EventBridge can deliver twice; the execution ARN makes the alert once-only.
         alert = {"key": "fail#" + detail["executionArn"], "realert": 7 * 86400,
-                 "check": "panther-workflow-failed", "text": failure_text(detail, region),
-                 "details": {"status": detail["status"], "executionArn": detail["executionArn"]}}
+                 "check": "panther-workflow-failed", "text": text, "details": details}
         outcome = send_once(table, alert, now, context)
         if outcome == "failed":
             raise RuntimeError("failure alert reached no channel")
