@@ -31,7 +31,7 @@ test("one rule watches failed, timed-out and aborted Panther runs; one schedule 
   const pattern = rules.find(r => r.EventPattern)!.EventPattern;
   assert.deepEqual(pattern.detail.status, ["FAILED", "TIMED_OUT", "ABORTED"]);
   assert.equal(pattern.detail.stateMachineArn.length, 3);
-  assert.ok(rules.some(r => r.ScheduleExpression === "rate(15 minutes)"));
+  assert.ok(rules.some(r => r.ScheduleExpression === "rate(5 minutes)"));
 });
 
 test("alerts publish to the org ops topic, including crashes of the alerter itself", () => {

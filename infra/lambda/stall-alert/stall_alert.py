@@ -2,10 +2,12 @@
 
 Two triggers, one function, no CloudWatch alarms:
   * EventBridge "Step Functions Execution Status Change" with FAILED, TIMED_OUT or ABORTED.
-  * A schedule that checks, reading the same tables and executions the Panther API reads:
+  * A 5-minute schedule that checks, reading the same tables and executions the Panther API reads:
       - running executions with no new history event, or a total run time, past a per-workflow limit;
       - a worker with no heartbeat for 30 minutes while work waits for it;
-      - job records that show queued or running although their execution is no longer RUNNING.
+      - job records that show queued or running although their execution is no longer RUNNING;
+      - job records in a terminal failure status (FAILED, ABORTED, CANCELLED, CANCELED) within the
+        lookback window, catching runs whose execution ended SUCCEEDED or missed the event.
 Alerts go to a Discord webhook (SSM SecureString) and to the org ops topic, which relays to the
 ops webhook. Invoke with {"test": true} for a clearly labelled TEST alert on both.
 """
@@ -28,6 +30,10 @@ DEFAULT_LIMITS = {
     "PlaybackProcessingWorkflow": {"step": 3600, "total": 7200},
 }
 FAILURE_STATUSES = {"FAILED", "TIMED_OUT", "ABORTED"}
+STOPPED_STATUSES = {"ABORTED", "CANCELLED", "CANCELED"}
+RECORD_FAILURE_STATUSES = {"FAILED", *STOPPED_STATUSES}
+FAILED_LOOKBACK_DEFAULT = 3600  # seconds to look back for failed job records
+FAILED_SWEEP_CAP = 10  # max failed-record alerts per scheduled sweep
 # Record statuses the Panther UI shows as queued or running.
 ACTIVE = {"SUBMITTED", "QUEUED", "RUNNING", "PROCESSING", "IN_QUEUE", "IN_PROGRESS", "GENERATING",
           "COMPOSING"}
@@ -118,10 +124,14 @@ def failure_text(detail, region):
     return text + "\n" + console_link(str(detail.get("executionArn", "")), region)
 
 
+def status_label(status):
+    return f"{status} (stopped on purpose?)" if status in STOPPED_STATUSES else status
+
+
 def editorial_failure(detail, region, table):
     """Enrich an editorial workflow failure with game, session, stage, reason and recover command."""
     execution_arn = str(detail.get("executionArn", ""))
-    job_id = execution_arn.rsplit(":", 1)[-1]
+    job_id = str(detail.get("jobId") or execution_arn.rsplit(":", 1)[-1])
     if not job_id:
         return None
     run = table.get_item(Key={"pk": "RUNS", "sk": job_id}).get("Item")
@@ -137,6 +147,8 @@ def editorial_failure(detail, region, table):
     primary = failed[0] if failed else None
     stage = (primary.get("stage") or str(primary.get("sk", "")).split(":", 1)[-1]) if primary else None
     failure = (primary.get("failure") if isinstance(primary.get("failure"), dict) else {}) if primary else {}
+    if not failure and isinstance(run.get("failure"), dict):
+        failure = run["failure"]
     code = str(failure.get("code") or "") or None
     message = str(failure.get("message") or "")[:400]
 
@@ -153,8 +165,7 @@ def editorial_failure(detail, region, table):
 
     short_job = job_id[:8]
     status = str(detail.get("status") or "FAILED")
-    status_label = "ABORTED (stopped on purpose?)" if status == "ABORTED" else status
-    lines = [f"🚨 Panther editorial job {status_label} — {where} (job {short_job})"]
+    lines = [f"🚨 Panther editorial job {status_label(status)} — {where} (job {short_job})"]
     if stage:
         if code == "deterministic":
             stage_detail = "deterministic, not retried"
@@ -166,16 +177,17 @@ def editorial_failure(detail, region, table):
         lines.append(f"Stage: {stage} ({stage_detail})" if stage_detail else f"Stage: {stage}")
     if message:
         lines.append(f"Reason: {message}")
-    if status != "ABORTED":
+    if status not in STOPPED_STATUSES:
         target = str(run.get("target") or creation.get("target") or "both")
         lines.append(f"Recover: panther editorial recover --job-id {job_id} --target {target}")
     site_url = os.environ.get("PUBLIC_SITE_URL", "").rstrip("/")
     if site_url and game_id and session_id:
         lines.append(f"{site_url}/games/{game_id}/sessions/{session_id}")
-    lines.append(console_link(execution_arn, region))
+    if execution_arn:
+        lines.append(console_link(execution_arn, region))
 
     details = {
-        "status": detail["status"],
+        "status": status,
         "executionArn": execution_arn,
         "jobId": short_job,
         "gameId": game_id or None,
@@ -314,8 +326,108 @@ def execution_status(sfn, machines, kind, job_id):
         return "MISSING"
 
 
-def pipeline_alerts(now):
-    """Silent workers and orphaned records, as alert dicts."""
+def failed_records(kind, table, now, lookback):
+    """Terminal failed/stopped job records of a kind within the lookback window."""
+    out = []
+    scanned = 0
+    args = {
+        "KeyConditionExpression": Key("pk").eq(KINDS[kind][2]),
+        "ProjectionExpression": "sk, jobId, #s, completedAt, updatedAt, createdAt, failure",
+        "ExpressionAttributeNames": {"#s": "status"},
+    }
+    while scanned < 2000:
+        page = table.query(**args)
+        items = page.get("Items", [])
+        scanned += len(items)
+        for item in items:
+            status = item.get("status")
+            if status not in RECORD_FAILURE_STATUSES:
+                continue
+            ts = int(item.get("completedAt") or item.get("updatedAt") or item.get("createdAt") or 0)
+            if ts <= 0 or now - ts > lookback:
+                continue
+            out.append({
+                "kind": kind,
+                "jobId": str(item.get("jobId") or item["sk"]),
+                "status": status,
+                "failedAt": ts,
+                "failure": item.get("failure"),
+            })
+        if not page.get("LastEvaluatedKey"):
+            break
+        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    return out
+
+
+def record_failure_alert(rec, state_machine_arn, execution_arn, region, table=None):
+    """Build (text, details) for a failed job record."""
+    kind, job_id, status = rec["kind"], rec["jobId"], rec["status"]
+    if kind == "editorial" and table is not None:
+        detail = {
+            "status": status,
+            "executionArn": execution_arn,
+            "stateMachineArn": state_machine_arn,
+            "jobId": job_id,
+        }
+        try:
+            enriched = editorial_failure(detail, region, table)
+            if enriched is not None:
+                return enriched
+        except Exception:  # noqa: BLE001 - enrichment must never block alert delivery
+            pass
+    short_job = job_id[:8]
+    lines = [f"🚨 Panther {kind} job {status_label(status)} (job {short_job})"]
+    failure = rec.get("failure") if isinstance(rec.get("failure"), dict) else {}
+    message = str(failure.get("message") or "")[:400]
+    if message:
+        lines.append(f"Reason: {message}")
+    if execution_arn:
+        lines.append(console_link(execution_arn, region))
+    details = {
+        "kind": kind,
+        "status": status,
+        "jobId": short_job,
+        "executionArn": execution_arn or None,
+        "code": str(failure.get("code") or "") or None,
+    }
+    return "\n".join(lines), details
+
+
+def failed_record_alerts(tables, machines, state_table, now, region, lookback=None, limit=FAILED_SWEEP_CAP):
+    """Alert dicts for recent terminal failed/stopped job records not already alerted by execution."""
+    if lookback is None:
+        lookback = int(os.environ.get("FAILED_LOOKBACK_SECONDS", str(FAILED_LOOKBACK_DEFAULT)))
+    candidates = []
+    for kind in KINDS:
+        table = tables.get(kind)
+        if table is not None:
+            candidates += failed_records(kind, table, now, lookback)
+    candidates.sort(key=lambda r: r["failedAt"], reverse=True)
+    alerts = []
+    for rec in candidates:
+        if len(alerts) >= limit:
+            break
+        state_machine_arn = machines.get(rec["kind"], "")
+        execution_arn = (
+            state_machine_arn.replace(":stateMachine:", ":execution:") + ":" + rec["jobId"]
+            if state_machine_arn else ""
+        )
+        if execution_arn and state_table is not None:
+            if state_table.get_item(Key={"pk": "fail#" + execution_arn}, ConsistentRead=True).get("Item"):
+                continue
+        text, details = record_failure_alert(rec, state_machine_arn, execution_arn, region, tables.get(rec["kind"]))
+        alerts.append({
+            "key": f"recfail#{rec['kind']}#{rec['jobId']}#{rec['status']}",
+            "realert": 7 * 86400,
+            "check": "panther-job-failed",
+            "text": text,
+            "details": details,
+        })
+    return alerts
+
+
+def pipeline_alerts(now, region=None, state_table=None):
+    """Silent workers, orphaned records and recent failed job records, as alert dicts."""
     sfn = boto3.client("stepfunctions")
     db = boto3.resource("dynamodb")
     machines = {}
@@ -324,9 +436,10 @@ def pipeline_alerts(now):
             for kind, (prefix, _, _) in KINDS.items():
                 if m["name"].startswith(prefix):
                     machines[kind] = m["stateMachineArn"]
-    records, exec_status, waiting = [], {}, []
+    tables, records, exec_status, waiting = {}, [], {}, []
     for kind, (_, env, _) in KINDS.items():
         table = db.Table(os.environ[env])
+        tables[kind] = table
         found = active_records(kind, table)
         records += found
         for r in found:
@@ -362,6 +475,7 @@ def pipeline_alerts(now):
             "text": (f"Panther {kind} records look stuck: {len(jobs)} show queued or running but their "
                      f"workflow run is no longer running ({shown})."),
             "details": {"kind": kind, "count": len(jobs), "jobIds": [j[:8] for j in jobs[:20]]}})
+    alerts += failed_record_alerts(tables, machines, state_table, now, region or os.environ["AWS_REGION"])
     return alerts
 
 
@@ -416,7 +530,7 @@ def handler(event, context):
             "check": "panther-workflow-stalled", "text": stuck_text(f, region),
             "details": {"kind": f["kind"], "executionArn": f["arn"], "state": f["state"],
                         "seconds": int(f["seconds"])}})
-    alerts += pipeline_alerts(now)
+    alerts += pipeline_alerts(now, region=region, state_table=table)
     sent = sum(send_once(table, a, now, context) == "sent" for a in alerts)
     print(json.dumps({"flagged": len(alerts), "alerts_sent": sent}))
     return {"flagged": len(alerts), "sent": sent}

@@ -165,3 +165,73 @@ def test_editorial_failure_falls_back_to_plain_text_on_lookup_error(stall):
     text, details = stall.failure_alert(detail, "us-west-2", editorial_table=BrokenTable())
     assert text == stall.failure_text(detail, "us-west-2")
     assert details == {"status": "FAILED", "executionArn": detail["executionArn"]}
+
+
+def test_failed_record_sweep_alerts_once_dedupes_and_labels_stopped(stall, monkeypatch):
+    now = 100 * HOUR
+    sm_arn = "arn:aws:states:us-west-2:111111111111:stateMachine:EditorialProcessingWorkflowAB12CD34-xyz"
+    exec_prefix = sm_arn.replace(":stateMachine:", ":execution:") + ":"
+    job_failed = "11111111222222223333333344444444"
+    job_old = "55555555666666667777777788888888"
+    job_already = "99999999aaaaaaaabbbbbbbbcccccccc"
+    job_cancelled = "ddddddddeeeeeeeeffffffff00000000"
+
+    runs = {
+        job_failed: {"pk": "RUNS", "sk": job_failed, "jobId": job_failed, "status": "FAILED",
+                     "completedAt": now - 600, "gameId": "example-game", "sessionId": "session-11"},
+        job_old: {"pk": "RUNS", "sk": job_old, "jobId": job_old, "status": "FAILED",
+                  "completedAt": now - 7200, "gameId": "example-game", "sessionId": "session-09"},
+        job_already: {"pk": "RUNS", "sk": job_already, "jobId": job_already, "status": "FAILED",
+                      "completedAt": now - 300, "gameId": "example-game", "sessionId": "session-10"},
+        job_cancelled: {"pk": "RUNS", "sk": job_cancelled, "jobId": job_cancelled, "status": "CANCELLED",
+                        "completedAt": now - 120, "gameId": "example-game", "sessionId": "session-12"},
+    }
+    tasks = {
+        job_failed: [{"pk": "TASKS", "sk": f"{job_failed}:video-preflight", "stage": "video-preflight",
+                      "status": "FAILED", "failure": {"code": "deterministic", "message": "Missing audio."}}],
+    }
+
+    class FakeEditorialTable:
+        def get_item(self, Key):
+            return {"Item": runs.get(Key["sk"])}
+
+        def query(self, **kwargs):
+            if "ProjectionExpression" in kwargs:
+                return {"Items": list(runs.values())}
+            job_id = kwargs["KeyConditionExpression"]._values[1]._values[1].rstrip(":")
+            return {"Items": tasks.get(job_id, [])}
+
+    class FakeStateTable:
+        def __init__(self, initial=None):
+            self.items = dict(initial or {})
+
+        def get_item(self, Key, **_):
+            item = self.items.get(Key["pk"])
+            return {"Item": item} if item else {}
+
+        def put_item(self, Item):
+            self.items[Item["pk"]] = Item
+
+        def delete_item(self, Key):
+            self.items.pop(Key["pk"], None)
+
+    state = FakeStateTable({f"fail#{exec_prefix}{job_already}": {"pk": f"fail#{exec_prefix}{job_already}", "alertedAt": now - 60}})
+    delivered_alerts = []
+    monkeypatch.setattr(stall, "deliver", lambda text, check, sev, details, ctx: delivered_alerts.append((check, text, details)) or {"discord": "sent"})
+
+    alerts = stall.failed_record_alerts({"editorial": FakeEditorialTable()}, {"editorial": sm_arn}, state, now, "us-west-2", lookback=3600)
+    assert {a["key"] for a in alerts} == {
+        f"recfail#editorial#{job_failed}#FAILED",
+        f"recfail#editorial#{job_cancelled}#CANCELLED",
+    }
+    outcomes = [stall.send_once(state, a, now, None) for a in alerts]
+    assert outcomes == ["sent", "sent"]
+    assert [stall.send_once(state, a, now + 60, None) for a in alerts] == ["duplicate", "duplicate"]
+    assert len(delivered_alerts) == 2
+
+    by_status = {d["status"]: (check, text) for check, text, d in delivered_alerts}
+    assert by_status["FAILED"][0] == "panther-job-failed"
+    assert "Stage: video-preflight (deterministic, not retried)" in by_status["FAILED"][1]
+    assert f"panther editorial recover --job-id {job_failed} --target both" in by_status["FAILED"][1]
+    assert "CANCELLED (stopped on purpose?)" in by_status["CANCELLED"][1]
+    assert "Recover:" not in by_status["CANCELLED"][1]
