@@ -1,0 +1,28 @@
+<!doctype html><html><head><meta charset="utf-8"><title>styleboard</title>
+<style>
+html,body{margin:0;background:#000;overflow:hidden;width:1920px;height:1080px}
+#c{position:absolute;left:0;top:0;width:1920px;height:1080px;display:block}
+.o{position:absolute;left:0;width:1920px;text-align:center;color:var(--pv-color-text,#e9e2d2);pointer-events:none;-webkit-font-smoothing:antialiased}
+#slug{top:172px;left:var(--pv-margin,120px);width:auto;text-align:left;font-weight:500;font-size:17px;line-height:1;font-family:var(--pv-font-slug,sans-serif);letter-spacing:.42em;text-transform:uppercase;color:var(--pv-color-text,#e9e2d2);padding-bottom:12px;border-bottom:1px solid var(--pv-color-accent,#c9995a);text-shadow:0 1px 8px rgba(0,0,0,.85)}
+#title{top:var(--pv-title-top,360px)}
+#title .t{font-weight:400;font-size:96px;line-height:1.05;font-family:var(--pv-font-title,serif);letter-spacing:.18em;margin-left:.18em;color:var(--pv-color-text,#e9e2d2);text-shadow:0 2px 28px rgba(0,0,0,.9)}
+#title .r{width:380px;height:1px;margin:28px auto 22px;background:linear-gradient(90deg,transparent,var(--pv-color-accent,#c9995a),transparent)}
+#title .s{font-weight:500;font-size:18px;line-height:1;font-family:var(--pv-font-slug,sans-serif);letter-spacing:.45em;text-transform:uppercase;color:var(--pv-color-text,#e9e2d2);margin-left:.45em;text-shadow:0 1px 12px rgba(0,0,0,.9)}
+#spk{bottom:calc(var(--pv-caption-bottom,44px) + 42px + var(--pv-line-gap,14px));font-weight:500;font-size:17px;line-height:1;font-family:var(--pv-font-slug,sans-serif);letter-spacing:.5em;text-transform:uppercase;color:var(--pv-color-accent,#c9995a)}
+#cap{bottom:var(--pv-caption-bottom,44px);padding:0 var(--pv-margin,120px);box-sizing:border-box;font-style:italic;font-weight:400;font-size:35px;line-height:1.15;font-family:var(--pv-font-caption,serif);color:var(--pv-color-caption,#ece6d8);letter-spacing:.01em}
+#swatches{position:absolute;top:24px;left:var(--pv-margin,120px);right:var(--pv-margin,120px);display:flex;gap:12px;justify-content:center;align-items:stretch;pointer-events:none}
+.sw{flex:1 1 0;max-width:170px;background:rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.18);padding:6px 8px;text-align:left;font-family:var(--pv-font-slug,sans-serif)}
+.sw-chip{height:28px;border:1px solid rgba(255,255,255,.22);margin-bottom:6px}
+.sw-name{font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--pv-color-text,#e9e2d2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sw-hex{font-size:11px;letter-spacing:.08em;opacity:.8;color:var(--pv-color-text,#e9e2d2)}
+</style>
+<script type="importmap">{"imports":{"three":"../node_modules/three/build/three.module.js","three/addons/":"../node_modules/three/examples/jsm/"}}</script>
+</head><body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<div id="swatches"></div>
+<div id="slug" class="o"></div>
+<div id="title" class="o"><div class="t" id="ttl"></div><div class="r"></div><div class="s" id="sub"></div></div>
+<div id="spk" class="o">NARRATOR</div>
+<div id="cap" class="o">“A sample caption line demonstrating spacing, contrast, and legibility.”</div>
+<script type="module" src="./styleboard.js"></script>
+</body></html>

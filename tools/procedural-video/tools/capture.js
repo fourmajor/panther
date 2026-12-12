@@ -8,13 +8,22 @@ const SES = session();
 const root = path.join(__dirname, '..'), FF = fs.existsSync('/opt/homebrew/bin/ffmpeg') ? '/opt/homebrew/bin/ffmpeg' : 'ffmpeg';
 const args = process.argv.slice(2), arg = n => { const i = args.indexOf(n); return i < 0 ? null : (args[i + 1] ?? true); };
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.mjs': 'text/javascript' };
-const server = http.createServer((req, res) => { const p = path.normalize(path.join(root, decodeURIComponent(req.url.split('?')[0]))); if (!p.startsWith(root) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) { res.writeHead(404); return res.end(); } res.writeHead(200, { 'Content-Type': MIME[path.extname(p)] || 'application/octet-stream', 'Cache-Control': 'no-store' }); fs.createReadStream(p).pipe(res); });
+const server = http.createServer((req, res) => {
+  const raw = decodeURIComponent(req.url.split('?')[0]);
+  let base = root, rel = raw;
+  if (raw.startsWith('/__session/')) { base = SES.dir; rel = raw.slice('/__session/'.length); }
+  const p = path.normalize(path.join(base, rel));
+  if (!p.startsWith(base) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) { res.writeHead(404); return res.end(); }
+  res.writeHead(200, { 'Content-Type': MIME[path.extname(p)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+  fs.createReadStream(p).pipe(res);
+});
 (async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r)); const port = server.address().port;
   const browser = await puppeteer.launch({ headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--hide-scrollbars', '--force-device-scale-factor=1', '--window-size=1920,1080', '--disable-background-timer-throttling', '--force-color-profile=srgb'] });
   const page = await browser.newPage(); await page.setViewport({ width: 1920, height: 1080, deviceScaleFactor: 1 });
   const errs = []; page.on('console', m => { const t = m.text(); if (m.type() === 'error' || /THREE|WebGL|shader|^\[build\]/i.test(t)) { if (errs.length < 30) console.log('[page]', t.slice(0, 600)); errs.push(t); } }); page.on('pageerror', e => { console.log('[pageerror]', e.message, (e.stack || '').split('\n').slice(0, 4).join(' | ')); process.exit(1); });
-  await page.goto(`http://127.0.0.1:${port}/scene/index.html?session=${encodeURIComponent(SES.rel)}${arg('--closeups') ? '&mode=closeups' : ''}`, { waitUntil: 'load' });
+  const sessionParam = SES.dir.startsWith(root + path.sep) ? SES.rel : '__session';
+  await page.goto(`http://127.0.0.1:${port}/scene/index.html?session=${encodeURIComponent(sessionParam)}${arg('--closeups') ? '&mode=closeups' : ''}`, { waitUntil: 'load' });
   await page.waitForFunction('window.READY===true', { timeout: 300000 });
   const info = await page.evaluate(() => ({ dur: window.DURATION, frames: window.FRAMES, fps: window.TIMING.fps, output: window.TIMING.output, gl: (() => { const g = document.createElement('canvas').getContext('webgl2'); const e = g.getExtension('WEBGL_debug_renderer_info'); return e ? g.getParameter(e.UNMASKED_RENDERER_WEBGL) : 'n/a'; })() }));
   console.log(`ready: ${info.dur.toFixed(2)}s, ${info.frames} frames, GL: ${info.gl}`);
@@ -37,7 +46,9 @@ const server = http.createServer((req, res) => { const p = path.normalize(path.j
     if (!keep) fs.rmSync(dir, { recursive: true, force: true });
     console.log(`stills ${ts.join(', ')} -> out/contact-${tag}.png (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
   } else {
-    const out = path.join(root, 'out', arg('--out') || info.output), mixf = path.join(root, 'out', 'mix.wav'), hasA = fs.existsSync(mixf);
+    const outArg = arg('--out');
+    const out = outArg ? (path.isAbsolute(outArg) ? outArg : path.join(root, 'out', outArg)) : path.join(root, 'out', info.output), mixf = path.join(root, 'out', 'mix.wav'), hasA = fs.existsSync(mixf);
+    fs.mkdirSync(path.dirname(out), { recursive: true });
     const from = +(arg('--from') || 0), to = Math.min(info.frames, +(arg('--to') || info.frames));
     const fa = ['-y', '-v', 'error', '-f', 'image2pipe', '-c:v', 'mjpeg', '-framerate', String(info.fps), '-i', 'pipe:0'];
     if (hasA) fa.push('-i', mixf);

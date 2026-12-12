@@ -34,7 +34,10 @@ Env knobs: `DUCK_DB`, `TARGET_LUFS`, `CEILING_DBTP` (mix); `TTS_MODEL`, `STT_MOD
 
 ```
 scene/index.html     page: WebGL canvas + DOM typography (title card, slugs, word-synced captions, end card)
-scene/main.js        window.renderFrame(t); loads out/timing.json and <session>/scene/index.js; transitions;
+scene/style.js       loads <session>/style.json (or ?style=<path>), exposes window.STYLE, sets CSS custom properties
+scene/styleboard.html generic styleboard page (3D kit test scene, lighting/fog/grade, title/caption/swatches from tokens)
+scene/styleboard.js  three.js styleboard renderer driven strictly by a style tokens JSON file
+scene/main.js        window.renderFrame(t); loads out/timing.json, style.json and <session>/scene/index.js; transitions;
                      window.renderCloseup(name, variant, t) for a session's close-up studio (mode=closeups)
 scene/post.js        HDR pipeline: MSAA + depth -> raymarched volumetric fog / light shafts -> bokeh DoF -> bloom
                      -> ACES, grade, fringe, vignette, grain, letterbox, fades and flashes
@@ -60,8 +63,10 @@ scene/lipsync.js     lip-sync driver: word timings + loudness envelope -> jaw / 
 scene/util.js        seeded PRNG, noise, easing, stepped time
 tools/envelope.js    per-clip loudness envelopes for lip sync -> out/envelopes.json (part of `npm run render`)
 tools/sheet.js       contact sheets for review loops
+tools/styleboard.js  renders style/directions/{a,b,c}.json locally via scene/styleboard.html -> out/style/directions.png
 tools/session.js     resolves SESSION / --session
 tools/usage-guard.sh generic usage guard (see below)
+prompts/*.md         staged agent prompt templates (plan, shot, check, review)
 ```
 
 Review close-ups (faces, hands, skeletons) render through the same post pipeline as the film:
@@ -96,12 +101,21 @@ Create `sessions/<name>/` with:
 2. **`lines.json`** — `[{id, speaker, voice_hint, text, source, start, target_duration, shot, audio}]`. `text` is
    canonical: captions always show it, whatever the recogniser heard.
 3. **`voices.json`** — `{ "<speaker>": {"voice": "<TTS preset>", "instructions": "<delivery>"}, "_default": {...} }`.
-4. **`scene/index.js`** — `export function buildSets(renderer)` returning
+4. **`style.json`** (optional for legacy sessions; required in the staged agent workflow) — shared style tokens:
+   - `id`, `name`
+   - `colors`: `#rrggbb` map containing at least `background`, `key`, `fill`, `rim`, `fog`, `accent`, `text`, `caption`
+   - `fonts`: `{title, caption, slug}` using locally available / CSS generic font families only (no web fonts)
+   - `spacing`: `{margin, captionBottom, titleTop, lineGap}` (px)
+   - `timings`: `{cutMin, dissolve, dip, captionFade, titleHold}` (seconds)
+   - `grade`: `{exposure, bloom, fogDensity, grain, vignette}` (numbers)
+
+   `scene/style.js` loads `<session>/style.json`, exposes `window.STYLE`, and sets CSS custom properties used by `scene/index.html`. `scene/main.js` passes it to every shot as `ctx.style` and applies `timings.dissolve`, `timings.dip`, and `timings.captionFade` when present (preserving previous defaults when absent). Before scene building, three candidate token files in `<session>/style/directions/{a,b,c}.json` can be previewed locally with `SESSION=sessions/<name> node tools/styleboard.js`, producing `out/style/direction-{a,b,c}.png` and a side-by-side `out/style/directions.png` with zero network or image-model calls.
+5. **`scene/index.js`** — `export function buildSets(renderer, style)` returning
    `{ <set>: { scene, shots: { <shotName>(localT, duration, ctx) } } }`. Each shot function poses the scene for that
    instant and returns `{scene, camera, parts, focus, aperture, exposure, bloom, fog, flash, ...}`. `ctx` gives
-   `T`, `start`, `end`, `beat(name)`, `line(id)`, `lineEnd(id)` in absolute seconds. Build sets from `scene/kit.js`,
-   `scene/textures.js`, `scene/figures.js`.
-5. **`score.js`** (optional) — `module.exports = api => { ... }` using the engine's instruments (`strings`, `brass`,
+   `T`, `start`, `end`, `style`, `beat(name)`, `line(id)`, `lineEnd(id)`, `speech(speaker)`. Build sets from
+   `scene/kit.js`, `scene/textures.js`, `scene/figures.js`, using `ctx.style` tokens rather than hardcoded colours or fonts.
+6. **`score.js`** (optional) — `module.exports = api => { ... }` using the engine's instruments (`strings`, `brass`,
    `wind`, `choir`, `timp`, `bell`, `pluck`, `celesta`, `wash`, `bdrum`) and helpers (`P`, `seq`, `chord`, `hit`),
    with `api.S` (shots), `api.Bt` (beats) and `api.Ln` (lines) for cue times. Without it a plain fallback bed is used.
 
@@ -120,14 +134,39 @@ markdown table and kills the run at the limit, or exits when the run finishes. P
 start above 50 %, stop at 55 %".
 
 Session building and iteration run unattended through `tools/agent.py`: the official Antigravity CLI
-(`agy -p`, headless) on Gemini 4 Neon (`gemini-4-neon-medium` by default; `AGENT_MODEL` picks another Neon
-level) under the owner's own Antigravity plan quota. Only Neon models are accepted, API keys and AWS
-credentials are stripped from the agent's environment, and a run waits when quota is low. Claude, Codex and
-paid model APIs are not used. The Kiwi worker that drives it is in `ops/procedural-video-worker/`. Keep briefs,
-which are game-specific, with the session (`<session>/brief.md`) rather than in the repo.
+(`agy -p`, headless) on Gemini 4 Neon (`gemini-4-neon-medium` by default via `AGENT_MODEL`, and
+`gemini-4-neon-xhigh` for the final review via `AGENT_REVIEW_MODEL`) under the owner's own Antigravity plan quota.
+Only Neon models are accepted, API keys and AWS credentials are stripped from the agent's environment, and the
+sign-in and quota floor preflight runs immediately before every `agy` call. Claude, Codex and paid model APIs are
+not used. The Kiwi worker that drives it is in `ops/procedural-video-worker/`. Keep briefs, which are game-specific,
+with the session (`<session>/brief.md`) rather than in the repo.
+
+### Staged agent workflow
+
+Each job tracks its progress atomically in `<session>/out/state.json`:
+
+1. **`plan`** (`agy`, `AGENT_MODEL`): reads `brief.md` and writes `timeline.json`, `lines.json`, `voices.json`, and
+   three style direction files `style/directions/{a,b,c}.json` (no scene code yet).
+2. **`directions`** (local code only, no `agy`): runs `node tools/styleboard.js` to render
+   `out/style/direction-{a,b,c}.png` and `out/style/directions.png`, writes `out/approval-request.json` and
+   `out/approval.md`, and pauses at `awaiting-approval`.
+3. **Approval gate**: an approval binds one exact `timeline.json` SHA-256 revision and chosen direction (`a|b|c`),
+   copying that direction to `<session>/style.json` and writing `out/approval.json`; `--changes` writes `out/review.md`
+   and resumes the `plan` thread. Every later stage re-checks the revision and returns to `awaiting-approval` on drift.
+4. **`shots`** (one `agy` conversation per shot): builds the next unpassed shot using `ctx.style` tokens, renders
+   only that shot (`capture.js --from/--to --out check/<shot>.mp4`), extracts timestamped stills into
+   `out/check/<shot>/pass-<n>/`, runs the style-token linter (`lint_tokens`), and runs a fresh visual self-check
+   `agy` call writing `verdict.json`. Up to 3 fix passes (`MAX_FIX_PASSES = 3`) resume that shot's conversation;
+   failing after the 3rd fix pass flags the shot and fails the job (flagged shots are never rendered or shipped).
+5. **`render`**: runs plain-code `npm run render`.
+6. **`review`** (`agy`, `AGENT_REVIEW_MODEL`, default `gemini-4-neon-xhigh`, fresh conversation): extracts timestamped
+   stills of the final MP4 every 2 s and at every shot boundary into `out/review/stills/` and writes
+   `out/review/findings.json` plus `out/review/findings.md`, then marks the job `done`.
 
 ```
-python3 tools/agent.py run --session sessions/<name> [--resume]   # one build (or iterate) pass
+python3 tools/agent.py run --session sessions/<name>                                      # run until awaiting-approval or done
+python3 tools/agent.py approve --session sessions/<name> --direction a --revision <sha>   # approve direction for exact timeline
+python3 tools/agent.py approve --session sessions/<name> --changes "notes"                # send back to plan
 ```
 
 Run capture, encode and agent loops on Kiwi, under a memory cap that leaves room for household
