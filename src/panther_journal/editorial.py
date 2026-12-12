@@ -28,6 +28,8 @@ from panther_journal.editorial_contract import (
 PROMPT_LIMIT = 1_000_000
 # A long correction is sliced even when the bytes fit, so a late utterance is actually reviewed.
 CORRECTION_WINDOW = 80
+CORRECTED_TRANSCRIPT_WINDOW = 600
+WINDOW_BUDGET_FRACTION = 0.75
 # Capitalized ordinary words that are not catalog names. "talent" and "Remix" are the known collisions.
 NAME_STOPLIST = frozenset(
     {
@@ -259,6 +261,49 @@ def stage_prompt_limit(stage):
     return min(PROMPT_LIMIT, BYTE_LIMITS[_backend(stage)])
 
 
+def window_budget(stage):
+    return int(stage_prompt_limit(stage) * WINDOW_BUDGET_FRACTION)
+
+
+def _truncate_strings(value, limit=500):
+    if isinstance(value, str):
+        return value[:limit]
+    if isinstance(value, list):
+        return [_truncate_strings(item, limit) for item in value]
+    if isinstance(value, dict):
+        return {key: _truncate_strings(item, limit) for key, item in value.items()}
+    return value
+
+
+def _compact_revision_feedback(feedback):
+    if not isinstance(feedback, dict):
+        return {"compacted": True}
+    compacted = {"compacted": True}
+    if "instruction" in feedback:
+        compacted["instruction"] = _truncate_strings(feedback["instruction"], 500)
+    if "validationError" in feedback:
+        compacted["validationError"] = _truncate_strings(feedback["validationError"], 500)
+    review = feedback.get("review")
+    if isinstance(review, dict):
+        compact_review = {}
+        for key in ("passed", "title"):
+            if key in review:
+                compact_review[key] = _truncate_strings(review[key], 500)
+        for key in ("uncertainties", "decisions", "edits"):
+            if isinstance(review.get(key), list):
+                compact_review[key] = _truncate_strings(review[key][:20], 500)
+        compacted["review"] = compact_review
+    return compacted
+
+
+def _prepare_agent_prompt(stage, inputs):
+    """Build the exact budgeted inputs, notes, schema contract, and prompt agent() sends."""
+    budgeted, notes = plan_prompt_budget(stage, inputs)
+    contract = stage_schema(stage, budgeted)
+    prompt = _render_prompt(stage, budgeted, schema_text=json.dumps(contract))
+    return budgeted, notes, contract, prompt
+
+
 def _job_id(folder):
     for part in Path(folder).parts:
         if re.fullmatch(r"[a-f0-9]{64}", part):
@@ -272,16 +317,21 @@ def agent(folder, stage, inputs, heartbeat):
 
     backend = _backend(stage)
     effort = _reasoning_effort(stage)
-    budgeted, notes = plan_prompt_budget(stage, inputs)
-    schema = folder / "schema.json"
-    contract = stage_schema(stage, budgeted)
-    write_json(schema, contract)
-    result = folder / "agent-result.json"
-    prompt = _render_prompt(stage, budgeted, schema_text=json.dumps(contract))
+    budgeted, notes, contract, prompt = _prepare_agent_prompt(stage, inputs)
     size = len(prompt.encode())
     limit = stage_prompt_limit(stage)
+    if size > limit and isinstance(inputs, dict) and inputs.get("revisionFeedback"):
+        compacted_inputs = {
+            **inputs,
+            "revisionFeedback": _compact_revision_feedback(inputs["revisionFeedback"]),
+        }
+        budgeted, notes, contract, prompt = _prepare_agent_prompt(stage, compacted_inputs)
+        size = len(prompt.encode())
     if size > limit:
         raise DeterministicFailure(limit_message(stage, budgeted, size))
+    schema = folder / "schema.json"
+    write_json(schema, contract)
+    result = folder / "agent-result.json"
     invocation = {
         "backend": backend,
         "requestedModel": inference.MODEL,
@@ -1391,8 +1441,7 @@ def render_prompt_size(stage, inputs):
 
 
 def _stage_prompt(stage, inputs):
-    budgeted, _notes = plan_prompt_budget(stage, inputs)
-    return _render_prompt(stage, budgeted)
+    return _prepare_agent_prompt(stage, inputs)[3]
 
 
 def _stable_evidence(projected):
@@ -1621,8 +1670,8 @@ def _candidate_keeps_speech(raw, candidate):
 
 
 def ensure_prompt_budget(stage, inputs):
-    budgeted, _notes = plan_prompt_budget(stage, inputs)
-    size = _prompt_bytes(stage, budgeted)
+    budgeted, _notes, _contract, prompt = _prepare_agent_prompt(stage, inputs)
+    size = len(prompt.encode())
     if size > stage_prompt_limit(stage):
         raise DeterministicFailure(limit_message(stage, budgeted, size))
     return size
@@ -1694,12 +1743,15 @@ def _fitting_end(stage, inputs, start):
     total = len(inputs["raw"]["segments"])
     if stage == "correction":
         total = min(total, start + CORRECTION_WINDOW)
+    elif stage == "corrected-transcript":
+        total = min(total, start + CORRECTED_TRANSCRIPT_WINDOW)
+    budget = window_budget(stage)
 
     def fits(end, excerpt=None):
         window = _window_inputs(inputs, start, end)
         if excerpt is not None:
             window = _excerpt_context(window, excerpt)
-        return render_prompt_size(stage, window) <= stage_prompt_limit(stage), window
+        return render_prompt_size(stage, window) <= budget, window
 
     best = None
     low, high = start + 1, total
@@ -1759,8 +1811,15 @@ def paginated_review(folder, stage, inputs, heartbeat):
         inputs = _attach_catalog_repairs(copy.deepcopy(inputs))
     segments = (inputs.get("raw") or {}).get("segments")
     count = len(segments) if isinstance(segments, list) else 0
-    covers_every_line = stage != "correction" or count <= CORRECTION_WINDOW
-    if render_prompt_size(stage, inputs) <= stage_prompt_limit(stage) and covers_every_line:
+    max_window = (
+        CORRECTION_WINDOW
+        if stage == "correction"
+        else CORRECTED_TRANSCRIPT_WINDOW
+        if stage == "corrected-transcript"
+        else None
+    )
+    covers_every_line = max_window is None or count <= max_window
+    if covers_every_line and render_prompt_size(stage, inputs) <= window_budget(stage):
         return autonomous_stage(folder, stage, inputs, heartbeat)
     if not isinstance(segments, list) or not segments:
         raise DeterministicFailure(f"{stage} has no transcript utterances to review.")
@@ -1846,7 +1905,7 @@ def paginated_review(folder, stage, inputs, heartbeat):
     passed = all(report.get("passed") for report in reports)
     note = (
         f"Reviewed all {total} utterances in {len(reports)} windows so each prompt stayed "
-        f"within {PROMPT_LIMIT} bytes. No utterance was omitted."
+        f"within {stage_prompt_limit(stage)} bytes. No utterance was omitted."
     )
     merged = {
         "passed": passed,
