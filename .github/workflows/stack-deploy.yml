@@ -21,6 +21,7 @@ on:
           - PantherGitHubDeploy
           - PantherMediaExplorer
           - PantherWatchdog
+          - PantherStallAlerts
           - PantherDomain
           - PantherCostAnomalies
         default: PantherGitHubDeploy

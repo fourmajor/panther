@@ -19,6 +19,7 @@ ALLOWED = {
     "PantherWatchdog",
     "PantherDomain",
     "PantherCostAnomalies",
+    "PantherStallAlerts",
 }
 
 

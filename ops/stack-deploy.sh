@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-allowed=(PantherGitHubDeploy PantherMediaExplorer PantherWatchdog PantherDomain PantherCostAnomalies)
+allowed=(PantherGitHubDeploy PantherMediaExplorer PantherWatchdog PantherDomain PantherCostAnomalies PantherStallAlerts)
 stack="${1:-}"
 if [[ -z "$stack" ]]; then
   echo "Usage: ops/stack-deploy.sh STACK" >&2
