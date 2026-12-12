@@ -3,7 +3,7 @@
 //   SESSION=sessions/<name> node tools/capture.js                 full render -> out/<timeline.output> (muxes out/mix.wav)
 //   SESSION=sessions/<name> node tools/capture.js --stills 3,10.5 stills -> contact sheet out/contact-<tag>.png
 const http = require('http'), fs = require('fs'), path = require('path'), cp = require('child_process');
-const puppeteer = require('puppeteer'), { session } = require('./session');
+const { launchPage } = require('./browser'), { session } = require('./session');
 const SES = session();
 const root = path.join(__dirname, '..'), FF = fs.existsSync('/opt/homebrew/bin/ffmpeg') ? '/opt/homebrew/bin/ffmpeg' : 'ffmpeg';
 const args = process.argv.slice(2), arg = n => { const i = args.indexOf(n); return i < 0 ? null : (args[i + 1] ?? true); };
@@ -19,8 +19,8 @@ const server = http.createServer((req, res) => {
 });
 (async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r)); const port = server.address().port;
-  const browser = await puppeteer.launch({ headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-webgl', '--hide-scrollbars', '--force-device-scale-factor=1', '--window-size=1920,1080', '--disable-background-timer-throttling', '--force-color-profile=srgb'] });
-  const page = await browser.newPage(); await page.setViewport({ width: 1920, height: 1080, deviceScaleFactor: 1 });
+  const { browser, page, allowOrigin } = await launchPage();
+  allowOrigin(`http://127.0.0.1:${port}`);
   const errs = []; page.on('console', m => { const t = m.text(); if (m.type() === 'error' || /THREE|WebGL|shader|^\[build\]/i.test(t)) { if (errs.length < 30) console.log('[page]', t.slice(0, 600)); errs.push(t); } }); page.on('pageerror', e => { console.log('[pageerror]', e.message, (e.stack || '').split('\n').slice(0, 4).join(' | ')); process.exit(1); });
   const sessionParam = SES.dir.startsWith(root + path.sep) ? SES.rel : '__session';
   await page.goto(`http://127.0.0.1:${port}/scene/index.html?session=${encodeURIComponent(sessionParam)}${arg('--closeups') ? '&mode=closeups' : ''}`, { waitUntil: 'load' });

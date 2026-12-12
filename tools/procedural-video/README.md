@@ -61,6 +61,7 @@ scene/figures.js     figure builder from a recipe: jointed body, 2-bone IK, wris
                      boots, hats with plumes, shields, scabbards, pendants, fetishes, earrings), cloaks, props
 scene/lipsync.js     lip-sync driver: word timings + loudness envelope -> jaw / wide / round / emphasis per speaker
 scene/util.js        seeded PRNG, noise, easing, stepped time
+tools/browser.js     shared sandboxed Puppeteer launcher; blocks all requests except file:, data:, blob:, and the local server
 tools/envelope.js    per-clip loudness envelopes for lip sync -> out/envelopes.json (part of `npm run render`)
 tools/sheet.js       contact sheets for review loops
 tools/styleboard.js  renders style/directions/{a,b,c}.json locally via scene/styleboard.html -> out/style/directions.png
@@ -87,7 +88,9 @@ visible improvement against the portraits. Interleave scene review loops as need
 and `tools/sheet.js` tile contact sheets for the same kind of review of the whole cut.
 
 Rendering is deterministic: every frame is a pure function of `t` (no wall clock, no `Math.random`; particles are
-stateless and shadow maps are redrawn per frame).
+stateless and shadow maps are redrawn per frame). `tools/capture.js` and `tools/styleboard.js` launch Chrome through
+`tools/browser.js`, which blocks all requests except `file:`, `data:`, `blob:`, and the local render server, so
+agent-written session pages cannot reach the network. The helper keeps Chrome's sandbox on and always uses software WebGL (`--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader`), so rendering works on hosts without a GPU or display.
 
 ## Adding a session
 
