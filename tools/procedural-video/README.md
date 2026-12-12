@@ -119,8 +119,16 @@ command printing a usage percentage), `MATCH` (a process pattern for the run) an
 markdown table and kills the run at the limit, or exits when the run finishes. Pair it with a rule such as "do not
 start above 50 %, stop at 55 %".
 
-Session building and iteration is done by Grok Bot, with Cursor cloud agents for code changes. Claude Code
-and paid model APIs are not used. Keep briefs, which are game-specific, with the session rather than in the repo.
+Session building and iteration run unattended through `tools/agent.py`: the official Antigravity CLI
+(`agy -p`, headless) on Gemini 4 Neon (`gemini-4-neon-medium` by default; `AGENT_MODEL` picks another Neon
+level) under the owner's own Antigravity plan quota. Only Neon models are accepted, API keys and AWS
+credentials are stripped from the agent's environment, and a run waits when quota is low. Claude, Codex and
+paid model APIs are not used. The Kiwi worker that drives it is in `ops/procedural-video-worker/`. Keep briefs,
+which are game-specific, with the session (`<session>/brief.md`) rather than in the repo.
+
+```
+python3 tools/agent.py run --session sessions/<name> [--resume]   # one build (or iterate) pass
+```
 
 Run capture, encode and agent loops on Kiwi, under a memory cap that leaves room for household
 services. Kiwi has 14 GiB, shared with Home Assistant and the existing 3G `panther.slice` workers;
