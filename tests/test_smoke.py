@@ -912,3 +912,53 @@ def test_ended_executions_fail_their_runs_and_open_stages(monkeypatch):
         assert watch.handler({}, None)["reconciled"] == 1  # the vanished run; live stays RUNNING
         assert jobs.get_item(Key={"pk": "RUNS", "sk": vanished})["Item"]["status"] == "FAILED"
         assert jobs.get_item(Key={"pk": "RUNS", "sk": live})["Item"]["status"] == "RUNNING"
+
+
+def test_expired_running_lease_takeover_does_not_increment_attempts(editorial):
+    job = submitted(editorial)[1]
+    sk = f"{job['jobId']}:context"
+    editorial.internal(
+        {
+            "operation": "dispatch",
+            "jobId": job["jobId"],
+            "stage": "context",
+            "taskToken": "token-context",
+        }
+    )
+
+    claimed = unpack(
+        request(editorial, "POST /editorial-jobs/claim", {"workflowVersion": PLAN["version"]})
+    )
+    assert claimed["task"]["status"] == "RUNNING"
+    assert claimed["task"]["attempts"] == 1
+    lease = claimed["lease"]
+
+    for _ in range(3):
+        editorial.table.update_item(
+            Key={"pk": "TASKS", "sk": sk},
+            UpdateExpression="SET leaseUntil = :zero",
+            ExpressionAttributeValues={":zero": 0},
+        )
+        taken = unpack(
+            request(editorial, "POST /editorial-jobs/claim", {"workflowVersion": PLAN["version"]})
+        )
+        assert taken["task"]["status"] == "RUNNING"
+        assert taken["task"]["attempts"] == 1
+        assert taken["lease"] != lease
+        lease = taken["lease"]
+
+    failed = unpack(
+        request(
+            editorial,
+            "POST /editorial-jobs/fail",
+            {"jobId": job["jobId"], "stage": "context", "lease": lease, "message": "transient"},
+        )
+    )
+    assert failed == {"ok": True, "status": "QUEUED"}
+
+    retried = unpack(
+        request(editorial, "POST /editorial-jobs/claim", {"workflowVersion": PLAN["version"]})
+    )
+    assert retried["task"]["status"] == "RUNNING"
+    assert retried["task"]["attempts"] == 2
+

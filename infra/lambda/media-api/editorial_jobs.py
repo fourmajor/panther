@@ -797,20 +797,24 @@ def claim(actor, version=1):
             continue
         lease = uuid.uuid4().hex
         try:
+            values = {
+                ":running": "RUNNING",
+                ":until": now + 600,
+                ":lease": lease,
+                ":actor": actor,
+                ":old": task["status"],
+                ":now": now,
+            }
+            expression = "SET #s = :running, leaseUntil = :until, lease = :lease, actor = :actor"
+            if task["status"] == "QUEUED":
+                expression += " ADD attempts :one"
+                values[":one"] = 1
             updated = table.update_item(
                 Key={"pk": "TASKS", "sk": task["sk"]},
-                UpdateExpression="SET #s = :running, leaseUntil = :until, lease = :lease, actor = :actor ADD attempts :one",
+                UpdateExpression=expression,
                 ConditionExpression="#s = :old AND leaseUntil <= :now",
                 ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={
-                    ":running": "RUNNING",
-                    ":until": now + 600,
-                    ":lease": lease,
-                    ":actor": actor,
-                    ":one": 1,
-                    ":old": task["status"],
-                    ":now": now,
-                },
+                ExpressionAttributeValues=values,
                 ReturnValues="ALL_NEW",
             )["Attributes"]
             return {
