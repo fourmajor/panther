@@ -1,0 +1,16 @@
+[Unit]
+Description=Panther procedural video worker tick (agy on Gemini 4 Neon)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=panther.slice
+MemoryMax=1.5G
+OOMScoreAdjust=900
+TimeoutStartSec=6h
+WorkingDirectory=%h/panther-procedural-video/repo/tools/procedural-video
+EnvironmentFile=%h/.config/panther/procedural-video.env
+ExecStart=/usr/bin/python3 %h/panther-procedural-video/repo/tools/procedural-video/tools/agent.py worker --spool %h/panther-procedural-video/spool
+# Exit 3 (sign-in needed) and 4 (quota low) are expected waits, not unit failures.
+SuccessExitStatus=3 4
+OnFailure=panther-procedural-video-alert.service
