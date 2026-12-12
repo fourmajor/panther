@@ -112,7 +112,7 @@ export class PantherStallAlertsStack extends Stack {
         DISCORD_WEBHOOK_PARAMETER,
         MACHINE_PREFIXES: JSON.stringify(WORKFLOW_PREFIXES),
         REALERT_SECONDS: "43200",
-        FAILED_LOOKBACK_SECONDS: "3600",
+        FAILED_LOOKBACK_SECONDS: "900",
         EDITORIAL_TABLE: props.tables.editorial.tableName,
         MODEL_TABLE: props.tables.model.tableName,
         PLAYBACK_TABLE: props.tables.playback.tableName,

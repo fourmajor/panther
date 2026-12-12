@@ -15,7 +15,7 @@ CloudWatch alarms or metrics.
 - **Failed job records:** every 5 minutes the Lambda sweeps editorial `RUNS`, model `JOBS`, and
   playback `SETS` for records in a terminal failure status (`FAILED`, `ABORTED`, `CANCELLED`,
   `CANCELED`) whose completion/update timestamp falls within the lookback window
-  (`FAILED_LOOKBACK_SECONDS`, default 1 h / 3600 s; capped at 10 per sweep). This catches failures
+  (`FAILED_LOOKBACK_SECONDS`, default 1 h / 3600 s, deployed with 15 min / 900 s = three sweeps; capped at 10 per sweep). This catches failures
   whose Step Functions execution still ended `SUCCEEDED` (such as an editorial run with a failed
   stage like `video-preflight` or `novel-continuity`) or whose execution event was missed. Editorial
   alerts reuse the same stage, reason, recover command and session link enrichment; stopped records
