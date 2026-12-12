@@ -392,10 +392,25 @@ def review_scope(stage):
     return 'This is generated-footage review: missing temporal evidence must not be treated as a pass. '
 
 
+def _codex_base():
+    executable = shutil.which("codex")
+    if not executable:
+        raise click.ClickException("Install Codex CLI and sign in with ChatGPT first.")
+    return [
+        executable,
+        "-c",
+        'forced_login_method="chatgpt"',
+        "-c",
+        'model_provider="openai"',
+        "-c",
+        'approval_policy="never"',
+    ]
+
+
 def review(folder, images, data):
     write_json(folder / "schema.json", REVIEW_SCHEMA)
     command = [
-        *local.codex_base(),
+        *_codex_base(),
         "exec",
         "--ignore-user-config",
         "--ephemeral",

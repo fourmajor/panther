@@ -58,10 +58,19 @@ def service_text(kind, release):
         if credential.is_file()
         else ""
     )
+    on_failure = "OnFailure=panther-model-alert.service\n" if kind == "model" else ""
+    model_extras = (
+        "EnvironmentFile=%h/.config/panther/model-worker.env\n"
+        "LoadCredential=site-outage-webhook.env:%h/.local/share/panther-creds/site-outage-webhook.env\n"
+        "SuccessExitStatus=3 4\n"
+        if kind == "model"
+        else ""
+    )
     return (
         "[Unit]\n"
         f"Description=Panther {kind} worker\n"
         "After=network-online.target\n"
+        f"{on_failure}"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
@@ -74,6 +83,21 @@ def service_text(kind, release):
         "Environment=PYTHONUNBUFFERED=1\n"
         f"Environment=HOME={Path.home()}\n"
         f"{session}"
+        f"{model_extras}"
+    )
+
+
+def alert_service_text(release):
+    state = release.parents[1]
+    panther = release / "venv/bin/panther"
+    return (
+        "[Unit]\n"
+        "Description=Alert the ops webhook that the Panther model worker failed\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "LoadCredential=site-outage-webhook.env:%h/.local/share/panther-creds/site-outage-webhook.env\n"
+        f"ExecStart={panther} model alert --unit-failure --work-dir {state / 'jobs'}\n"
     )
 
 
@@ -174,7 +198,7 @@ def install(repo, playback_state, model_state, authorized, start):
     require_kiwi()
     if not authorized:
         raise SystemExit(
-            "Pass --allow-unsandboxed-blender. Codex stays sandboxed; Blender does not."
+            "Pass --allow-unsandboxed-blender. agy runs in its --sandbox; native Blender does not."
         )
     repo = repo.resolve()
     playback_state, model_state = playback_state.resolve(), model_state.resolve()
@@ -212,6 +236,7 @@ def install(repo, playback_state, model_state, authorized, start):
     write_exact(units / "panther-playback.service", service_text("playback", playback_release))
     write_exact(units / "panther-playback.timer", timer_text("playback"))
     write_exact(units / "panther-model.service", service_text("model", model_release))
+    write_exact(units / "panther-model-alert.service", alert_service_text(model_release))
     write_exact(units / "panther-model.timer", timer_text("model"))
     run(["systemctl", "--user", "daemon-reload"])
     if start:

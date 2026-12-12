@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import time
 
 import click
@@ -11,6 +12,21 @@ import jsonschema
 
 from panther_journal import cloud, generation_metadata, model_workflow as local, summary_policy
 from panther_journal.audio_storage import lock, write_json
+
+def _codex_base():
+    executable = shutil.which("codex")
+    if not executable:
+        raise click.ClickException("Install Codex CLI and sign in with ChatGPT first.")
+    return [
+        executable,
+        "-c",
+        'forced_login_method="chatgpt"',
+        "-c",
+        'model_provider="openai"',
+        "-c",
+        'approval_policy="never"',
+    ]
+
 
 SCHEMA = {
     "type": "object",
@@ -80,7 +96,7 @@ def summarize(config, job, folder, heartbeat):
         if not schema.exists():
             write_json(schema, SCHEMA)
         command = [
-            *local.codex_base(),
+            *_codex_base(),
             "exec",
             "--ignore-user-config",
             "--ephemeral",
@@ -122,7 +138,7 @@ def summarize(config, job, folder, heartbeat):
     if not reviewed.exists():
         schema = folder / "summary-schema.json"
         command = [
-            *local.codex_base(),
+            *_codex_base(),
             "exec",
             "--ignore-user-config",
             "--ephemeral",

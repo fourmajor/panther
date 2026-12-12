@@ -51,8 +51,9 @@ register a new revision to restart expired/failed work. No automatic cloud compu
 
 ## Laptop worker
 
-Requirements: native Blender, Codex CLI signed in using ChatGPT, a current Panther CLI sign-in,
-Docker Desktop, and a reviewed Panther checkout. Build the credential-free browser QA image:
+Requirements: native Blender, Google Antigravity CLI (`agy`) signed in to the owner's
+subscription plan, a current Panther CLI sign-in, Docker, and a reviewed Panther checkout. Build
+the credential-free browser QA image:
 
 The image includes the editorial stage contract used while synthesizing the viewer's security
 policy. Its build must successfully collect the viewer tests before it is installed or pinned;
@@ -67,7 +68,7 @@ panther model worker --repo /absolute/trusted/panther \
 Without `--once`, the worker polls every five minutes while awake. Run only one worker per work
 directory; an OS lock enforces this. A macOS LaunchAgent can run `--once` at five-minute intervals
 after user login. The installer below provides this. Keep it separate from the GitHub Actions runner. A stopped/asleep laptop is
-expected; AWS waits. Do not mount personal directories, AWS/Codex credentials, or the Docker socket
+expected; AWS waits. Do not mount personal directories, AWS/Antigravity credentials, or the Docker socket
 into browser QA. Only the private candidate directory is mounted; its tests have networking disabled.
 Keep QA screenshots private, never upload them to GitHub Actions artifacts.
 
@@ -81,20 +82,41 @@ desktop/mobile screenshots before claiming visual readiness. Rebuild/reinstall t
 image after changing these tests or the hosting policy.
 
 The native execution flag is an explicit authorization gate, not a default sandbox bypass.
-Blender 5.2.1 crashes during macOS GPU initialization inside Codex's sandbox. Codex therefore
-writes a build script in its sandbox; the separately authorized worker runs that script in
-native Blender outside the sandbox. Generated scripts have the macOS user's file access, so
-run this only on trusted jobs under the owner's explicit authorization. Timeouts, a clean
+`agy` runs in its `--sandbox` to write `build.py`; the separately authorized worker runs that
+script in native Blender outside the sandbox. Generated scripts have the worker user's file access,
+so run this only on trusted jobs under the owner's explicit authorization. Timeouts, a clean
 environment, and dedicated work directories reduce mistakes but are not an OS security boundary.
-Without that authorization the worker refuses to claim jobs. Codex itself remains sandboxed.
+Without that authorization the worker refuses to claim jobs. `agy` itself runs in its `--sandbox`.
 
-The worker uses `codex exec`, forces `forced_login_method=chatgpt` and the OpenAI provider, removes
-API keys/AWS credentials/proxies from the child environment, ignores user configuration for the
-agent run, and uses a workspace-write sandbox with shell networking disabled. It does not bypass
-permissions. Credentials remain in the existing local Codex login. Blender runs on this machine;
-OpenAI still performs inference remotely under the user's subscription. The CLI/runtime may need
-user reauthentication when that login expires. Subscription capacity is shared with other work.
-No reset redemption, credit purchase, other provider, or API-key fallback is authorized.
+The worker invokes `agy -p ... --model <model> --output-format stream-json --print-timeout 45m
+--dangerously-skip-permissions --sandbox --add-dir <folder>` on the owner's Antigravity
+subscription quota (never a paid API):
+
+- **Model allowlist**: `AGENT_MODEL` defaults to `gemini-4-neon-medium` and is restricted by
+  `^gemini-4-neon-(low|medium|high|xhigh)$`; any other model name is refused.
+- **Environment stripping**: API keys (`GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+  `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `OPENAI_API_KEY`,
+  `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`), webhook/session credential variables,
+  and any `AWS_*` / `DISCORD_*` variables are stripped from the `agy` child environment while
+  keeping `PATH`/`HOME` so `agy` finds its own sign-in.
+- **Sign-in and quota floor**: Before startup claim and before every `agy` stage, the worker runs
+  `agy login --status` and `agy usage` and enforces `AGENT_MIN_REMAINING` (default `25`% Gemini
+  quota remaining). At startup, missing sign-in exits with code `3` and quota below the floor exits
+  with code `4` (both configured as `SuccessExitStatus=3 4` in systemd). During a job, either
+  condition defers the job via `/model-jobs/defer` with no paid fallback.
+- **Stage cap**: `AGENT_TIMEOUT` defaults to `45m`, enforced by `--print-timeout` plus a short
+  hard-kill grace window in the worker process group.
+- **Alerts**: `panther model alert --unit-failure` (triggered via systemd `OnFailure=`) sends a
+  `down`/`critical` alert to the site-outage webhook (`check: "panther-model-worker"`, Bearer auth
+  from `$CREDENTIALS_DIRECTORY/site-outage-webhook.env` or
+  `~/.local/share/panther-creds/site-outage-webhook.env`) and writes a recovery marker in the work
+  directory. The next clean worker tick sends one `up`/`info` recovery alert and removes the
+  marker. Use `panther model alert --test` to verify delivery without modifying recovery state.
+
+Blender runs on this machine; Google performs Gemini 4 Neon inference remotely under the owner's
+subscription. The CLI may need user reauthentication (`agy login --no-browser`) when that login
+expires. Subscription capacity is shared with other work. No credit purchase, other provider, or
+API-key fallback is authorized.
 
 ### Unattended Linux workers
 
@@ -130,7 +152,7 @@ change a running release. No AWS credentials are used by the installed worker.
 Omit `--start` to prepare without activating. Its plist stays in the private state directory,
 outside macOS LaunchAgents, so it cannot auto-start at a later login. The user-scoped service is
 `place.panther.model-worker`; it processes at most one job every five minutes while logged in
-and awake. Docker must be running and Panther/Codex must be signed in. Missing prerequisites
+and awake. Docker must be running and Panther/`agy` must be signed in. Missing prerequisites
 fail before claiming work. Private logs and job checkpoints are under the state directory.
 It neither wakes a sleeping computer nor runs an always-on cloud worker.
 
@@ -153,9 +175,9 @@ overwrite it. `--retire` disables the units and leaves every release, including
 ## Candidate, checks, and publication
 
 1. Download and checksum-verify the eight pinned references into a private job directory.
-2. Codex writes a native Blender build script using the saved lessons. The authorized worker
-   executes it locally. It saves editable source, scripts,
-   modeling notes, and a self-contained GLB. Each agent stage is limited to 30 minutes.
+2. `agy` (Gemini 4 Neon) writes a native Blender build script using the saved lessons. The
+   authorized worker executes it locally. It saves editable source, scripts,
+   modeling notes, and a self-contained GLB. Each agent stage is limited to 45 minutes (`AGENT_TIMEOUT`).
    A durable script-hash checkpoint separates inference from native execution. After a native
    interruption the worker resumes that exact saved script, not a second inference request;
    changes to the script stop recovery rather than silently executing different code.
@@ -166,8 +188,8 @@ overwrite it. `--retire` disables the units and leaves every release, including
    renders the actual GLB from eight angles. Blender validation is limited to 15 minutes.
 4. An isolated owned Docker environment runs the actual Panther viewer regression tests against
    this GLB at desktop/mobile sizes, including loading, rotation, reset, and failure fallback.
-5. A separate subscription-backed Codex visual review compares the references and inspection
-   renders. At most two candidates are tried; failed quality leaves the old model current.
+5. A separate subscription-backed `agy` (Gemini 4 Neon) visual review compares the references and
+   inspection renders. At most two candidates are tried; failed quality leaves the old model current.
    Source/model bytes, the fresh-import report and all eight inspection renders are checksum
    pinned before review. A changed or missing evidence file blocks publication on recovery.
    Older two-file evidence checkpoints are archived locally and revalidated/reviewed under
@@ -270,7 +292,5 @@ Inspect job status through Panther, private worker logs/checkpoints for local fa
 deployment/stream health administratively. Stream records last 24 hours; persistent outbox
 delivery failures require operator recovery, not blind creation of duplicate generation jobs.
 
-Sources: [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode),
-[Codex configuration](https://learn.chatgpt.com/docs/config-file/config-reference),
-[Step Functions callback tasks](https://docs.aws.amazon.com/step-functions/latest/dg/connect-to-resource.html),
+Sources: [Step Functions callback tasks](https://docs.aws.amazon.com/step-functions/latest/dg/connect-to-resource.html),
 [Step Functions pricing](https://aws.amazon.com/step-functions/pricing/).
