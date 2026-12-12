@@ -5,9 +5,9 @@ def unknown():
     return {"schemaVersion": 1, "method": "unknown", "cost": {"status": "unknown"}}
 
 
-def subscription(tool="Antigravity Gemini 4 Neon", *, execution="local", provider="Google"):
+def subscription(tool="Antigravity Gemini 4 Neon", *, execution="local"):
     # Configured subscription defaults can change; do not claim an unobserved model version.
-    return {"schemaVersion": 1, "method": "ai-assisted", "provider": provider,
+    return {"schemaVersion": 1, "method": "ai-assisted", "provider": "Google",
             "inference": "remote", "execution": execution, "tool": tool,
             "cost": {"status": "subscription"}}
 
