@@ -1,16 +1,18 @@
 # Procedural video worker (Kiwi)
 
-Builds procedural recap sessions unattended: the official Antigravity CLI (`agy`) writes the
-session code on Gemini 4 Neon (`gemini-4-neon-medium` by default) under the owner's own Antigravity
-plan, then the plain-code renderer (`npm run render`) makes the MP4. It does not depend on any
-bot or other computer. See `tools/procedural-video/tools/agent.py`.
+Builds procedural recap sessions unattended through a staged pipeline: the official Antigravity CLI (`agy`)
+runs on Gemini 4 Neon (`gemini-4-neon-medium` by default via `AGENT_MODEL`, and `gemini-4-neon-xhigh` for
+the final whole-video review via `AGENT_REVIEW_MODEL`) under the owner's own Antigravity plan, while
+styleboards and video rendering (`npm run render`) stay plain code. It does not depend on any bot or other
+computer. See `tools/procedural-video/tools/agent.py`.
 
-- Only Gemini 4 Neon models are accepted (`AGENT_MODEL`); anything else is refused.
+- Only Gemini 4 Neon models are accepted (`AGENT_MODEL` and `AGENT_REVIEW_MODEL`); anything else is refused.
 - API-key variables (Gemini, OpenRouter, OpenAI, Anthropic, xAI) and AWS credentials are stripped from the
   agent's environment, so inference can only bill the plan quota, never an API.
-- Before each pass the worker checks `agy login --status` and `agy usage`; it waits
-  (exit 4) when Gemini quota remaining is below `AGENT_MIN_REMAINING` (default 25 %). Keep the
-  Antigravity "AI Credit Overages" setting on **Never** so the plan cannot spend credits.
+- Immediately before **every** `agy` call the worker checks `agy login --status` and `agy usage`; it waits
+  (exit 4) when Gemini quota remaining is below `AGENT_MIN_REMAINING` (default 25 %) and leaves job state
+  unchanged so the step retries on a later tick. Keep the Antigravity "AI Credit Overages" setting on
+  **Never** so the plan cannot spend credits.
 - `Slice=panther.slice` in this **user** unit creates a user-scoped slice; it does not share the
   system `panther.slice` 3G limit used by the other Kiwi workers. The unit's own `MemoryMax=1.5G`
   still applies.
@@ -47,19 +49,54 @@ and `agent.py` reads it from `$CREDENTIALS_DIRECTORY`. Run by hand, it falls bac
 `$PANTHER_WEBHOOK_CREDENTIAL_FILE` or the path above. `WEBHOOK_URL`/`URL` and
 `VALKYRIE_WEBHOOK_SECRET` are accepted as fallbacks for the URL and key names.
 
-## Spool
+## Spool and Stages
 
 ```
-~/panther-procedural-video/spool/inbox/<job>/    a session folder with brief.md (and portraits); oldest first
-                                running/<job>/  claimed
-                                done/<job>/     out/<output>.mp4, out/agent/*.jsonl, out/render.log
-                                failed/<job>/   same logs
-                                alert-state.json
+~/panther-procedural-video/spool/inbox/<job>/             session folder with brief.md; oldest first
+                                 running/<job>/           claimed for one step
+                                 awaiting-approval/<job>/ styleboards rendered; waiting on owner approval
+                                 done/<job>/              out/<output>.mp4, out/review/findings.json, out/state.json, logs
+                                 failed/<job>/            failed or flagged jobs + logs
+                                 alert-state.json
 ```
 
-A job that already has `out/agent/conversation.json` resumes that conversation in iterate mode
-(put review notes in `out/review.md` and move it back to `inbox/`). Session folders are
-game material: they stay on the host and with the session's other artifacts, never in this repository.
+Each 5-minute timer tick claims the oldest job in `inbox/`, advances it by **one** stage (tracked in
+`<job>/out/state.json`), and returns it to `inbox/` until it reaches `awaiting-approval/`, `done/`, or `failed/`:
+
+1. **`plan`** (`agy`, `AGENT_MODEL`): writes `timeline.json`, `lines.json`, `voices.json`, and three style
+   directions `style/directions/{a,b,c}.json` (no scene code yet).
+2. **`directions`** (local three.js, no `agy`): renders `out/style/direction-{a,b,c}.png` and side-by-side
+   `out/style/directions.png`, writes `out/approval-request.json` and `out/approval.md`, and moves the job to
+   `spool/awaiting-approval/<job>/`.
+3. **Approval gate**: inspect `out/approval.md` and `out/style/directions.png`, then approve an exact
+   `timeline.json` SHA-256 revision or request changes:
+   ```
+   python3 ~/panther-procedural-video/repo/tools/procedural-video/tools/agent.py approve \
+     --spool ~/panther-procedural-video/spool --job <job> --direction a|b|c --revision <sha256>
+
+   python3 ~/panther-procedural-video/repo/tools/procedural-video/tools/agent.py approve \
+     --spool ~/panther-procedural-video/spool --job <job> --changes "notes"
+   ```
+   Approving copies `style/directions/<id>.json` to `style.json`, writes `out/approval.json`, sets stage
+   `shots`, and moves the job back to `inbox/`. Requesting `--changes` writes `out/review.md`, returns the
+   job to `plan` (resuming the plan conversation), and moves it back to `inbox/`. Every later stage re-checks
+   `out/approval.json` against the current `timeline.json` SHA-256 and bounces mismatches back to
+   `awaiting-approval/`.
+4. **`shots`**: builds one shot per tick in its own `agy` conversation using `style.json` tokens, renders
+   only that shot, extracts timestamped stills into `out/check/<shot>/pass-<n>/`, runs the token linter, and
+   runs a fresh visual self-check (`verdict.json`). Failed checks get up to 3 fix passes (`MAX_FIX_PASSES = 3`)
+   resuming that shot's conversation. Failing after the 3rd fix pass marks the shot and job `flagged`, moves
+   the job to `failed/`, and fires a `down` alert with `details.flaggedShot` and the top issue notes; flagged
+   shots are never rendered or shipped.
+5. **`render`**: runs `npm run render` once all shots pass.
+6. **`review`** (`agy`, `AGENT_REVIEW_MODEL`, default `gemini-4-neon-xhigh`, fresh conversation): extracts
+   timestamped stills of the final MP4 every 2 s and at shot boundaries into `out/review/stills/`, validates
+   and keeps `out/review/findings.json` (plus `out/review/findings.md`), and moves the job to `done/`.
+
+To iterate on a finished job, put review notes in `out/review.md` and move it from `done/` back to `inbox/`:
+the worker resets every shot's `fixPasses` to `0` and runs fixes in each shot's existing conversation.
+Session folders are game material: they stay on the host and with the session's other artifacts, never in
+this repository.
 
 ## Install (Ubuntu, systemd user units, linger on)
 
@@ -87,7 +124,10 @@ game material: they stay on the host and with the session's other artifacts, nev
    python3 ~/panther-procedural-video/repo/tools/procedural-video/tools/agent.py alert --test
    ```
    or through the unit's credential:
-   `systemd-run --user --wait --pipe -p LoadCredential=site-outage-webhook.env:%h/.local/share/panther-creds/site-outage-webhook.env python3 ~/panther-procedural-video/repo/tools/procedural-video/tools/agent.py alert --test`.
+   ```
+   systemd-run --user --wait --pipe -p LoadCredential=site-outage-webhook.env:/home/penelope/.local/share/panther-creds/site-outage-webhook.env python3 ~/panther-procedural-video/repo/tools/procedural-video/tools/agent.py alert --test
+   ```
+   Note: `systemd-run -p` does not expand `%h`, so pass the absolute credential path here (the unit files keep `%h`).
    Exit 0 means the webhook accepted it.
 6. Smoke: drop a tiny session with a one-shot brief in `inbox/` and watch
    `journalctl --user -u panther-procedural-video`.

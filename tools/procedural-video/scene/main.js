@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { Post } from './post.js';
 import { clamp, sstep, ease } from './util.js';
 import { makeSpeech } from './lipsync.js';
+import { loadStyle, applyStyle } from './style.js';
 
 const W = 1920, H = 1080;
 const TM = await (await fetch('../out/timing.json')).json();
@@ -14,7 +15,9 @@ renderer.setPixelRatio(1); renderer.setSize(W, H, false); renderer.shadowMap.ena
 const post = new Post(renderer, W, H);
 const SESSION = new URLSearchParams(location.search).get('session') || TM.session;
 const QS = new URLSearchParams(location.search), MODE = QS.get('mode') || 'film';   // mode=closeups builds only the session's close-up studio
-const SMOD = await import(`../${SESSION}/scene/index.js`), sets = MODE === 'closeups' ? {} : await SMOD.buildSets(renderer);
+const STYLE = await loadStyle({ session: SESSION });
+if (STYLE) applyStyle(STYLE);
+const SMOD = await import(`../${SESSION}/scene/index.js`), sets = MODE === 'closeups' ? {} : await SMOD.buildSets(renderer, STYLE);
 const fns = {}; for (const k in sets) Object.assign(fns, sets[k].shots);
 const beats = Object.fromEntries(TM.beats.map(b => [b.name, b.t])), lines = Object.fromEntries(TM.lines.map(l => [l.id, l]));
 const $ = id => document.getElementById(id);
@@ -26,10 +29,12 @@ let capId = null, capSpans = [];
 function setCaption(L) { if (capId === L.id) return; capId = L.id; const c = $('cap'); c.textContent = ''; capSpans = [];
   const q = L.source === 'chapter' || L.source === 'narration' ? ['', ''] : ['“', '”'];
   L.words.forEach((w, i) => { const sp = document.createElement('span'); sp.textContent = (i === 0 ? q[0] : '') + w.w + (i === L.words.length - 1 ? q[1] : ''); c.appendChild(sp); if (i < L.words.length - 1) c.appendChild(document.createTextNode(' ')); capSpans.push(sp); }); }
-const DIS = 0.9, DIP = 0.32;
+const DIS = STYLE && STYLE.timings && typeof STYLE.timings.dissolve === 'number' ? STYLE.timings.dissolve : 0.9;
+const DIP = STYLE && STYLE.timings && typeof STYLE.timings.dip === 'number' ? STYLE.timings.dip : 0.32;
+const CAP_FADE = STYLE && STYLE.timings && typeof STYLE.timings.captionFade === 'number' ? Math.max(0.02, STYLE.timings.captionFade) : null;
 function evalShot(i, t, slot, frame) {
   const s = TM.shots[i], lt = t - s.start, d = s.end - s.start;
-  const ctx = { T: t, start: s.start, end: s.end, beat: n => beats[n] ?? s.start, line: id => (lines[id] ? lines[id].start : s.start), lineEnd: id => (lines[id] ? lines[id].end : s.start), speech: who => speech(t, who) };
+  const ctx = { T: t, start: s.start, end: s.end, style: STYLE, beat: n => beats[n] ?? s.start, line: id => (lines[id] ? lines[id].start : s.start), lineEnd: id => (lines[id] ? lines[id].end : s.start), speech: who => speech(t, who) };
   const P = fns[s.name](lt, d, ctx);
   P.camera.aspect = W / H; const py = P.camera.projectionMatrix;
   P.camera.updateProjectionMatrix();
@@ -60,18 +65,22 @@ window.renderFrame = function (t) {
   $('title').style.opacity = ts ? (sstep(ts.start + 0.7, ts.start + 1.9, t) * sstep(ts.end + 0.5, ts.end - 0.5, t)).toFixed(3) : 0;
   $('title').style.transform = `scale(${(1 + 0.012 * (ts ? t - ts.start : 0)).toFixed(4)})`;
   $('end').style.opacity = es ? (sstep(es.start + 0.9, es.start + 2.0, t) * sstep(es.end - 0.2, es.end - 1.2, t)).toFixed(3) : 0;
-  const L = TM.lines.find(l => t >= l.start - 0.15 && t < l.end + 0.4 && !(Q && l.id === Q.id));
-  if (L) { const o = sstep(L.start - 0.15, L.start + 0.1, t) * sstep(L.end + 0.4, L.end + 0.05, t); setCaption(L); $('spk').textContent = L.label || L.speaker; $('spk').style.opacity = o.toFixed(3); $('cap').style.opacity = o.toFixed(3);
+  const capInLead = CAP_FADE ? CAP_FADE * 0.6 : 0.15, capInTrail = CAP_FADE ? CAP_FADE * 0.4 : 0.1;
+  const capOutTrail = CAP_FADE ? CAP_FADE * 1.4 : 0.4, capOutLead = CAP_FADE ? CAP_FADE * 0.2 : 0.05;
+  const L = TM.lines.find(l => t >= l.start - capInLead && t < l.end + capOutTrail && !(Q && l.id === Q.id));
+  if (L) { const o = sstep(L.start - capInLead, L.start + capInTrail, t) * sstep(L.end + capOutTrail, L.end + capOutLead, t); setCaption(L); $('spk').textContent = L.label || L.speaker; $('spk').style.opacity = o.toFixed(3); $('cap').style.opacity = o.toFixed(3);
     L.words.forEach((w, i) => { const r = sstep(w.t - 0.05, w.t + 0.13, t), hot = r * sstep(w.e + 0.3, w.e, t), sp = capSpans[i];
-      sp.style.opacity = (0.34 + 0.66 * r).toFixed(3); sp.style.color = `rgb(${Math.round(236 + 19 * hot)},${Math.round(230 + 10 * hot)},${Math.round(216 - 22 * hot)})`; sp.style.textShadow = hot > 0.02 ? `0 0 ${(14 * hot).toFixed(1)}px rgba(255,190,110,${(0.5 * hot).toFixed(3)})` : 'none'; }); }
+      sp.style.opacity = (0.34 + 0.66 * r).toFixed(3);
+      if (STYLE && STYLE.colors) { sp.style.color = hot > 0.35 ? STYLE.colors.accent : STYLE.colors.caption; sp.style.textShadow = hot > 0.02 ? `0 0 ${(14 * hot).toFixed(1)}px ${STYLE.colors.accent}` : 'none'; }
+      else { sp.style.color = `rgb(${Math.round(236 + 19 * hot)},${Math.round(230 + 10 * hot)},${Math.round(216 - 22 * hot)})`; sp.style.textShadow = hot > 0.02 ? `0 0 ${(14 * hot).toFixed(1)}px rgba(255,190,110,${(0.5 * hot).toFixed(3)})` : 'none'; } }); }
   else { $('spk').style.opacity = 0; $('cap').style.opacity = 0; }
   return true;
 };
 // Close-ups: a session may export closeups(renderer) -> { names, render(name, variant, t, ctx) -> frame params }.
 // window.renderCloseup(name, variant, t) draws one through the same post pipeline (no letterbox, no captions).
-const CU = SMOD.closeups && MODE === 'closeups' ? await SMOD.closeups(renderer) : null; window.CLOSEUPS = CU ? CU.names : [];
+const CU = SMOD.closeups && MODE === 'closeups' ? await SMOD.closeups(renderer, STYLE) : null; window.CLOSEUPS = CU ? CU.names : [];
 window.renderCloseup = function (name, variant = 'front', t = 0) { for (const id of ['slug', 'title', 'end', 'spk', 'cap']) $(id).style.opacity = 0;
-  const P = CU.render(name, variant, t, { T: t, speech: who => speech(t, who) }); P.camera.aspect = W / H; P.camera.updateProjectionMatrix();
+  const P = CU.render(name, variant, t, { T: t, style: STYLE, speech: who => speech(t, who) }); P.camera.aspect = W / H; P.camera.updateProjectionMatrix();
   for (const p of P.parts || []) p.u.uPx.value = H * 0.5 * P.camera.projectionMatrix.elements[5];
   post.shot(P.scene, P.camera, P, 0, t, Math.round(t * TM.fps)); post.final({ bar: 0, ...P }, 0, 1, 0, Math.round(t * TM.fps)); return true; };
 window.SETS = sets; window.READY = true;
