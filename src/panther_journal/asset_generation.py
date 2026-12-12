@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
 import time
 import zlib
@@ -181,10 +180,10 @@ def generate(job, folder, heartbeat, *, client=None):
         png(destination)
         return destination
     if checkpoint.exists() and json.loads(checkpoint.read_text()).get("schemaVersion", 1) == 1:
-        if not result.exists():
-            raise local.Deferred("Historical image generation outcome is uncertain; no request was repeated")
-        started = json.loads(checkpoint.read_text())["startedAt"]
-        return recover_legacy(folder, result, destination, started)
+        # The retired legacy image-generator import path is removed; never recover such output.
+        raise click.ClickException(
+            "This job was started by the retired legacy image generator; its output cannot be imported."
+        )
     model = job.get("model", DEFAULT_IMAGE_MODEL)
     request_path, response_path = folder / "image-request.json", folder / "image-response.json"
     if (
@@ -250,50 +249,20 @@ def generate(job, folder, heartbeat, *, client=None):
     return destination
 
 
-def recover_legacy(folder, result, destination, started):
-    report = json.loads(result.read_text())
-    if set(report) != {"outputPath", "model"} or not isinstance(report["outputPath"], str):
-        raise ValueError("Invalid image generation result")
-    source = Path(report["outputPath"])
-    root = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "generated_images"
-    if (
-        source.is_symlink()
-        or not source.resolve().is_relative_to(root.resolve())
-        or source.stat().st_mtime < started - 2
-    ):
-        raise ValueError("Image tool returned an invalid or earlier output")
-    png(source)
-    with destination.open("xb") as target, source.open("rb") as original:
-        shutil.copyfileobj(original, target)
-    png(destination)
-    return destination
-
-
 def publish(config, job, folder, file):
     if folder.is_symlink() or any((folder / name).is_symlink() for name in ("generation-started.json", "generation-result.json", "generation.json", "image-request.json", "image-response.json", "title-request.json", "title-response.json")):
         raise ValueError("Symlinked publication checkpoint rejected")
     checksum = base64.b64encode(bytes.fromhex(png(file))).decode()
     asset_id = f"generated-{job['jobId'][:40]}"
     prefix = f"games/{job['gameId']}/assets/{asset_id}/original/"
-    provenance = generation_metadata.subscription(
-        "Codex CLI built-in image_gen__imagegen", provider="OpenAI"
-    )
-    provenance["method"] = "ai"
-    report_path = folder / "generation-result.json"
-    if report_path.is_file():
-        reported_model = json.loads(report_path.read_text()).get("model")
-        if reported_model is not None:
-            if not isinstance(reported_model, str) or not 1 <= len(reported_model.strip()) <= 160:
-                raise ValueError("Invalid reported image model")
-            provenance["model"] = reported_model.strip()
     checkpoint_path = folder / "generation-started.json"
-    if (checkpoint_path.exists() and json.loads(checkpoint_path.read_text()).get("schemaVersion") == 2):
-        request_document = json.loads((folder / "image-request.json").read_text())
-        response_document = json.loads((folder / "image-response.json").read_text())
-        provenance = {"schemaVersion": 1, "method": "ai", "provider": "OpenAI", "model": response_document.get("model") or request_document["model"],
-                      "inference": "remote", "execution": "local", "tool": "OpenAI Images API", "cost": {"status": "unknown"},
-                      "evidence": {"requestId": response_document.get("requestId"), "usage": response_document.get("usage")}}
-    # Historical built-in tool results retain their actual subscription provenance.
+    if not (checkpoint_path.exists() and json.loads(checkpoint_path.read_text()).get("schemaVersion") == 2):
+        raise ValueError("Only Images API generation checkpoints can be published")
+    request_document = json.loads((folder / "image-request.json").read_text())
+    response_document = json.loads((folder / "image-response.json").read_text())
+    provenance = {"schemaVersion": 1, "method": "ai", "provider": "OpenAI", "model": response_document.get("model") or request_document["model"],
+                  "inference": "remote", "execution": "local", "tool": "OpenAI Images API", "cost": {"status": "unknown"},
+                  "evidence": {"requestId": response_document.get("requestId"), "usage": response_document.get("usage")}}
 
     plan = folder / "generation.json"
     if not plan.exists():
@@ -438,7 +407,7 @@ def run_worker(work_dir, once, resume_job=None):
             raise click.ClickException("Choose a valid saved generation job.")
         folder = root / resume_job
         if not (folder / "generation-started.json").is_file() or not (
-            (folder / "image.png").is_file() or (folder / "generation-result.json").is_file()
+            (folder / "image.png").is_file()
         ):
             raise click.ClickException(
                 "Resume requires a preserved image/result; uncertain generation is never repeated."

@@ -64,8 +64,8 @@ panther assets worker --work-dir /private/path/asset-generation --resume-job JOB
 
 Sign in to Panther and configure a server-side `OPENAI_API_KEY` in the worker's
 environment. The broker leases queued jobs to a configured worker. AWS stores job
-state; the laptop worker calls OpenAI APIs directly. It does not invoke Codex for
-new image generation. See [local development](local-development.md) for the separate
+state; the laptop worker calls OpenAI APIs directly. The retired Codex image-generator
+import path (recovering images from CODEX_HOME) has been removed. See [local development](local-development.md) for the separate
 SQLite worker supervisor and private `.env` setup.
 
 Requests are checkpointed before inference and complete provider responses retained
