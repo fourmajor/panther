@@ -2225,15 +2225,19 @@ def editorial():
 @editorial.command("submit")
 @click.option("--game", required=True)
 @click.option("--raw-key", required=True)
-def submit(game, raw_key):
+@click.option("--force", is_flag=True, help="Start a new job even if one is already active for this session.")
+def submit(game, raw_key, force):
     """Commit an uploaded raw transcript. Idempotently triggers the full editorial pipeline."""
+    payload = {"gameId": game, "rawKey": raw_key}
+    if force:
+        payload["force"] = True
     click.echo(
         json.dumps(
             cloud.api(
                 cloud.configuration(),
                 "POST",
                 "/editorial-jobs",
-                json={"gameId": game, "rawKey": raw_key},
+                json=payload,
             ),
             indent=2,
         )

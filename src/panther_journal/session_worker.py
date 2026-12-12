@@ -285,8 +285,12 @@ def process(job, options, root):
     target = root / identity
     target.mkdir(mode=0o700, exist_ok=True)
     state_file = target / "state.json"
-    if state_file.exists() and live.read_json(state_file).get("status") == "done":
-        return
+    if state_file.exists():
+        state = live.read_json(state_file)
+        if state.get("status") == "done":
+            return
+        if state.get("status") == "blocked" and time.time() - float(state.get("blockedAt") or 0) < 3600:
+            return
     report = Reporter(target, identity, job["gameId"], "Session finalization · " + job["sessionId"], STAGES, kind="session-finalization")
     report.enter()
     try:
@@ -316,7 +320,12 @@ def process(job, options, root):
             raw_key = keys[0]
         report.stage("publish-transcripts", "done")
         report.stage("start-adaptations", "running")
-        editorial = cloud.api(config, "POST", "/editorial-jobs", json={"gameId": job["gameId"], "rawKey": raw_key})
+        try:
+            editorial = cloud.api(config, "POST", "/editorial-jobs", json={"gameId": job["gameId"], "rawKey": raw_key})
+        except click.ClickException as exc:
+            if str(exc).removeprefix("Panther: ").startswith("A job for session"):
+                write_json(state_file, {"status": "blocked", "rawKey": raw_key, "blockedAt": int(time.time())}, replace=True)
+            raise
         write_json(state_file, {"status": "done", "completedSetJobId": job["jobId"], "rawKey": raw_key, "editorialJobId": editorial["jobId"]}, replace=True)
         report.stage("start-adaptations", "done")
         report.close("done")
