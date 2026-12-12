@@ -10,9 +10,12 @@ attributed evidence. Neither prior reviews nor denser sampling are automatic qua
 See the [delivery retrospective](video-production-lessons.md).
 
 Panther now **executes** a separate finishing workflow after footage selection. This is not a
-new paid-generation state in the transcript/editorial Step Function. The owner’s laptop runs
-FFmpeg and subscription-backed Codex reviews; OpenAI hosts inference. There is no additional AWS
-resource, idle cloud polling, API-key inference, voice cloning or automatic paid retry.
+new paid-generation state in the transcript/editorial Step Function. The owner’s machine runs
+FFmpeg and subscription-backed Antigravity CLI (`agy`) reviews on Gemini 4 Neon (Neon-only
+allowlist, 25% quota floor, 45m stage cap, deferring when signed out or low on quota; sign in once
+on the host with `agy login --no-browser` and paste the browser code within 5 minutes); Google
+hosts inference. There is no additional AWS resource, idle cloud polling, API-key inference, voice
+cloning or automatic paid retry.
 
 ## Process
 
@@ -78,7 +81,7 @@ or synthesize missing dialogue. Mute it and supply independently created/authori
 it. Each cue has an explicit rights note; do not invent consent or license evidence. No TTS,
 source-separation model download or voice-training service is implicitly approved here.
 
-Codex receives selected frame images and structured evidence, **not the soundtrack**. Audio checks
+`agy` (Gemini 4 Neon) receives selected frame images and structured evidence, **not the soundtrack**. Audio checks
 are technical: decoded duration, measured loudness and peak, not perceptual listening or verified
 speech/lip sync. These limits persist in the result and publication provenance. AI_REVIEWED means
 the sampled visual checks passed, not human approval or complete audiovisual certification.
@@ -181,8 +184,8 @@ provenance artifact with full `sourceKeys`/`inputArtifacts`. Final `tv-episode` 
 `video-master` exports point to it, letting the reader traverse to finished original inputs.
 Stems/mix/caption technical files are marked intermediate. Exports share an asset identity, not a
 mutable output list on sources. Actual model/provider/cost for original generation stays on original
-clips; the finishing operation records subscription-backed Codex plus local FFmpeg, not another
-charge for upstream video generation. Machine-specific paths are removed from published JSON.
+clips; the finishing operation records subscription-backed Antigravity Gemini 4 Neon plus local
+FFmpeg, not another charge for upstream video generation. Machine-specific paths are removed from published JSON.
 
 Existing clips remain original footage, not invalid pre-workflow productions. This new derived
 artifact type imposes no invented historical QC, appearance choices or sound-isolation metadata on
@@ -204,9 +207,10 @@ the real subscription reviewer; never enable it in CI or mount personal credenti
   ending-frame support, so Panther rejects that request rather than dropping it.
 - [FFmpeg filters](https://ffmpeg.org/ffmpeg-filters.html): deterministic assembly, mixing,
   ducking, loudness measurement, grading and caption rendering.
-- [Codex non-interactive execution](https://learn.chatgpt.com/docs/non-interactive-mode) and
-  [CLI reference](https://learn.chatgpt.com/docs/developer-commands?surface=cli): fresh sessions,
-  image attachments and structured results. ChatGPT-only auth, tools disabled, no agent credentials.
+- Antigravity CLI (`agy`) on Gemini 4 Neon: fresh sandboxed sessions (`--sandbox`), Neon-only
+  allowlist, 25% quota floor, 45m stage cap, stripped API/cloud credentials, and schema-validated
+  JSON results; sign in once on the host with `agy login --no-browser` (paste the browser code
+  within 5 minutes).
 
 Captioned browser delivery requires an FFmpeg build with the `subtitles` filter
 (libass), in addition to the documented video/audio codecs. Check

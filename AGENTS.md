@@ -234,7 +234,10 @@ Panther is a hobby project. Rapid development beats almost everything else.
   separate from manuscript text; ambiguous names remain unlinked. New entity pages should extend the
   reader's typed resolver, never permit arbitrary artifact-supplied URLs.
 
-- Editorial workflows use fresh subscription-backed Codex stages; never replace the raw transcript
+- Local summary, illustration planning, and video-review stages run via Antigravity CLI (`agy`) on
+  Gemini 4 Neon subscription quota (25% quota floor, Neon-only allowlist, 45m cap, deferring when
+  signed out; sign in once with `agy login --no-browser` and paste the code within 5 minutes).
+  Editorial workflows never replace the raw transcript
   with corrected or dramatized text. Preserve correction evidence, player IDs, uncertainty and capture
   warnings. Novel/video artifacts are adaptations, not new factual context. Read
   `docs/editorial-workflows.md` before changing those pipelines. Video generation remains unauthorized

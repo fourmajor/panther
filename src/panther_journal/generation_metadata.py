@@ -5,14 +5,9 @@ def unknown():
     return {"schemaVersion": 1, "method": "unknown", "cost": {"status": "unknown"}}
 
 
-def subscription(tool="Codex CLI", *, execution="local", provider=None):
+def subscription(tool="Antigravity Gemini 4 Neon", *, execution="local", provider="Google"):
     # Configured subscription defaults can change; do not claim an unobserved model version.
-    resolved_provider = (
-        provider
-        if provider is not None
-        else ("Google" if "Antigravity" in tool or "Gemini" in tool else "OpenAI")
-    )
-    return {"schemaVersion": 1, "method": "ai-assisted", "provider": resolved_provider,
+    return {"schemaVersion": 1, "method": "ai-assisted", "provider": provider,
             "inference": "remote", "execution": execution, "tool": tool,
             "cost": {"status": "subscription"}}
 

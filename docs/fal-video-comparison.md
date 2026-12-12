@@ -11,7 +11,9 @@ $50 base and every plan/reservation, refuses unresolved requests, and is idempot
 approval evidence. No credits are purchased and no top-up setting is changed. Other increases are
 unsupported. A missing extension means the original $50 limit; an invalid audit fails closed.
 This opt-in local CLI does not run in the editorial worker or change AWS infrastructure. Planning
-continues through subscription-backed Codex; fal inference is the separately authorized exception
+and continuity review run via Antigravity CLI (`agy`) on Gemini 4 Neon subscription quota (25%
+quota floor, Neon-only allowlist, 45m cap; sign in once with `agy login --no-browser` and paste the
+code within 5 minutes); fal inference is the separately authorized exception
 for video generation. No paid request is made by installation, `check`, `budget`, `prepare` or `approve`.
 
 ## Credentials and account controls

@@ -6,30 +6,14 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import shutil
-import subprocess
+import sys
 
 import click
 import jsonschema
 
-from panther_journal import cloud, editorial, generation_metadata, model_workflow
+from panther_journal import cloud, editorial, generation_metadata, model_workflow, neon
 from panther_journal.character_details import private_file
 from panther_journal.audio_storage import lock
-
-
-def _codex_base():
-    executable = shutil.which("codex")
-    if not executable:
-        raise click.ClickException("Install Codex CLI and sign in with ChatGPT first.")
-    return [
-        executable,
-        "-c",
-        'forced_login_method="chatgpt"',
-        "-c",
-        'model_provider="openai"',
-        "-c",
-        'approval_policy="never"',
-    ]
 
 
 def reference(config, game, key, maximum):
@@ -171,18 +155,18 @@ def agent(folder, role, inputs, contract):
     )
     if len(prompt.encode()) > 900_000:
         raise click.ClickException("Illustration inputs exceed the complete prompt bound.")
-    command = [*_codex_base(), "exec", "--ignore-user-config", "--ephemeral",
-               "--skip-git-repo-check", "--sandbox", "read-only"]
-    for feature in ("shell_tool", "unified_exec", "apps", "multi_agent", "image_generation"):
-        command.extend(["--disable", feature])
-    command.extend(["-c", 'web_search="disabled"', "--json", "--output-schema", str(schema_path),
-                    "--output-last-message", str(result), "--cd", str(folder), "-"])
-    if model_workflow.run_process(command, folder=folder, log=folder / "agent.jsonl",
-                                  heartbeat=lambda: None, timeout=1800, stdin=prompt):
-        raise model_workflow.Deferred("Subscription stage paused or failed; inspect retained logs. No API-key or paid fallback.")
-    if result.is_symlink() or result.stat().st_size > 2 * 1024**2:
+    model_workflow.agy_call(
+        folder,
+        prompt,
+        result,
+        folder / "agent.jsonl",
+        lambda: None,
+        schema=contract,
+        tag=f"illustration-{role}",
+    )
+    if result.is_symlink() or not result.is_file() or result.stat().st_size > 2 * 1024**2:
         raise ValueError("Invalid illustration result file.")
-    output = json.loads(result.read_text())
+    output = json.loads(result.read_text(encoding="utf-8"))
     jsonschema.validate(output, contract)
     return output
 
@@ -235,12 +219,18 @@ def command(game, chapter_id, work_dir):
     folder.mkdir(exist_ok=True, mode=0o700)
     if folder.is_symlink():
         raise click.ClickException("Illustration work must not be a symbolic link.")
-    # Refuse API-key inference before accessing game data.
-    status = subprocess.run([*_codex_base(), "login", "status"],
-                            env=model_workflow.clean_environment(), capture_output=True,
-                            text=True, timeout=20)
-    if status.returncode or "Logged in using ChatGPT" not in status.stdout + status.stderr:
-        raise click.ClickException("Codex ChatGPT subscription authentication is required.")
+    # Refuse API-key inference and verify Antigravity sign-in + quota before accessing game data.
+    try:
+        neon.model()
+        neon.check_quota(neon.child_env())
+    except neon.NotSignedIn as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(3)
+    except neon.QuotaBelowFloor as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(4)
+    except neon.NeonError as exc:
+        raise click.ClickException(str(exc)) from exc
     if (folder / 'planner.lock').is_symlink():
         raise click.ClickException("Refusing symbolic-link checkpoints.")
     with lock(folder, "planner.lock"):

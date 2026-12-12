@@ -170,8 +170,20 @@ def run_process(command, *, folder, log, heartbeat, timeout, stdin=None, env=Non
                     child.wait()
 
 
-def agent(folder, images, prompt, heartbeat, stage):
+def agy_call(folder, prompt, result_path, log, heartbeat, images=(), schema=None, tag="agent"):
+    """Run one headless agy pass on Gemini 4 Neon after verifying model allowlist and quota."""
     folder = Path(folder).resolve()
+    result_file = Path(result_path)
+    if not result_file.is_absolute():
+        result_file = folder / result_file
+    result_resolved = result_file.resolve()
+    if not result_resolved.is_relative_to(folder):
+        raise click.ClickException("Agent result path must stay inside the job directory.")
+    result_rel = result_resolved.relative_to(folder).as_posix()
+    log_path = Path(log)
+    if not log_path.is_absolute():
+        log_path = folder / log_path
+
     chosen = neon.model()
     timeout_spec = neon.agent_timeout()
     hard_timeout = neon.timeout_seconds(timeout_spec) + STAGE_TIMEOUT_GRACE_SECONDS
@@ -181,16 +193,25 @@ def agent(folder, images, prompt, heartbeat, stage):
     except (neon.NotSignedIn, neon.QuotaBelowFloor) as exc:
         raise Deferred(str(exc)) from exc
 
-    result_path = folder / f"{stage}-result.json"
-    log = folder / f"{stage}.jsonl"
-
     rel_images = []
-    for image in images:
-        img_path = Path(image).resolve()
-        try:
-            rel_images.append(img_path.relative_to(folder).as_posix())
-        except ValueError:
-            rel_images.append(img_path.name)
+    copied_names: set[str] = set()
+    for idx, image in enumerate(images):
+        raw_path = Path(image)
+        if raw_path.is_symlink() or not raw_path.is_file():
+            raise click.ClickException("Agent image input is missing or is a symbolic link.")
+        img_resolved = raw_path.resolve()
+        if img_resolved.is_relative_to(folder):
+            rel_images.append(img_resolved.relative_to(folder).as_posix())
+        else:
+            agent_images = folder / "agent-images"
+            agent_images.mkdir(exist_ok=True, mode=0o700)
+            dest_name = raw_path.name if raw_path.name not in copied_names else f"{idx:03d}-{raw_path.name}"
+            copied_names.add(dest_name)
+            dest = agent_images / dest_name
+            if dest.is_symlink():
+                raise click.ClickException("Agent image destination must not be a symbolic link.")
+            shutil.copyfile(raw_path, dest)
+            rel_images.append(dest.relative_to(folder).as_posix())
 
     sections = [prompt.rstrip()]
     if rel_images:
@@ -198,11 +219,16 @@ def agent(folder, images, prompt, heartbeat, stage):
         sections.append(
             "Open and inspect these image files in the working directory:\n" + image_list
         )
-    sections.append(
-        f"Write your final JSON report to `{result_path.name}` in the working directory matching "
-        'this exact schema with no extra keys: {"passed": boolean, "assessment": string, '
-        '"issues": string[]}.'
-    )
+    if schema is not None:
+        sections.append(
+            f"Write your final JSON result to `{result_rel}` in the working directory matching "
+            "this exact JSON Schema with no extra keys:\n"
+            + json.dumps(schema, ensure_ascii=False)
+        )
+    else:
+        sections.append(
+            f"Write your final JSON result to `{result_rel}` in the working directory."
+        )
     full_prompt = "\n\n".join(sections)
 
     command = [
@@ -220,11 +246,11 @@ def agent(folder, images, prompt, heartbeat, stage):
         "--add-dir",
         str(folder),
     ]
-    start_offset = log.stat().st_size if log.exists() else 0
+    start_offset = log_path.stat().st_size if log_path.exists() else 0
     code = run_process(
-        command, folder=folder, log=log, heartbeat=heartbeat, timeout=hard_timeout, env=env
+        command, folder=folder, log=log_path, heartbeat=heartbeat, timeout=hard_timeout, env=env
     )
-    with log.open("rb") as stream:
+    with log_path.open("rb") as stream:
         stream.seek(start_offset)
         output_text = stream.read().decode("utf-8", errors="replace")
 
@@ -243,8 +269,24 @@ def agent(folder, images, prompt, heartbeat, stage):
     if code or not isinstance(result_event, dict) or result_event.get("status") != "SUCCESS":
         # Never purchase credits, request resets, switch providers, or fall back to an API key.
         raise Deferred(
-            "agy paused or failed. Inspect the private local log; no paid fallback was used."
+            f"agy ({tag}) paused or failed. Inspect the private local log; no paid fallback was used."
         )
+
+
+def agent(folder, images, prompt, heartbeat, stage):
+    folder = Path(folder).resolve()
+    result_path = folder / f"{stage}-result.json"
+    log = folder / f"{stage}.jsonl"
+    agy_call(
+        folder,
+        prompt,
+        result_path,
+        log,
+        heartbeat,
+        images=images,
+        schema=RESULT_SCHEMA,
+        tag=stage,
+    )
     try:
         report = json.loads(result_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:

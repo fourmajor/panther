@@ -36,10 +36,12 @@ local command, not a new completion trigger or a changed in-flight editorial exe
 
 Panther downloads and verifies the immutable chapter, snapshots the game's persisted visual style
 and pins current complete official artwork pairs by character. The planning specialist and a fresh
-review specialist use subscription-authenticated Codex with tools disabled; inference is hosted by
-OpenAI while coordination and evidence stay on the laptop. Player/account rosters and signed media
-URLs are excluded. No image bytes are sent by this text-and-metadata planning stage, and its review
-must not claim visual inspection.
+review specialist run via Antigravity CLI (`agy`) on Gemini 4 Neon subscription quota (Neon-only
+allowlist, 25% quota floor, 45m stage cap, deferring when signed out or low on quota; sign in once
+on the host with `agy login --no-browser` and paste the browser code within 5 minutes); inference
+is hosted by Google while coordination and evidence stay on the host. Player/account rosters and
+signed media URLs are excluded. No image bytes are sent by this text-and-metadata planning stage,
+and its review must not claim visual inspection.
 
 The schema-1 `ChapterIllustrationPlan` is saved locally with its exact input references, a sealed
 input snapshot, subscription generation metadata and retained revisions/reviews. Each proposal
