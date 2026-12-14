@@ -1,0 +1,8 @@
+[Unit]
+Description=Alert Discord when Panther editorial watch fails repeatedly
+
+[Service]
+Type=oneshot
+MemoryMax=64M
+EnvironmentFile=%h/.config/panther-editorial-watch/watch.env
+ExecStart=/usr/bin/python3 %h/panther-editorial-watch/repo/tools/editorial-watch/editorial_watch.py unit-failure

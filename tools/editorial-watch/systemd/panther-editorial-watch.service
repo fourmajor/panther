@@ -1,0 +1,13 @@
+[Unit]
+Description=Panther editorial watch (wake waiting writer and alert on stalls)
+OnFailure=panther-editorial-watch-failure.service
+
+[Service]
+Type=oneshot
+Nice=10
+MemoryMax=128M
+TasksMax=64
+TimeoutStartSec=300
+EnvironmentFile=%h/.config/panther-editorial-watch/watch.env
+Environment=PANTHER_SESSION_CREDENTIAL_FILE=%h/.local/share/panther/session.cred
+ExecStart=/usr/bin/python3 %h/panther-editorial-watch/repo/tools/editorial-watch/editorial_watch.py run
