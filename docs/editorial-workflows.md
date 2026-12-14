@@ -415,6 +415,8 @@ and window-boundary timestamps. It can be selected explicitly for editorial crea
 warnings and unassigned speaker identities; never invent player attribution. Later player
 identification belongs in a separate annotated version. See [browser recording](browser-recording.md).
 
+For an unattended trigger that replaces a periodic polling routine, see [editorial watch](../tools/editorial-watch/README.md).
+
 ## Browser creation requests (workflow 3)
 
 Novel’s **Generate chapter** and Videos’ **Create video project** select one to eight completed
