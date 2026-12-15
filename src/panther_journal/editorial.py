@@ -2236,6 +2236,9 @@ def process(config, root, claim):
                         run_suffix=suffix,
                         catalog=evidence.get("catalog"),
                         cast_lock=prior.get("video-cast-lock"),
+                        source_brief=prior.get("video-source-brief"),
+                        shot_list=prior.get("video-shot-list"),
+                        storyboard_markdown=report.get("markdown"),
                         heartbeat=heartbeat,
                     )
                 except Exception as exc:
