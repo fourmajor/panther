@@ -221,7 +221,7 @@ def records(job, envelope, source, *, context=None, lineage_job_ids=()):
                 "description": by_id[shot_id]["description"],
                 "camera": by_id[shot_id]["camera"],
                 "durationSeconds": by_id[shot_id]["durationSeconds"],
-                "frameKey": None,
+                "frameKey": by_id[shot_id].get("frameKey"),
                 "narration": "",
             }
             for shot_id in scene_shots

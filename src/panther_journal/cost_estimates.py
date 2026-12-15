@@ -12,7 +12,10 @@ TEXT_RATES = {
     'gpt-5-mini': ('0.25', '0.025', '2'),
 }
 IMAGE_RATES = {
-    'gpt-image-2.6-flare': ('5', '8', '30', '0.044'),  # 1024x1024 medium fallback from Dec 6, 2026 comparison
+    # 1024x1024 medium fallback from Dec 6, 2026 comparison.
+    # Measured 2026-12-14 for 1280x720 low/low JPEG storyboard panels (~446 output tokens):
+    # ~$0.019 with one <=384px reference image, ~$0.024 with two (~$0.40-0.50 per 16-20 shot board).
+    'gpt-image-2.6-flare': ('5', '8', '30', '0.044'),
     'gpt-image-2': ('5', '8', '30', '0.053'),
     # Retired / shut down models: last published Standard rates kept for historical assets.
     'gpt-image-1': ('5', '10', '40', '0.042'),  # shut down 2026-10-23
