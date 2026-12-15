@@ -1530,18 +1530,38 @@ def _make_test_png(width=800, height=600, color=(120, 60, 40)):
     return buf.getvalue()
 
 
-def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatch):
+def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatch, caplog):
+    import logging
     from decimal import Decimal
     from io import BytesIO
     from PIL import Image
-    from panther_journal import cloud, storyboard_panels
+    from panther_journal import cloud, neon, storyboard_panels
 
     monkeypatch.syspath_prepend(str(ROOT / "infra/lambda/media-api"))
     asset_metadata = importlib.import_module("asset_metadata")
     episode_destination = importlib.import_module("episode_destination")
 
+    # Env scrubbing removes Runware credentials from subprocess environments.
+    scrubbed = neon.child_env(
+        {
+            "PATH": "/usr/bin",
+            "RUNWARE_API_KEY": "rw-secret",
+            "PANTHER_RUNWARE_KEY_FILE": "/tmp/rw.key",
+        }
+    )
+    assert "RUNWARE_API_KEY" not in scrubbed
+    assert "PANTHER_RUNWARE_KEY_FILE" not in scrubbed
+
     game_id = "test-game"
     portrait_key = f"games/{game_id}/assets/char-aria/original/portrait.png"
+    extra_chars = [
+        {"id": f"char-{i}", "name": f"Companion {i}"}
+        for i in range(1, 5)
+    ]
+    extra_artwork = {
+        f"char-{i}": {"portraitKey": f"games/{game_id}/assets/char-{i}/original/portrait.png"}
+        for i in range(1, 5)
+    }
     catalog = {
         "game": {"id": game_id, "visualStyle": "illustrated-fantasy"},
         "visualStyles": [
@@ -1551,8 +1571,8 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
                 "prompt": "Detailed painted fantasy illustration.",
             }
         ],
-        "characters": [{"id": "aria-vale", "name": "Aria Vale"}],
-        "officialArtwork": {"aria-vale": {"portraitKey": portrait_key}},
+        "characters": [{"id": "aria-vale", "name": "Aria Vale"}, *extra_chars],
+        "officialArtwork": {"aria-vale": {"portraitKey": portrait_key}, **extra_artwork},
     }
     cast_lock = {"markdown": f"Aria Vale: pinned portrait {portrait_key}"}
     job = {
@@ -1562,17 +1582,28 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
         "createdAt": 1700000000,
         "selectedCharacters": [{"characterId": "aria-vale"}],
     }
-    ref_bytes = _make_test_png(800, 600)
+    ref_bytes = _make_test_png(1024, 768)
     panel_jpeg = _make_test_jpeg(1280, 720)
     panel_b64 = base64.b64encode(panel_jpeg).decode("ascii")
 
-    def sample_shots(count=2):
+    secret_token = "rw-test-secret-do-not-leak-987654"
+    key_file = tmp_path / "runware.key"
+    key_file.write_text(f"  {secret_token}\n", encoding="utf-8")
+    symlink_key = tmp_path / "runware-link.key"
+    symlink_key.symlink_to(key_file)
+
+    monkeypatch.delenv(storyboard_panels.FLAG_ENV, raising=False)
+    monkeypatch.delenv(storyboard_panels.KEY_FILE_ENV, raising=False)
+    monkeypatch.delenv(storyboard_panels.KEY_ENV, raising=False)
+
+    def sample_shots(count=2, *, five_chars=False):
+        extra_names = " Companion 1 Companion 2 Companion 3 Companion 4" if five_chars else ""
         return [
             {
                 "sceneId": "scene-1",
                 "shotId": f"shot-{i + 1}",
                 "durationSeconds": 5,
-                "description": f"Aria Vale steps onto the stone bridge in beat {i + 1}.",
+                "description": f"Aria Vale{extra_names} steps onto the stone bridge in beat {i + 1}.",
                 "camera": "Medium wide, slow push-in",
                 "color": "#223344",
                 "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.5}],
@@ -1580,17 +1611,11 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
             for i in range(count)
         ]
 
-    # (a) Flag off by default -> no API calls, no frameKey, sketch fallback.
-    monkeypatch.delenv(storyboard_panels.FLAG_ENV, raising=False)
+    def never_called_transport(url, *, headers, payload, timeout):
+        raise AssertionError("No Runware HTTP call should run here")
+
+    # (a) Flag off by default -> no HTTP calls, no frameKey, sketch fallback.
     assert storyboard_panels.is_enabled() is False
-
-    class NeverCalledImages:
-        def edit(self, **kwargs):
-            raise AssertionError("No image call should run when flag is off")
-
-    class NeverCalledClient:
-        images = NeverCalledImages()
-
     shots_off = sample_shots(2)
     off_summary = storyboard_panels.generate_panels(
         shots_off,
@@ -1600,70 +1625,125 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
         run_suffix="run1",
         catalog=catalog,
         cast_lock=cast_lock,
-        client=NeverCalledClient(),
+        transport=never_called_transport,
         fetch_ref=lambda key: ref_bytes,
     )
     assert off_summary["enabled"] is False
     assert off_summary["generated"] == 0
     assert all("frameKey" not in shot for shot in shots_off)
 
-    # (b) Client raises / refuses -> no frameKey, no retry, never fails stage.
-    fail_calls = []
-
-    class FailingImages:
-        def edit(self, **kwargs):
-            fail_calls.append(kwargs)
-            raise RuntimeError("safety_refusal")
-
-    class FailingClient:
-        images = FailingImages()
-
-    shots_fail = sample_shots(2)
-    fail_summary = storyboard_panels.generate_panels(
-        shots_fail,
+    # (b) Missing key (and symlink key file rejected) -> no call, status skipped/no-key, sketch fallback.
+    shots_nokey = sample_shots(2)
+    nokey_summary = storyboard_panels.generate_panels(
+        shots_nokey,
         config={},
         job=job,
-        folder=tmp_path / "fail",
-        run_suffix="run2",
+        folder=tmp_path / "nokey",
+        run_suffix="run-nokey",
         catalog=catalog,
         cast_lock=cast_lock,
-        client=FailingClient(),
+        transport=never_called_transport,
         fetch_ref=lambda key: ref_bytes,
         enabled=True,
     )
-    assert len(fail_calls) == 2  # Exactly one attempt per shot, no retries.
-    assert fail_summary["generated"] == 0
-    assert fail_summary["failed"] == 2
-    assert all("frameKey" not in shot for shot in shots_fail)
+    assert nokey_summary["status"] == "skipped"
+    assert nokey_summary["reason"] == "no-key"
+    assert nokey_summary["skipped"] == 2
+    assert nokey_summary["generated"] == 0
+    assert all("frameKey" not in shot for shot in shots_nokey)
 
-    # (c) Cost cap stops generation before exceeding the cap.
+    symlink_summary = storyboard_panels.generate_panels(
+        sample_shots(1),
+        config={},
+        job=job,
+        folder=tmp_path / "symlink",
+        run_suffix="run-symlink",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        transport=never_called_transport,
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+        env={storyboard_panels.KEY_FILE_ENV: str(symlink_key)},
+    )
+    assert symlink_summary["status"] == "skipped"
+    assert symlink_summary["reason"] == "no-key"
+
+    # (c) Runware errors entry / HTTP error / NSFWContent -> no frameKey, no retry, never fails stage.
+    monkeypatch.setenv(storyboard_panels.KEY_FILE_ENV, str(key_file))
+    fail_calls = []
+
+    def failing_transport(url, *, headers, payload, timeout):
+        fail_calls.append((url, headers, payload, timeout))
+        idx = len(fail_calls)
+        task_uuid = payload[0]["taskUUID"]
+        if idx == 1:
+            body = json.dumps(
+                {"errors": [{"code": "invalidPrompt", "message": "rejected", "taskUUID": task_uuid}]}
+            ).encode("utf-8")
+            return 200, body
+        if idx == 2:
+            return 503, b'{"errors":[{"code":"serviceUnavailable","message":"busy"}]}'
+        body = json.dumps(
+            {
+                "data": [
+                    {
+                        "taskUUID": task_uuid,
+                        "imageBase64Data": panel_b64,
+                        "cost": 0.0019,
+                        "NSFWContent": True,
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        return 200, body
+
+    shots_fail = sample_shots(3)
+    with caplog.at_level(logging.WARNING, logger="panther_journal.storyboard_panels"):
+        fail_summary = storyboard_panels.generate_panels(
+            shots_fail,
+            config={},
+            job=job,
+            folder=tmp_path / "fail",
+            run_suffix="run2",
+            catalog=catalog,
+            cast_lock=cast_lock,
+            transport=failing_transport,
+            fetch_ref=lambda key: ref_bytes,
+            enabled=True,
+        )
+    assert len(fail_calls) == 3  # Exactly one attempt per shot, no retries.
+    assert fail_summary["generated"] == 0
+    assert fail_summary["failed"] == 3
+    assert [s["reason"] for s in fail_summary["shots"]] == [
+        "invalidPrompt",
+        "serviceUnavailable",
+        "nsfw-flagged",
+    ]
+    assert all("frameKey" not in shot for shot in shots_fail)
+    assert secret_token not in json.dumps(fail_summary)
+    assert secret_token not in caplog.text
+
+    # (d) Cost cap stops generation before exceeding the cap.
     cap_calls = []
 
-    class FakeResponse:
-        def __init__(self, req_id):
-            self._request_id = req_id
+    def ok_transport(sink):
+        def _send(url, *, headers, payload, timeout):
+            sink.append({"url": url, "headers": headers, "payload": payload, "timeout": timeout})
+            task_uuid = payload[0]["taskUUID"]
+            body = json.dumps(
+                {
+                    "data": [
+                        {
+                            "taskUUID": task_uuid,
+                            "imageBase64Data": panel_b64,
+                            "cost": 0.002,
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            return 200, body
 
-        def model_dump(self, mode="json"):
-            return {
-                "model": storyboard_panels.PANEL_MODEL,
-                "data": [{"b64_json": panel_b64}],
-                "usage": {
-                    "input_tokens_details": {"text_tokens": 160, "image_tokens": 600},
-                    "output_tokens": 446,
-                },
-            }
-
-    class RecordingImages:
-        def __init__(self, sink):
-            self.sink = sink
-
-        def edit(self, **kwargs):
-            self.sink.append(kwargs)
-            return FakeResponse(f"req-{len(self.sink)}")
-
-    class RecordingClient:
-        def __init__(self, sink):
-            self.images = RecordingImages(sink)
+        return _send
 
     uploaded = []
 
@@ -1676,9 +1756,9 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
     monkeypatch.setattr(cloud.upload, "callback", fake_upload_callback)
 
     shots_cap = sample_shots(4)
-    # With worst-case estimate $0.04 and cap $0.06: shot 1 runs (actual ~$0.01898),
-    # then 0.01898 + 0.04 = 0.05898 <= 0.06 -> shot 2 runs (~$0.03796 total),
-    # then 0.03796 + 0.04 = 0.07796 > 0.06 -> stops before shot 3.
+    # With worst-case estimate $0.005 and cap $0.008: shot 1 runs ($0.002),
+    # then 0.002 + 0.005 = 0.007 <= 0.008 -> shot 2 runs ($0.004 total),
+    # then 0.004 + 0.005 = 0.009 > 0.008 -> stops before shot 3.
     cap_summary = storyboard_panels.generate_panels(
         shots_cap,
         config={},
@@ -1687,23 +1767,25 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
         run_suffix="run3",
         catalog=catalog,
         cast_lock=cast_lock,
-        client=RecordingClient(cap_calls),
+        transport=ok_transport(cap_calls),
         fetch_ref=lambda key: ref_bytes,
         enabled=True,
-        cap_usd=Decimal("0.06"),
+        cap_usd=Decimal("0.008"),
     )
     assert len(cap_calls) == 2
     assert cap_summary["generated"] == 2
     assert cap_summary["stoppedByCap"] is True
-    assert Decimal(cap_summary["spentUsd"]) <= Decimal("0.06")
+    assert Decimal(cap_summary["spentUsd"]) == Decimal("0.004")
+    assert Decimal(cap_summary["spentUsd"]) <= Decimal("0.008")
     assert "frameKey" in shots_cap[0] and "frameKey" in shots_cap[1]
     assert "frameKey" not in shots_cap[2] and "frameKey" not in shots_cap[3]
 
-    # (d) Success sets frameKey under the game's prefix, downscales refs <= 384px,
-    # records valid provenance, and survives episode_destination -> episode_storyboards.
+    # (e) Success reads key from PANTHER_RUNWARE_KEY_FILE, sets frameKey under the game's prefix,
+    #     sends <= 4 downscaled (<= 512px) data-URI referenceImages, uses runware:400@4 1280x720,
+    #     records valid provenance, never leaks key, and survives episode_destination.
     ok_calls = []
     uploaded.clear()
-    shots_ok = sample_shots(2)
+    shots_ok = sample_shots(2, five_chars=True)
     ok_summary = storyboard_panels.generate_panels(
         shots_ok,
         config={},
@@ -1712,24 +1794,39 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
         run_suffix="run4",
         catalog=catalog,
         cast_lock=cast_lock,
-        client=RecordingClient(ok_calls),
+        transport=ok_transport(ok_calls),
         fetch_ref=lambda key: ref_bytes,
         enabled=True,
     )
     assert len(ok_calls) == 2
     assert ok_summary["generated"] == 2
     assert ok_summary["failed"] == 0
+    assert ok_summary["provider"] == "Runware"
+    assert ok_summary["model"] == "runware:400@4"
     for call in ok_calls:
-        assert call["model"] == "gpt-image-2.6-flare"
-        assert call["quality"] == "low"
-        assert call["complexity"] == "low"
-        assert call["size"] == "1280x720"
-        assert call["output_format"] == "jpeg"
-        assert len(call["image"]) == 1
-        _, ref_jpeg, mime = call["image"][0]
-        assert mime == "image/jpeg"
-        img = Image.open(BytesIO(ref_jpeg))
-        assert max(img.width, img.height) <= 384
+        assert call["url"] == "https://api.runware.ai/v1"
+        assert call["headers"]["Authorization"] == f"Bearer {secret_token}"
+        assert isinstance(call["payload"], list) and len(call["payload"]) == 1
+        task = call["payload"][0]
+        assert task["taskType"] == "imageInference"
+        assert task["model"] == "runware:400@4"
+        assert task["width"] == 1280
+        assert task["height"] == 720
+        assert task["steps"] == 4
+        assert task["outputType"] == "base64Data"
+        assert task["outputFormat"] == "JPG"
+        assert task["includeCost"] is True
+        assert task["numberResults"] == 1
+        assert "safety" not in task
+        assert "CFGScale" not in task
+        refs = task["inputs"]["referenceImages"]
+        assert 1 <= len(refs) <= 4
+        assert len(refs) == 4  # 5 characters matched, capped at 4 references.
+        for ref_uri in refs:
+            assert ref_uri.startswith("data:image/jpeg;base64,")
+            ref_raw = base64.b64decode(ref_uri.split(",", 1)[1])
+            img = Image.open(BytesIO(ref_raw))
+            assert max(img.width, img.height) <= 512
 
     for shot in shots_ok:
         assert shot["frameKey"].startswith(f"games/{game_id}/assets/")
@@ -1738,11 +1835,19 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
     assert len(uploaded) == 2
     _, _, kind, _, meta_doc = uploaded[0]
     assert kind == "storyboard-panel"
-    assert meta_doc["extra"]["generation"]["model"] == "gpt-image-2.6-flare"
-    assert meta_doc["extra"]["generation"]["cost"]["status"] == "estimated"
+    assert meta_doc["extra"]["generation"]["provider"] == "Runware"
+    assert meta_doc["extra"]["generation"]["model"] == "runware:400@4"
+    assert meta_doc["extra"]["generation"]["cost"]["status"] == "billed"
+    assert meta_doc["extra"]["generation"]["cost"]["amount"] == "0.002"
+    assert meta_doc["extra"]["panelGeneration"]["provider"] == "Runware"
+    assert meta_doc["extra"]["panelGeneration"]["model"] == "runware:400@4"
     assert meta_doc["extra"]["panelGeneration"]["size"] == "1280x720"
-    assert meta_doc["extra"]["panelGeneration"]["quality"] == "low"
-    assert meta_doc["extra"]["costEstimate"]["currency"] == "USD"
+    assert meta_doc["extra"]["panelGeneration"]["steps"] == 4
+    assert meta_doc["extra"]["panelGeneration"]["taskUUID"]
+    assert meta_doc["extra"]["panelGeneration"]["costUsd"] == "0.002"
+    assert secret_token not in json.dumps(ok_summary)
+    assert secret_token not in json.dumps(meta_doc)
+    assert secret_token not in caplog.text
 
     source_pin = {
         "key": f"games/{game_id}/assets/editorial-src/original/packets.json",
@@ -1818,6 +1923,11 @@ def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkey
     ref_bytes = _make_test_png(640, 480)
     panel_b64 = base64.b64encode(_make_test_jpeg(1280, 720)).decode("ascii")
 
+    key_file = tmp_path / "runware-e2e.key"
+    key_file.write_text("rw-e2e-test-key\n", encoding="utf-8")
+    monkeypatch.setenv(storyboard_panels.KEY_FILE_ENV, str(key_file))
+    monkeypatch.delenv(storyboard_panels.KEY_ENV, raising=False)
+
     monkeypatch.setattr(
         cloud.upload,
         "callback",
@@ -1826,35 +1936,28 @@ def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkey
         },
     )
 
-    class TwoRefResponse:
-        def __init__(self, req_id):
-            self._request_id = req_id
-
-        def model_dump(self, mode="json"):
-            # ~0.02378 USD per panel (160 text @ $5/M + 1200 image @ $8/M + 446 output @ $30/M).
-            return {
-                "model": storyboard_panels.PANEL_MODEL,
-                "data": [{"b64_json": panel_b64}],
-                "usage": {
-                    "input_tokens_details": {"text_tokens": 160, "image_tokens": 1200},
-                    "output_tokens": 446,
-                },
-            }
-
-    class FakeImages:
+    class FakeRunwareTransport:
         def __init__(self, *, fail=False):
             self.fail = fail
             self.calls = 0
 
-        def edit(self, **kwargs):
+        def __call__(self, url, *, headers, payload, timeout):
             self.calls += 1
             if self.fail:
-                raise RuntimeError("provider_error")
-            return TwoRefResponse(f"req-{self.calls}")
-
-    class FakeClient:
-        def __init__(self, *, fail=False):
-            self.images = FakeImages(fail=fail)
+                raise TimeoutError("provider_timeout")
+            task_uuid = payload[0]["taskUUID"]
+            body = json.dumps(
+                {
+                    "data": [
+                        {
+                            "taskUUID": task_uuid,
+                            "imageBase64Data": panel_b64,
+                            "cost": 0.002,
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            return 200, body
 
     # 1. Real downstream path: video-storyboards -> generate_panels -> creative_content /
     #    trim_prior_stages -> video-generation-packets (autonomous_stage) -> episode_destination.
@@ -1941,7 +2044,7 @@ def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkey
         run_suffix="run-e2e",
         catalog=catalog,
         cast_lock=cast_lock,
-        client=FakeClient(),
+        transport=FakeRunwareTransport(),
         fetch_ref=lambda key: ref_bytes,
         enabled=True,
     )
@@ -1996,7 +2099,7 @@ def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkey
         sb_payload["shots"][1]["frameKey"],
     ]
 
-    # 2. 20-shot storyboard at ~$0.024/panel completes under the default $0.75 cap.
+    # 2. 20-shot storyboard at $0.002/panel ($0.04 total) completes well under the default $0.75 cap.
     twenty_shots = [
         {
             "sceneId": "scene-1",
@@ -2009,7 +2112,7 @@ def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkey
         }
         for i in range(20)
     ]
-    ok_20_client = FakeClient()
+    ok_20_transport = FakeRunwareTransport()
     ok_20_summary = storyboard_panels.generate_panels(
         twenty_shots,
         config={},
@@ -2018,18 +2121,19 @@ def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkey
         run_suffix="run20",
         catalog=catalog,
         cast_lock=cast_lock,
-        client=ok_20_client,
+        transport=ok_20_transport,
         fetch_ref=lambda key: ref_bytes,
         enabled=True,
     )
-    assert ok_20_client.images.calls == 20
+    assert ok_20_transport.calls == 20
     assert ok_20_summary["generated"] == 20
     assert ok_20_summary["stoppedByCap"] is False
+    assert Decimal(ok_20_summary["spentUsd"]) == Decimal("0.04")
     assert Decimal(ok_20_summary["spentUsd"]) <= storyboard_panels.DEFAULT_COST_CAP_USD
     assert all(s["frameKey"].startswith(f"games/{game_id}/assets/") for s in twenty_shots)
 
-    # 3. 20-shot storyboard where every call fails still never exceeds default $0.75 cap
-    #    (conservative $0.04 accounting stops at 18 * $0.04 = $0.72).
+    # 3. 20-shot storyboard where every call times out still enforces conservative $0.005 accounting
+    #    and stops before exceeding the configured cap (18 * $0.005 = $0.09 under a $0.09 cap).
     twenty_fail_shots = [
         {
             "sceneId": "scene-1",
@@ -2042,7 +2146,7 @@ def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkey
         }
         for i in range(20)
     ]
-    fail_20_client = FakeClient(fail=True)
+    fail_20_transport = FakeRunwareTransport(fail=True)
     fail_20_summary = storyboard_panels.generate_panels(
         twenty_fail_shots,
         config={},
@@ -2051,16 +2155,17 @@ def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkey
         run_suffix="run20f",
         catalog=catalog,
         cast_lock=cast_lock,
-        client=fail_20_client,
+        transport=fail_20_transport,
         fetch_ref=lambda key: ref_bytes,
         enabled=True,
+        cap_usd=Decimal("0.09"),
     )
-    assert fail_20_client.images.calls == 18
+    assert fail_20_transport.calls == 18
     assert fail_20_summary["failed"] == 18
     assert fail_20_summary["skipped"] == 2
     assert fail_20_summary["stoppedByCap"] is True
-    assert Decimal(fail_20_summary["spentUsd"]) == Decimal("0.72")
-    assert Decimal(fail_20_summary["spentUsd"]) <= storyboard_panels.DEFAULT_COST_CAP_USD
+    assert Decimal(fail_20_summary["spentUsd"]) == Decimal("0.09")
+    assert Decimal(fail_20_summary["spentUsd"]) <= Decimal("0.09")
     assert all("frameKey" not in s for s in twenty_fail_shots)
 
     # 4. Editorial stage logs warning and records failure instead of silently swallowing.

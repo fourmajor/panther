@@ -1,44 +1,57 @@
-"""Optional low-cost storyboard shot panel images via OpenAI Images edits.
+"""Optional low-cost storyboard shot panel images via Runware FLUX.2 [klein] 4B.
 
 Disabled by default (PANTHER_STORYBOARD_PANEL_IMAGES). One attempt per shot,
 strict per-storyboard cost cap, no retries and no second-model fallback. Any
-failure, refusal, missing reference, or cap hit leaves shot["frameKey"] unset
-so the UI falls back to the inline stick-figure SVG sketch.
+failure, refusal, NSFW flag, missing key, missing reference, or cap hit leaves
+shot["frameKey"] unset so the UI falls back to the inline stick-figure SVG sketch.
 """
 
 from __future__ import annotations
 
 import base64
+from decimal import Decimal, InvalidOperation
 import hashlib
 from io import BytesIO
+import json
+import logging
 import os
 from pathlib import Path
 import re
-from decimal import Decimal, InvalidOperation
+import stat
 from urllib.parse import urlparse
+import uuid
 
 from PIL import Image
 import requests
 
-from panther_journal import asset_generation, cloud, cost_estimates
+from panther_journal import cloud
 from panther_journal.audio_storage import write_json
+
+logger = logging.getLogger(__name__)
 
 FLAG_ENV = "PANTHER_STORYBOARD_PANEL_IMAGES"
 CAP_ENV = "PANTHER_STORYBOARD_PANEL_CAP_USD"
+KEY_FILE_ENV = "PANTHER_RUNWARE_KEY_FILE"
+KEY_ENV = "RUNWARE_API_KEY"
 
-PANEL_MODEL = asset_generation.DEFAULT_IMAGE_MODEL  # gpt-image-2.6-flare
-PANEL_QUALITY = "low"
-PANEL_COMPLEXITY = "low"
-PANEL_SIZE = "1280x720"
-PANEL_FORMAT = "jpeg"
+RUNWARE_API_URL = "https://api.runware.ai/v1"
+PANEL_PROVIDER = "Runware"
+PANEL_MODEL = "runware:400@4"
+PANEL_WIDTH = 1280
+PANEL_HEIGHT = 720
+PANEL_SIZE = f"{PANEL_WIDTH}x{PANEL_HEIGHT}"
+PANEL_STEPS = 4
+PANEL_OUTPUT_FORMAT = "JPG"
+DEFAULT_TIMEOUT_SECONDS = 120
 
 DEFAULT_COST_CAP_USD = Decimal("0.75")
-# Measured 2026-12-14: ~$0.019 with 1 ref, ~$0.024 with 2 refs (~446 output tokens).
-# Conservative per-panel reservation ceiling (up to 3 refs + prompt headroom).
-WORST_CASE_PANEL_USD = Decimal("0.04")
+# As of 2026-12-15: Runware FLUX.2 [klein] 4B is ~$0.0011-$0.0021/panel with references.
+# Conservative worst-case per-panel reservation ceiling.
+WORST_CASE_PANEL_USD = Decimal("0.005")
 
-MAX_REFS = 3
-MAX_REF_LONG_SIDE = 384
+MAX_REFS = 4
+MAX_REF_LONG_SIDE = 512
+MAX_PROMPT_CHARS = 10_000
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 _ASSET_KEY_RE = re.compile(
@@ -66,6 +79,65 @@ def cost_cap(env: dict[str, str] | None = None) -> Decimal:
     if not value.is_finite() or value <= 0:
         return Decimal("0")
     return value
+
+
+def load_api_key(env: dict[str, str] | None = None) -> str | None:
+    """Read the Runware API key from PANTHER_RUNWARE_KEY_FILE (preferred) or RUNWARE_API_KEY.
+
+    When PANTHER_RUNWARE_KEY_FILE is set, it must point to a regular, non-symlink file.
+    Returns None when no valid key is available. Never logs or raises the key value.
+    """
+    source = os.environ if env is None else env
+    key_file = str(source.get(KEY_FILE_ENV, "")).strip()
+    if key_file:
+        try:
+            st = os.lstat(key_file)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                logger.warning(
+                    "Storyboard panel Runware key file is not a regular non-symlink file"
+                )
+                return None
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(key_file, flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    return None
+                with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                    fd = -1
+                    key = handle.read(4096).strip()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if not key:
+                logger.warning("Storyboard panel Runware key file is empty")
+                return None
+            return key
+        except OSError as exc:
+            logger.warning(
+                "Storyboard panel Runware key file could not be read (%s)",
+                type(exc).__name__,
+            )
+            return None
+
+    raw = str(source.get(KEY_ENV, "")).strip()
+    return raw or None
+
+
+def _format_usd(amount: Decimal) -> str:
+    return format(amount.quantize(Decimal("0.00000001")), "f").rstrip("0").rstrip(".") or "0"
+
+
+def _parse_cost_usd(value: object) -> Decimal | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        dec = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return dec
 
 
 def _valid_game_image_key(key: object, game_id: str) -> bool:
@@ -145,7 +217,10 @@ def _character_reference_index(
         if cast_markdown and not keys:
             name_terms = [t for t in {name, cid} if t]
             for line in cast_markdown.splitlines():
-                if any(re.search(rf"\b{re.escape(term)}\b", line, re.IGNORECASE) for term in name_terms):
+                if any(
+                    re.search(rf"\b{re.escape(term)}\b", line, re.IGNORECASE)
+                    for term in name_terms
+                ):
                     for match in _ASSET_KEY_RE.findall(line):
                         if _valid_game_image_key(match, game_id) and match not in keys:
                             keys.append(match)
@@ -300,7 +375,56 @@ def build_prompt(shot: dict, catalog: dict | None) -> str:
     camera = str(shot.get("camera") or "").strip()
     if camera:
         parts.append(f"Camera: {camera}")
-    return "\n".join(parts)
+    return "\n".join(parts)[:MAX_PROMPT_CHARS]
+
+
+def _default_transport(
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: list[dict],
+    timeout: int,
+) -> tuple[int, bytes]:
+    reply = requests.post(
+        url,
+        headers=headers,
+        json=payload,
+        timeout=(15, timeout),
+        allow_redirects=False,
+    )
+    return reply.status_code, reply.content
+
+
+def _build_runware_task(
+    *,
+    task_uuid: str,
+    prompt: str,
+    ref_data_uris: list[str],
+) -> dict:
+    task: dict = {
+        "taskType": "imageInference",
+        "taskUUID": task_uuid,
+        "model": PANEL_MODEL,
+        "positivePrompt": prompt[:MAX_PROMPT_CHARS],
+        "width": PANEL_WIDTH,
+        "height": PANEL_HEIGHT,
+        "steps": PANEL_STEPS,
+        "outputType": "base64Data",
+        "outputFormat": PANEL_OUTPUT_FORMAT,
+        "includeCost": True,
+        "numberResults": 1,
+    }
+    if ref_data_uris:
+        task["inputs"] = {"referenceImages": ref_data_uris[:MAX_REFS]}
+    return task
+
+
+def _sanitize_reason(code: object, fallback: str) -> str:
+    if isinstance(code, str):
+        cleaned = re.sub(r"[^A-Za-z0-9._:-]+", "_", code.strip())[:64]
+        if cleaned:
+            return cleaned
+    return fallback
 
 
 def _upload_panel(
@@ -311,11 +435,8 @@ def _upload_panel(
     shot: dict,
     run_suffix: str,
     ref_keys: list[str],
-    request_meta: dict,
-    response_model: str,
-    request_id: str | None,
-    usage: dict | None,
-    estimate: dict | None,
+    task_uuid: str,
+    cost_usd: Decimal | None,
 ) -> str:
     asset_id = f"editorial-{job['jobId'][:32]}-{run_suffix}"
     key = f"games/{job['gameId']}/assets/{asset_id}/original/{panel_path.name}"
@@ -334,24 +455,26 @@ def _upload_panel(
     if (job.get("creation") or {}).get("storyboardShotRef"):
         scene_metadata["storyboardShotRef"] = job["creation"]["storyboardShotRef"]
 
+    cost_str = _format_usd(cost_usd) if cost_usd is not None else None
     generation: dict = {
         "schemaVersion": 1,
         "method": "ai",
-        "provider": "OpenAI",
-        "model": response_model,
+        "provider": PANEL_PROVIDER,
+        "model": PANEL_MODEL,
         "inference": "remote",
         "execution": "local",
-        "tool": "OpenAI Images API",
+        "tool": "Runware API",
         "cost": {"status": "unknown"},
     }
-    if estimate and isinstance(estimate.get("amount"), str):
-        evidence_tag = f"OpenAI Images API {request_id}" if request_id else "OpenAI Images API usage"
+    if cost_str is not None:
         generation["cost"] = {
-            "status": "estimated",
-            "amount": estimate["amount"],
-            "currency": estimate.get("currency", "USD"),
+            "status": "billed",
+            "amount": cost_str,
+            "currency": "USD",
         }
-        generation["evidence"] = f"{evidence_tag} ({PANEL_SIZE}, {PANEL_QUALITY})"[:200]
+        generation["evidence"] = (
+            f"Runware API task {task_uuid} ({PANEL_SIZE}, steps={PANEL_STEPS})"
+        )[:200]
 
     extra: dict = {
         "generation": generation,
@@ -362,18 +485,16 @@ def _upload_panel(
         "artifactType": "storyboard-panel",
         "reviewStatus": "ai-reviewed-unverified",
         "panelGeneration": {
-            "model": response_model,
-            "quality": request_meta["quality"],
-            "complexity": request_meta["complexity"],
-            "size": request_meta["size"],
-            "outputFormat": request_meta["output_format"],
-            "requestId": request_id,
-            "usage": usage,
+            "provider": PANEL_PROVIDER,
+            "model": PANEL_MODEL,
+            "size": PANEL_SIZE,
+            "steps": PANEL_STEPS,
+            "outputFormat": PANEL_OUTPUT_FORMAT,
+            "taskUUID": task_uuid,
+            "costUsd": cost_str,
             "referenceKeys": ref_keys,
         },
     }
-    if estimate:
-        extra["costEstimate"] = estimate
 
     meta_path = panel_path.parent / f"{panel_path.name}.metadata.json"
     write_json(
@@ -397,17 +518,6 @@ def _upload_panel(
     return key
 
 
-def _extract_response(output) -> tuple[dict, str | None]:
-    if hasattr(output, "model_dump"):
-        payload = output.model_dump(mode="json")
-    elif isinstance(output, dict):
-        payload = output
-    else:
-        raise ValueError("Unexpected OpenAI Images API response type")
-    request_id = getattr(output, "_request_id", None) or payload.get("requestId")
-    return payload, request_id
-
-
 def generate_panels(
     shots: list[dict],
     *,
@@ -418,28 +528,30 @@ def generate_panels(
     catalog: dict | None = None,
     cast_lock: dict | None = None,
     heartbeat=None,
-    client=None,
+    transport=None,
     fetch_ref=None,
     upload_panel=None,
     enabled: bool | None = None,
     cap_usd: Decimal | None = None,
     panel_estimate_usd: Decimal = WORST_CASE_PANEL_USD,
+    env: dict[str, str] | None = None,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict:
     """Optionally generate and upload storyboard panel JPEGs, mutating shot['frameKey'] on success.
 
-    Never raises for panel-level errors, refusals, missing refs, missing credentials, or cap hits.
-    Returns a summary dict of panel generation outcomes and tracked USD spend.
+    Never raises for panel-level errors, refusals, NSFW flags, missing refs, missing credentials,
+    or cap hits. Returns a summary dict of panel generation outcomes and tracked USD spend.
     """
-    is_on = is_enabled() if enabled is None else bool(enabled)
-    cap = cost_cap() if cap_usd is None else Decimal(str(cap_usd))
+    is_on = is_enabled(env) if enabled is None else bool(enabled)
+    cap = cost_cap(env) if cap_usd is None else Decimal(str(cap_usd))
     summary: dict = {
         "enabled": is_on,
+        "provider": PANEL_PROVIDER,
         "model": PANEL_MODEL,
-        "quality": PANEL_QUALITY,
-        "complexity": PANEL_COMPLEXITY,
         "size": PANEL_SIZE,
-        "outputFormat": PANEL_FORMAT,
-        "capUsd": str(cap),
+        "steps": PANEL_STEPS,
+        "outputFormat": PANEL_OUTPUT_FORMAT,
+        "capUsd": _format_usd(cap) if cap > 0 else "0",
         "spentUsd": "0",
         "generated": 0,
         "skipped": 0,
@@ -450,62 +562,81 @@ def generate_panels(
     if not is_on or not shots or cap <= 0:
         return summary
 
+    api_key = load_api_key(env)
+    if not api_key:
+        logger.warning(
+            "Skipping storyboard panel generation for job %s: no Runware key configured",
+            job.get("jobId"),
+        )
+        summary["status"] = "skipped"
+        summary["reason"] = "no-key"
+        summary["skipped"] = len(shots)
+        summary["shots"] = [
+            {
+                "shotId": str(shot.get("shotId") or f"shot-{index + 1}"),
+                "status": "skipped",
+                "reason": "no-key",
+            }
+            for index, shot in enumerate(shots)
+        ]
+        return summary
+
     game_id = job["gameId"]
     spent = Decimal("0")
     ref_cache_dir = folder / "panel-refs"
     panels_dir = folder / "panels"
     fetch = fetch_ref or (lambda key: _fetch_reference_bytes(config, key, ref_cache_dir))
     do_upload = upload_panel or _upload_panel
-
-    api = client
-    if api is None:
-        try:
-            api = asset_generation.api_client()
-        except Exception as exc:
-            summary["failed"] = len(shots)
-            summary["error"] = f"{type(exc).__name__}: {exc}"
-            return summary
+    send = transport or _default_transport
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
 
     for index, shot in enumerate(shots):
         shot_id = str(shot.get("shotId") or f"shot-{index + 1}")
         if spent + panel_estimate_usd > cap:
             summary["stoppedByCap"] = True
             summary["skipped"] += 1
-            summary["shots"].append({"shotId": shot_id, "status": "skipped", "reason": "cap-reached"})
+            summary["shots"].append(
+                {"shotId": shot_id, "status": "skipped", "reason": "cap-reached"}
+            )
             continue
 
         ref_keys = select_shot_references(shot, game_id, catalog, cast_lock, max_refs=MAX_REFS)
         if not ref_keys:
             summary["skipped"] += 1
-            summary["shots"].append({"shotId": shot_id, "status": "skipped", "reason": "missing-refs"})
+            summary["shots"].append(
+                {"shotId": shot_id, "status": "skipped", "reason": "missing-refs"}
+            )
             continue
 
-        ref_images: list[tuple[str, bytes, str]] = []
+        ref_data_uris: list[str] = []
         used_ref_keys: list[str] = []
-        for ref_index, ref_key in enumerate(ref_keys):
+        for ref_key in ref_keys:
             try:
                 raw_ref = fetch(ref_key)
                 scaled = downscale_reference(raw_ref)
-                ref_images.append((f"ref-{ref_index}.jpg", scaled, "image/jpeg"))
+                b64_ref = base64.b64encode(scaled).decode("ascii")
+                ref_data_uris.append(f"data:image/jpeg;base64,{b64_ref}")
                 used_ref_keys.append(ref_key)
             except Exception:
                 continue
 
-        if not ref_images:
+        if not ref_data_uris:
             summary["skipped"] += 1
-            summary["shots"].append({"shotId": shot_id, "status": "skipped", "reason": "missing-refs"})
+            summary["shots"].append(
+                {"shotId": shot_id, "status": "skipped", "reason": "missing-refs"}
+            )
             continue
 
         prompt = build_prompt(shot, catalog)
-        request_params = {
-            "model": PANEL_MODEL,
-            "prompt": prompt,
-            "n": 1,
-            "size": PANEL_SIZE,
-            "quality": PANEL_QUALITY,
-            "complexity": PANEL_COMPLEXITY,
-            "output_format": PANEL_FORMAT,
-        }
+        task_uuid = str(uuid.uuid4())
+        task = _build_runware_task(
+            task_uuid=task_uuid,
+            prompt=prompt,
+            ref_data_uris=ref_data_uris,
+        )
 
         if heartbeat:
             try:
@@ -514,30 +645,117 @@ def generate_panels(
                 pass
 
         try:
-            output = api.images.edit(image=ref_images, **request_params)
-            response, request_id = _extract_response(output)
+            status_code, body_bytes = send(
+                RUNWARE_API_URL,
+                headers=headers,
+                payload=[task],
+                timeout=timeout_seconds,
+            )
         except Exception as exc:
-            # Uncertain billing outcome on failed/refused call: count conservatively, never retry.
+            # Uncertain billing outcome on network/timeout error: count conservatively, never retry.
             spent += panel_estimate_usd
+            reason = type(exc).__name__
+            logger.warning(
+                "Storyboard panel request failed for job %s shot %s (%s)",
+                job.get("jobId"),
+                shot_id,
+                reason,
+            )
             summary["failed"] += 1
             summary["shots"].append(
-                {"shotId": shot_id, "status": "failed", "reason": type(exc).__name__}
+                {"shotId": shot_id, "status": "failed", "reason": reason, "taskUUID": task_uuid}
             )
             continue
 
-        usage = response.get("usage") if isinstance(response.get("usage"), dict) else None
-        response_model = response.get("model") or PANEL_MODEL
-        estimate = cost_estimates.openai(response_model, usage, request_params)
-        if estimate and isinstance(estimate.get("amount"), str):
-            spent += Decimal(estimate["amount"])
+        try:
+            response = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+            if not isinstance(response, dict):
+                raise ValueError("Unexpected Runware response JSON")
+        except Exception as exc:
+            if status_code >= 500 or status_code == 429 or status_code == 200:
+                spent += panel_estimate_usd
+            reason = f"http-{status_code}" if status_code >= 400 else type(exc).__name__
+            logger.warning(
+                "Storyboard panel response invalid for job %s shot %s (%s)",
+                job.get("jobId"),
+                shot_id,
+                reason,
+            )
+            summary["failed"] += 1
+            summary["shots"].append(
+                {"shotId": shot_id, "status": "failed", "reason": reason, "taskUUID": task_uuid}
+            )
+            continue
+
+        errors = response.get("errors")
+        if status_code >= 400 or (isinstance(errors, list) and len(errors) > 0):
+            if status_code >= 500 or status_code == 429:
+                spent += panel_estimate_usd
+            err_code = None
+            if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                err_code = errors[0].get("code")
+            reason = (
+                _sanitize_reason(err_code, f"http-{status_code}")
+                if err_code
+                else f"http-{status_code}" if status_code >= 400 else "runware-error"
+            )
+            logger.warning(
+                "Storyboard panel rejected for job %s shot %s (%s)",
+                job.get("jobId"),
+                shot_id,
+                reason,
+            )
+            summary["failed"] += 1
+            summary["shots"].append(
+                {"shotId": shot_id, "status": "failed", "reason": reason, "taskUUID": task_uuid}
+            )
+            continue
+
+        data_list = response.get("data")
+        item = data_list[0] if isinstance(data_list, list) and len(data_list) == 1 and isinstance(data_list[0], dict) else None
+        actual_cost = _parse_cost_usd(item.get("cost")) if item else None
+        if actual_cost is not None:
+            spent += actual_cost
         else:
             spent += panel_estimate_usd
 
+        if item is None:
+            logger.warning(
+                "Storyboard panel response missing image data for job %s shot %s",
+                job.get("jobId"),
+                shot_id,
+            )
+            summary["failed"] += 1
+            summary["shots"].append(
+                {
+                    "shotId": shot_id,
+                    "status": "failed",
+                    "reason": "missing-image",
+                    "taskUUID": task_uuid,
+                }
+            )
+            continue
+
+        if item.get("NSFWContent") is True:
+            logger.warning(
+                "Storyboard panel flagged NSFW for job %s shot %s",
+                job.get("jobId"),
+                shot_id,
+            )
+            summary["failed"] += 1
+            summary["shots"].append(
+                {
+                    "shotId": shot_id,
+                    "status": "failed",
+                    "reason": "nsfw-flagged",
+                    "taskUUID": task_uuid,
+                    "costUsd": _format_usd(actual_cost) if actual_cost is not None else None,
+                }
+            )
+            continue
+
         try:
-            data_list = response.get("data")
-            if not isinstance(data_list, list) or len(data_list) != 1:
-                raise ValueError("Image provider returned no panel image")
-            b64 = data_list[0].get("b64_json") if isinstance(data_list[0], dict) else None
+            b64 = item.get("imageBase64Data")
             if not isinstance(b64, str) or not b64:
                 raise ValueError("Image provider returned no base64 payload")
             raw_jpeg = validate_jpeg(base64.b64decode(b64, validate=True))
@@ -554,11 +772,8 @@ def generate_panels(
                 shot=shot,
                 run_suffix=run_suffix,
                 ref_keys=used_ref_keys,
-                request_meta=request_params,
-                response_model=response_model,
-                request_id=request_id,
-                usage=usage,
-                estimate=estimate,
+                task_uuid=task_uuid,
+                cost_usd=actual_cost,
             )
             if not _valid_game_image_key(frame_key, game_id):
                 raise ValueError("Uploaded panel key is outside the scene's game")
@@ -569,16 +784,25 @@ def generate_panels(
                     "shotId": shot_id,
                     "status": "generated",
                     "frameKey": frame_key,
-                    "model": response_model,
-                    "costUsd": estimate["amount"] if estimate else None,
+                    "provider": PANEL_PROVIDER,
+                    "model": PANEL_MODEL,
+                    "taskUUID": task_uuid,
+                    "costUsd": _format_usd(actual_cost) if actual_cost is not None else None,
                     "referenceKeys": used_ref_keys,
                 }
             )
         except Exception as exc:
+            reason = type(exc).__name__
+            logger.warning(
+                "Storyboard panel processing/upload failed for job %s shot %s (%s)",
+                job.get("jobId"),
+                shot_id,
+                reason,
+            )
             summary["failed"] += 1
             summary["shots"].append(
-                {"shotId": shot_id, "status": "failed", "reason": type(exc).__name__}
+                {"shotId": shot_id, "status": "failed", "reason": reason, "taskUUID": task_uuid}
             )
 
-    summary["spentUsd"] = format(spent.quantize(Decimal("0.00000001")), "f").rstrip("0").rstrip(".") or "0"
+    summary["spentUsd"] = _format_usd(spent)
     return summary

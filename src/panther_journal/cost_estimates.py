@@ -13,8 +13,8 @@ TEXT_RATES = {
 }
 IMAGE_RATES = {
     # 1024x1024 medium fallback from Dec 6, 2026 comparison.
-    # Measured 2026-12-14 for 1280x720 low/low JPEG storyboard panels (~446 output tokens):
-    # ~$0.019 with one <=384px reference image, ~$0.024 with two (~$0.40-0.50 per 16-20 shot board).
+    # Storyboard panels moved to Runware FLUX.2 [klein] 4B (runware:400@4) as of 2026-12-15:
+    # ~$0.002/panel (~$0.0011-0.0021 with references; ~$0.02-0.04 per 16-20 shot storyboard).
     'gpt-image-2.6-flare': ('5', '8', '30', '0.044'),
     'gpt-image-2': ('5', '8', '30', '0.053'),
     # Retired / shut down models: last published Standard rates kept for historical assets.
