@@ -2187,3 +2187,140 @@ def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkey
     with caplog.at_level(logging.WARNING, logger="panther_journal.editorial"):
         ed.logger.warning("Storyboard panel generation failed for job %s: %s", job["jobId"], "Boom")
     assert "Storyboard panel generation failed" in caplog.text
+
+
+def test_storyboard_panels_prompt_creature_lookup_and_action_order():
+    from panther_journal import storyboard_panels
+
+    catalog = {
+        "game": {"id": "test-game", "visualStyle": "comic-ink"},
+        "visualStyles": [
+            {
+                "id": "comic-ink",
+                "label": "Comic ink",
+                "prompt": "Crisp graphic-novel linework with cel-shaded shadows.",
+            }
+        ],
+        "characters": [{"id": "aria-vale", "name": "Aria Vale"}],
+    }
+    cast_lock = {
+        "characters": [
+            {
+                "characterId": "aria-vale",
+                "name": "Aria Vale",
+                "identityBlock": "Tall ranger in a weathered green cloak.",
+            }
+        ]
+    }
+
+    action_body = "Aria Vale on his back as the wolf pins him, blood on his torn sleeve."
+    shot = {
+        "shotId": "shot-1",
+        "sceneId": "scene-1",
+        "description": f"First frame: {action_body} Transition: cut to wide.",
+        "camera": "Low-angle medium shot",
+        "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.6}],
+    }
+    prompt = storyboard_panels.build_prompt(
+        shot,
+        catalog,
+        cast_lock=cast_lock,
+        scene_context=(
+            "A frozen hall. Gigantic frost wolves with ice in their fur prowl the shadows. "
+            "A wolf lunges across the stone."
+        ),
+    )
+
+    lines = prompt.splitlines()
+    assert lines[0] == "Single 16:9 cinematic image."
+    assert lines[1] == f"Action (depict exactly): {action_body}"
+    assert "First frame:" not in prompt
+    assert "Transition:" not in prompt
+
+    creatures_lines = [line for line in lines if line.startswith("Creatures: ")]
+    assert len(creatures_lines) == 1
+    assert "Gigantic frost wolves with ice in their fur" in creatures_lines[0]
+    assert len(creatures_lines[0]) <= 600
+
+    style_text = "Visual style: Crisp graphic-novel linework with cel-shaded shadows."
+    assert style_text in prompt
+    assert prompt.index(action_body) < prompt.index("Camera: Low-angle medium shot")
+    assert prompt.index("Camera: Low-angle medium shot") < prompt.index("Creatures: ")
+    assert prompt.index("Creatures: ") < prompt.index("Characters:\n")
+    assert prompt.index("Characters:\n") < prompt.index(style_text)
+    assert prompt.index(style_text) < prompt.index("Composition:")
+
+    # Prefers the most descriptive sentence for singular/plural matches, ignores stopwords
+    # and distractors (reference-sheet boilerplate, object/dagger notes, pure action lines),
+    # and joins multiple creatures with a space (no ".;" artefacts).
+    hound_prompt = storyboard_panels.build_prompt(
+        {
+            "shotId": "shot-2",
+            "description": (
+                "Aria Vale on his back in the ash with the hound standing on his chest, "
+                "its jowls snapping near his face while its teeth wrench at his arm and thigh; "
+                "his boots scrape the floor as one of them flashes a dagger."
+            ),
+        },
+        catalog,
+        cast_lock={
+            **cast_lock,
+            "markdown": (
+                "Each sheet is a face-on head-and-shoulders view plus front, three-quarter "
+                "and back full-length views on neutral grey.\n"
+                "**Dagger**: One of them is the newly found dark-metal adamantine dagger.\n"
+            ),
+        },
+        scene_context=(
+            "A scorched room. Gigantic hell hounds with smoke at their jowls and "
+            "ember-lit runnels in their hides. "
+            "One of them is the newly found dark-metal adamantine dagger. "
+            "A cone of fire; a hound seizes Aria Vale in its jaws and shakes him while "
+            "a second drags him down, savages his arm and thigh."
+        ),
+    )
+    hound_creatures = [line for line in hound_prompt.splitlines() if line.startswith("Creatures: ")]
+    assert len(hound_creatures) == 1
+    assert hound_creatures[0] == (
+        "Creatures: Gigantic hell hounds with smoke at their jowls and "
+        "ember-lit runnels in their hides."
+    )
+    assert "face-on" not in hound_creatures[0]
+    assert "dagger" not in hound_creatures[0].lower()
+    assert "cone of fire" not in hound_creatures[0].lower()
+    assert ".;" not in hound_creatures[0]
+
+    # Multiple creatures: at most 2 sentences, best descriptive first, joined with " ".
+    multi_prompt = storyboard_panels.build_prompt(
+        {
+            "shotId": "shot-3",
+            "description": "The wolf lunges past the wraiths while the drake circles above.",
+        },
+        catalog,
+        cast_lock=cast_lock,
+        scene_context=(
+            "A crimson drake circles above. "
+            "Gigantic frost wolves with ice in their fur and jagged claws prowl the ridge. "
+            "Shadowy wraiths with tattered cloaks and hollow glowing eyes drift behind."
+        ),
+    )
+    multi_creatures = [line for line in multi_prompt.splitlines() if line.startswith("Creatures: ")]
+    assert len(multi_creatures) == 1
+    assert ".;" not in multi_creatures[0]
+    assert "Gigantic frost wolves with ice in their fur" in multi_creatures[0]
+    assert "Shadowy wraiths with tattered cloaks" in multi_creatures[0]
+    assert "crimson drake" not in multi_creatures[0]
+
+    # Truncation keeps the shot action intact while dropping/trimming other sections first.
+    truncated = storyboard_panels._assemble_prompt_within_limit(
+        header="Single 16:9 cinematic image.",
+        action_line=f"Action (depict exactly): {action_body}",
+        camera_line="Camera: Low-angle medium shot",
+        creature_lines=["Gigantic frost wolves with ice in their fur."],
+        character_lines=["Reference image 1 is Aria Vale: " + ("detail " * 80)],
+        style_line=style_text,
+        composition_line="Composition: Full-bleed 16:9 frame.",
+        limit=220,
+    )
+    assert len(truncated) <= 220
+    assert action_body in truncated
