@@ -40,3 +40,6 @@ Loading views use pulsing skeletons, with motion disabled when requested by the
 operating system. Keep existing content visible while fetching another page or
 checking a warm query. API errors should expose a useful action, rather than
 adding manual refresh buttons to ordinary browsing screens.
+
+Episode pages draw a schematic sketch for every storyboard shot without a frame, from
+the current shot data, so revisions need no republish.
