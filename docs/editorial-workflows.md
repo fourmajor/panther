@@ -410,11 +410,14 @@ now takes an exclusive lock on `~/.local/state/panther/cli-refresh.lock` and rea
 again inside that lock before refreshing. Recovery from a token that was already invalidated is
 `panther login`. There is no API-key fallback for this worker. When its Panther sign-in is expired,
 missing, or refused, the long-running worker prints the error and exits non-zero (exit code 3) so a
-supervisor can sign in again and restart it. Transient network errors back off and retry; if no
+supervisor can sign in again and restart it. Transient network errors back off and retry, logging
+the underlying exception class or auth error code (without tokens, headers, or URLs); if no
 successful Panther API round-trip (heartbeat or claim poll) occurs for
 `PANTHER_WORKER_MAX_UNREACHABLE_SECONDS` (default `900`; set to `0` to disable), the idle poll loop
 logs the elapsed time and exits with code `75` (`EX_TEMPFAIL`) so an external supervisor restarts it.
-In-progress stages are never interrupted by this check.
+In-progress stages are never interrupted by this check. Idle, claim-backoff, and config-retry waits
+sleep in short chunks (up to 15 s) and wake immediately to poll/heartbeat if wall-clock time jumps
+ahead of monotonic time by at least 60 s (for example after a VM pause/resume).
 
 Browser room transcription produces an unreviewed `BrowserTranscript`, with unassigned speakers
 and window-boundary timestamps. It can be selected explicitly for editorial creation. Preserve its raw evidence, capture

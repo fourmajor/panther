@@ -2459,6 +2459,7 @@ def worker(work_dir, once):
     refused = 0
     idle = 0
     max_unreachable = _max_unreachable_seconds()
+    log_err = lambda message: click.echo(message, err=True)
     with lock(root, "worker.lock"):
         if once and not worker_backoff.due(root):
             # Idle backoff across one-shot timer ticks; any claimed stage resets it.
@@ -2475,8 +2476,9 @@ def worker(work_dir, once):
                 if auth_failure(exc.format_message()):
                     raise SystemExit(AUTH_FAILURE_EXIT)
                 _check_unreachable(last_contact, max_unreachable)
-                time.sleep(900)
+                worker_backoff.sleep(900, log=log_err)
                 continue
+            heartbeat_ok = False
             try:
                 cloud.api(config, "POST", "/workflows/heartbeat", json={"worker": "editorial"})
             except click.ClickException as exc:
@@ -2484,6 +2486,7 @@ def worker(work_dir, once):
                 if not once and auth_failure(exc.format_message()):
                     raise SystemExit(AUTH_FAILURE_EXIT)
             else:
+                heartbeat_ok = True
                 last_contact = time.monotonic()
             try:
                 claim = cloud.api(
@@ -2497,10 +2500,13 @@ def worker(work_dir, once):
                     click.echo(exc.format_message(), err=True)
                     raise SystemExit(AUTH_FAILURE_EXIT)
                 _check_unreachable(last_contact, max_unreachable)
-                refused += 1
-                wait = claim_backoff(refused)
+                if heartbeat_ok:
+                    wait = claim_backoff(1)
+                else:
+                    refused += 1
+                    wait = claim_backoff(refused)
                 click.echo(f"Claim refused ({exc.format_message()}); retrying in {wait}s.", err=True)
-                time.sleep(wait)
+                worker_backoff.sleep(wait, log=log_err)
                 continue
             last_contact = time.monotonic()
             refused = 0
@@ -2527,7 +2533,7 @@ def worker(work_dir, once):
                 worker_backoff.record(root, bool(claim["task"]))
                 return
             idle = 0 if claim["task"] else idle + 1
-            time.sleep(worker_backoff.idle_wait(idle) if idle else 5)
+            worker_backoff.sleep(worker_backoff.idle_wait(idle) if idle else 5, log=log_err)
 
 
 def _worker_running(root):

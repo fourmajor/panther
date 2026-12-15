@@ -74,9 +74,24 @@ def save_session(session):
         raise click.ClickException("Cannot save the session in your OS credential store.")
 
 
+def _request_error_detail(error):
+    """Return a concise, safe error class (and OS reason if any) with no URLs, headers, or tokens."""
+    name = type(error).__name__
+    cause = error.__cause__ or error.__context__
+    seen = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, OSError) and getattr(cause, "strerror", None):
+            return f"{name}: {cause.strerror}"
+        if cause.__cause__ is None and cause.__context__ is None:
+            break
+        cause = cause.__cause__ or cause.__context__
+    return name
+
+
 def configuration():
     try:
-        response = requests.get(f"{SITE}/cli-config.json", timeout=20, allow_redirects=False)
+        response = requests.get(f"{SITE}/cli-config.json", timeout=(10, 20), allow_redirects=False)
         response.raise_for_status()
         config = response.json()
         parsed = urlparse(config["apiUrl"])
@@ -88,9 +103,9 @@ def configuration():
         ):
             raise ValueError()
         return config
-    except (requests.RequestException, ValueError, KeyError, TypeError):
+    except (requests.RequestException, ValueError, KeyError, TypeError) as error:
         raise click.ClickException(
-            "Cannot load Panther's CLI configuration. Check your connection."
+            f"Cannot load Panther's CLI configuration ({type(error).__name__}). Check your connection."
         )
 
 
@@ -155,9 +170,14 @@ def token(config, force_refresh=False):
                 code = error.response.get("Error", {}).get("Code")
                 if code in {"NotAuthorizedException", "UserNotFoundException", "InvalidParameterException"}:
                     raise click.ClickException("Your session expired. Run panther login again.")
-                raise click.ClickException("Could not reach Panther authentication. Check your connection and retry.")
-            except (BotoCoreError, KeyError):
-                raise click.ClickException("Could not reach Panther authentication. Check your connection and retry.")
+                detail = code if isinstance(code, str) and code else type(error).__name__
+                raise click.ClickException(
+                    f"Could not reach Panther authentication ({detail}). Check your connection and retry."
+                )
+            except (BotoCoreError, KeyError) as error:
+                raise click.ClickException(
+                    f"Could not reach Panther authentication ({type(error).__name__}). Check your connection and retry."
+                )
         return session["idToken"]
 
 
@@ -167,7 +187,7 @@ def api(config, method, route, **kwargs):
             method,
             config["apiUrl"].rstrip("/") + route,
             headers={"Authorization": f"Bearer {token(config)}"},
-            timeout=30,
+            timeout=(10, 30),
             allow_redirects=False,
             **kwargs,
         )
@@ -176,23 +196,29 @@ def api(config, method, route, **kwargs):
                 method,
                 config["apiUrl"].rstrip("/") + route,
                 headers={"Authorization": f"Bearer {token(config, force_refresh=True)}"},
-                timeout=30,
+                timeout=(10, 30),
                 allow_redirects=False,
                 **kwargs,
             )
-        if response.status_code in (401, 403):
-            raise click.ClickException("Access denied or session expired. Run panther login again.")
-        if response.status_code >= 400:
-            try:
-                message = response.json().get("error", "Request failed")
-            except ValueError:
-                message = "Request failed"
-            raise click.ClickException(f"Panther: {message}")
-        if response.status_code not in (200, 201):
-            raise click.ClickException("Unexpected Panther response.")
+    except requests.RequestException as error:
+        detail = _request_error_detail(error)
+        raise click.ClickException(
+            f"Could not reach Panther ({detail}). Check your connection and retry."
+        )
+    if response.status_code in (401, 403):
+        raise click.ClickException("Access denied or session expired. Run panther login again.")
+    if response.status_code >= 400:
+        try:
+            message = response.json().get("error", "Request failed")
+        except ValueError:
+            message = "Request failed"
+        raise click.ClickException(f"Panther: {message}")
+    if response.status_code not in (200, 201):
+        raise click.ClickException("Unexpected Panther response.")
+    try:
         return response.json()
-    except (requests.RequestException, ValueError):
-        raise click.ClickException("Could not reach Panther. Check your connection and retry.")
+    except ValueError:
+        raise click.ClickException("Unexpected Panther response (invalid JSON).")
 
 
 def list_games():
