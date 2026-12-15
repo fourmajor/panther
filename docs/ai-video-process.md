@@ -79,11 +79,13 @@ the editorial worker host with `PANTHER_STORYBOARD_PANEL_IMAGES=1` plus
 containing the Runware API key; `RUNWARE_API_KEY` is accepted as an env fallback when `PANTHER_RUNWARE_KEY_FILE`
 is unset). No AWS Lambda or CDK stack needs this key.
 
-- **Provider, model & settings**: Runware FLUX.2 [klein] 4B (`runware:400@4`) via `POST https://api.runware.ai/v1`
-  at `1280x720`, `steps=4`, `JPG` output, with up to 4 cast-lock reference images downscaled to `<=512px`
-  long side and sent as data URIs.
-- **Cost & cap** (as of 2026-12-15): ~$0.002 per panel (~$0.0011–$0.0021 with references), or ~$0.02–$0.04
-  for a typical 16–20 shot storyboard. Spending is hard-capped at `$0.75` per storyboard by default
+- **Provider, model & settings**: Runware FLUX.2 [klein] 9B (`runware:400@2`) via `POST https://api.runware.ai/v1`
+  at `1280x720`, `steps=4`, `JPG` output, with safety checks explicitly off
+  (`"safety": {"checkContent": false, "blockContent": false}`), and up to 4 cast-lock reference images
+  downscaled to `<=512px` long side and sent as data URIs.
+- **Cost & cap** (as of 2026-12-15): ~$0.003 per panel (up to ~$0.00403; $0.00273 measured at `1280x720`,
+  4 steps with one reference), or ~$0.05–$0.06 for a typical 16–20 shot storyboard. Spending is hard-capped
+  at `$0.75` per storyboard by default
   (`PANTHER_STORYBOARD_PANEL_CAP_USD`); before each call, if `spent + $0.005` (worst-case per-panel estimate)
   would exceed the cap, generation stops and remaining shots stay without `frameKey`. Actual `cost` from the
   Runware response is tracked when present, and uncertain outcomes (timeouts, 5xx) count the `$0.005`

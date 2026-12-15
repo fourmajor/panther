@@ -1,4 +1,4 @@
-"""Optional low-cost storyboard shot panel images via Runware FLUX.2 [klein] 4B.
+"""Optional low-cost storyboard shot panel images via Runware FLUX.2 [klein] 9B.
 
 Disabled by default (PANTHER_STORYBOARD_PANEL_IMAGES). One attempt per shot,
 strict per-storyboard cost cap, no retries and no second-model fallback. Any
@@ -36,7 +36,7 @@ KEY_ENV = "RUNWARE_API_KEY"
 
 RUNWARE_API_URL = "https://api.runware.ai/v1"
 PANEL_PROVIDER = "Runware"
-PANEL_MODEL = "runware:400@4"
+PANEL_MODEL = "runware:400@2"
 PANEL_WIDTH = 1280
 PANEL_HEIGHT = 720
 PANEL_SIZE = f"{PANEL_WIDTH}x{PANEL_HEIGHT}"
@@ -45,7 +45,8 @@ PANEL_OUTPUT_FORMAT = "JPG"
 DEFAULT_TIMEOUT_SECONDS = 120
 
 DEFAULT_COST_CAP_USD = Decimal("0.75")
-# As of 2026-12-15: Runware FLUX.2 [klein] 4B is ~$0.0011-$0.0021/panel with references.
+# As of 2026-12-15: Runware FLUX.2 [klein] 9B costs up to ~$0.00403/panel
+# ($0.00273 measured at 1280x720, 4 steps with one reference; ~$0.003/panel typical).
 # Conservative worst-case per-panel reservation ceiling.
 WORST_CASE_PANEL_USD = Decimal("0.005")
 
@@ -1585,6 +1586,7 @@ def build_runware_task(
         "outputFormat": output_format,
         "includeCost": True,
         "numberResults": 1,
+        "safety": {"checkContent": False, "blockContent": False},
     }
     if ref_data_uris:
         task["inputs"] = {"referenceImages": ref_data_uris[:MAX_REFS]}
@@ -1608,7 +1610,7 @@ def runware_generate_image(
     transport=None,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> tuple[bytes, Decimal | None]:
-    """Run one Runware FLUX.2 [klein] 4B imageInference call with no retries.
+    """Run one Runware FLUX.2 [klein] imageInference call with no retries.
 
     Returns (image_bytes, cost_usd). Raises RunwareError with uncertain=True when
     billing outcome may be uncertain (5xx, 429, network/timeout, malformed 200).
