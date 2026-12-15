@@ -980,12 +980,24 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path):
         ],
     }
     assert ai.validate(book)
-    assert ai.route(book["shots"][0]) == "seedance-2.5" and ai.route(book["shots"][1]) == "h3-max"
+    assert ai.route(book["shots"][0]) == "wan-3.0" and ai.route(book["shots"][1]) == "h3-max"
+    assert ai.route({**book["shots"][1], "model": "wan-3.0"}) == "wan-3.0"
     assert ai.billed_seconds(book["shots"][1]) == 5  # H3 bills at least 5 s; the cut trims
-    assert 0.50 < ai.estimate(book["shots"][0]) < 0.54 and ai.estimate(book["shots"][1]) == 0.4
+    assert ai.estimate(book["shots"][0]) == 0.25 and ai.estimate(book["shots"][1]) == 0.4
+    (tmp_path / "audio-urls.json").write_text(json.dumps({"a": "https://example.invalid/a.wav"}))
+    dlg_body = ai.video_body(tmp_path, book, book["shots"][0])
+    assert dlg_body["model"] == "alibaba/wan-3.0" and dlg_body["resolution"] == "480p"
+    assert dlg_body["aspect_ratio"] == "16:9" and dlg_body["generate_audio"] is True
+    assert dlg_body["input_references"] == [
+        {"type": "audio_url", "audio_url": {"url": "https://example.invalid/a.wav"}}
+    ]
+    scene_wan = ai.video_body(tmp_path, book, {**book["shots"][1], "model": "wan-3.0"})
+    assert scene_wan["generate_audio"] is False and "input_references" not in scene_wan
     for broken, message in (
         ({**book["shots"][1], "prompt": "He turns."}, "identity block"),
-        ({**book["shots"][0], "model": "h3-max"}, "Seedance"),
+        ({**book["shots"][0], "model": "h3-max"}, "Wan 3.0"),
+        ({**book["shots"][0], "model": "seedance-2.5"}, "unknown model"),
+        ({**book["shots"][1], "model": "seedance-2.5"}, "unknown model"),
         ({**book["shots"][1], "start": 6}, "previous shot ends"),
         ({**book["shots"][1], "duration": 13}, "2-12"),
     ):

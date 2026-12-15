@@ -37,7 +37,7 @@ is used for bounded visual analysis of the actual frame and candidate portraits.
 
 ## Reference modes of the production models
 
-Session cuts follow `docs/ai-video-process.md`: Seedance 2.5 for on-screen dialogue, MiniMax H3 Max
+Session cuts follow `docs/ai-video-process.md`: Wan 3.0 (`alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s) for on-screen dialogue, MiniMax H3 Max
 for everything else. Scene-level generation uses MiniMax H3 Max image-to-video; Kling 3 Pro is an
 explicit per-shot override. Veo was removed on 2026-11-12. Input mode is chosen from that model's documented capabilities; there is
 no provider/model fallback.

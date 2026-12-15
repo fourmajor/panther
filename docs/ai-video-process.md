@@ -33,13 +33,12 @@ the shot book; never stretch picture to cover it.
 
 | Shot kind | Model | Why |
 |---|---|---|
-| On-screen dialogue (one visible speaker, one line) | Seedance 2.5 reference-to-video (OpenRouter `bytedance/seedance-2.5`) | The only model in the bake-off that lip-syncs to supplied audio. The line clip goes in as an audio reference, with about 0.6 s of lead-in silence. |
+| On-screen dialogue (one visible speaker, one line) | Alibaba Wan 3.0 (OpenRouter `alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s) | Lip-syncs to supplied audio without rejecting photoreal frames. The line clip goes in as an audio reference, with about 0.6 s of lead-in silence. |
 | Everything else | MiniMax H3 Max image-to-video (OpenRouter `minimax/hailuo-3-max`) | Strong holds and camera moves, cheaper per second, no speech needed |
 
-Seedance rejects photoreal human images as possible real people. Reference sheets and first frames
-therefore use the game's painted portrait style, and H3 shots use the same style so the cut matches.
-OpenRouter accepts only HTTPS audio URLs, so stage 7 presigns the line clip from the session bucket.
-Veo was removed on 2026-11-12. Wan 3.0 rushed the line, and Gemini Omni refused the realistic first frame.
+Seedance 2.5 was removed on 2026-12-15 because it rejected every photoreal frame as a possible
+real person. OpenRouter accepts only HTTPS audio URLs, so stage 7 presigns the line clip from the
+session bucket. Veo was removed on 2026-11-12, and Gemini Omni refused the realistic first frame.
 
 ## Identity block
 

@@ -209,8 +209,8 @@ Panther is a hobby project. Rapid development beats almost everything else.
 
 - Video production model policy (plan 14, audio-first): follow `docs/ai-video-process.md`.
   The locked master mix (TTS lines, Whisper timing, score, -14 LUFS) sets the cut; picture is cut
-  to it. On-screen dialogue shots use Seedance 2.5 (OpenRouter, driven by the line audio, painted
-  reference sheets); every other shot uses MiniMax H3 Max image-to-video. Every prompt carries the
+  to it. On-screen dialogue shots use Wan 3.0 (`alibaba/wan-3.0`, OpenRouter, audio-driven, 480p
+  default, $0.05/s, min 2 s); every other shot uses MiniMax H3 Max image-to-video. Every prompt carries the
   cast-lock identity block of each visible character. A full session cut is 8–16 shots of 2–12
   seconds, 60–90 seconds total. One take per shot; a re-roll needs a named defect and a shot never
   exceeds 3 takes. `tools/ai-video` enforces the $9 session budget before every paid call.

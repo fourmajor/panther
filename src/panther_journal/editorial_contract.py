@@ -98,7 +98,7 @@ BRIEFS["video-source-brief"] += (
 BRIEFS["video-generation-packets"] += (
     " Include coherent structured scene and cast information from the pinned revisions in each packet."
     " Keep the same character identity, appearance selection and wardrobe across shots unless an explicit source supports a change."
-    " Route each shot by kind: an on-screen dialogue shot is Seedance 2.5 reference-to-video driven by its"
+    " Route each shot by kind: an on-screen dialogue shot is Wan 3.0 driven by its"
     " locked line audio; every other shot is MiniMax H3 Max image-to-video at 768P with its own audio off."
     " Paste the cast-lock identity block of every visible character verbatim into the prompt and attach"
     " the painted reference sheet; never use photoreal identity images."
@@ -173,7 +173,7 @@ for _stage in ('video-shot-list', 'video-storyboards', 'video-generation-packets
     BRIEFS[_stage] += (
         " The locked master mix sets the cut: a full session cut runs 60–90 seconds in 8 to 16 shots,"
         " each 2 to 12 seconds, and every shot is timed to the line table, never the other way round."
-        " Dialogue shots hold exactly one visible speaker's line on Seedance 2.5; other shots use H3 Max at 768P."
+        " Dialogue shots hold exactly one visible speaker's line on Wan 3.0; other shots use H3 Max at 768P."
         " One take per shot; up to two re-rolls only for a named defect, never more than 3 takes."
         " The whole session render, re-rolls included, stays within the $9 session budget."
         " Use timed beats within an item; avoid asking a take to perform several unclear simultaneous"

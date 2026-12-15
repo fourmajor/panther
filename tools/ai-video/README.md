@@ -45,15 +45,16 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 ```
 
 - Shots are contiguous on the master timeline, 2–12 s each. `kind` sets the model:
-  - `dialogue` uses Seedance 2.5, driven by the shot's audio window, with up to three cast sheets as
-    references. A dialogue shot holds one visible speaker's consecutive lines.
+  - `dialogue` uses Wan 3.0 (`alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s),
+    driven by the shot's audio window and first frame. A dialogue shot holds one visible
+    speaker's consecutive lines.
   - `scene` uses H3 Max.
   - `still` is a slow push-in on the first frame and costs nothing beyond the image.
-  A `model` override is allowed for scene shots only.
+  A `model` override (`h3-max` or `wan-3.0`) is allowed for scene shots only.
 - A line's `start` is where its clip begins on the master (the speech start minus the clip's lead-in).
 - `validate` refuses a prompt that lacks the identity block of any listed cast member, and a dialogue
   shot whose speaker isn't visible.
-- H3 bills at least 5 s and Seedance at least 4 s. The cut trims to the shot length.
+- H3 bills at least 5 s and Wan 3.0 at least 2 s. The cut trims to the shot length.
 
 ## Guards
 

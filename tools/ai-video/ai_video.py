@@ -47,13 +47,13 @@ DEFECTS = {
 }
 IMAGE_MODEL = "google/gemini-nano-banana-2.1"
 IMAGE_EST_USD = 0.05
-ROUTES = {"dialogue": "seedance-2.5", "scene": "h3-max", "still": None}
+ROUTES = {"dialogue": "wan-3.0", "scene": "h3-max", "still": None}
 STILL_ZOOM = 0.06  # a still shot pushes in 6% over its length
 MODELS = {
-    "seedance-2.5": {
-        "id": "bytedance/seedance-2.5",
-        "durations": range(4, 31),
-        "sizes": {"480p": "854x480", "720p": "1280x720"},
+    "wan-3.0": {
+        "id": "alibaba/wan-3.0",
+        "durations": range(2, 31),
+        "usd_per_s": {"480p": 0.05, "720p": 0.10},
         "default": "480p",
     },
     "h3-max": {
@@ -63,7 +63,6 @@ MODELS = {
         "default": "768p",
     },
 }
-SEEDANCE_USD_PER_TOKEN = 0.0000107
 DROP_FRAMES = 2
 
 
@@ -92,8 +91,8 @@ def route(shot):
     model = shot.get("model") or ROUTES[shot["kind"]]
     if model not in MODELS:
         raise Refused(f"{shot['id']}: unknown model {model}")
-    if shot["kind"] == "dialogue" and model != "seedance-2.5":
-        raise Refused(f"{shot['id']}: dialogue shots use Seedance 2.5 (audio-driven lip sync)")
+    if shot["kind"] == "dialogue" and model != "wan-3.0":
+        raise Refused(f"{shot['id']}: dialogue shots use Wan 3.0, audio-driven")
     return model
 
 
@@ -114,9 +113,6 @@ def estimate(shot):
     if route(shot) is None:
         return 0.0
     model, seconds, res = route(shot), billed_seconds(shot), resolution(shot)
-    if model == "seedance-2.5":
-        w, h = (int(v) for v in MODELS[model]["sizes"][res].split("x"))
-        return round(w * h * 24 * seconds / 1024 * SEEDANCE_USD_PER_TOKEN * 1.02, 4)
     return round(MODELS[model]["usd_per_s"][res] * seconds, 4)
 
 
@@ -362,6 +358,8 @@ def video_body(session, book, shot):
         "model": MODELS[model]["id"],
         "duration": billed_seconds(shot),
         "prompt": shot["prompt"],
+        "resolution": res,
+        "aspect_ratio": "16:9",
     }
     if frame.exists():
         body["frame_images"] = [
@@ -371,23 +369,19 @@ def video_body(session, book, shot):
                 "frame_type": "first_frame",
             }
         ]
-    if model == "seedance-2.5":
-        urls = json.loads((Path(session) / "audio-urls.json").read_text())
-        refs = [
-            {
-                "type": "image_url",
-                "image_url": {"url": data_url(Path(session) / book["cast"][c]["sheet"])},
-            }
-            for c in shot.get("cast", [])
-        ][:3]
-        if shot["id"] not in urls:
-            raise Refused(
-                f"{shot['id']}: no HTTPS URL for audio/windows/{shot['id']}.wav in audio-urls.json"
-            )
-        refs.append({"type": "audio_url", "audio_url": {"url": urls[shot["id"]]}})
-        body.update(size=MODELS[model]["sizes"][res], generate_audio=True, input_references=refs)
-    else:
-        body.update(resolution=res, aspect_ratio="16:9")
+    if model == "wan-3.0":
+        if shot["kind"] == "dialogue":
+            urls = json.loads((Path(session) / "audio-urls.json").read_text())
+            if shot["id"] not in urls:
+                raise Refused(
+                    f"{shot['id']}: no HTTPS URL for audio/windows/{shot['id']}.wav in audio-urls.json"
+                )
+            body["input_references"] = [
+                {"type": "audio_url", "audio_url": {"url": urls[shot["id"]]}}
+            ]
+            body["generate_audio"] = True
+        else:
+            body["generate_audio"] = False
     return body
 
 
