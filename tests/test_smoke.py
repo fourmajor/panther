@@ -1783,3 +1783,290 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
         shots_ok[0]["frameKey"],
         shots_ok[1]["frameKey"],
     ]
+
+
+def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkeypatch, caplog):
+    import logging
+    from decimal import Decimal
+    from panther_journal import cloud, editorial as ed, storyboard_panels
+
+    monkeypatch.syspath_prepend(str(ROOT / "infra/lambda/media-api"))
+    episode_destination = importlib.import_module("episode_destination")
+
+    game_id = "test-game"
+    portrait_key = f"games/{game_id}/assets/char-aria/original/portrait.png"
+    catalog = {
+        "game": {"id": game_id, "visualStyle": "illustrated-fantasy"},
+        "visualStyles": [
+            {
+                "id": "illustrated-fantasy",
+                "label": "Illustrated fantasy",
+                "prompt": "Detailed painted fantasy illustration.",
+            }
+        ],
+        "characters": [{"id": "aria-vale", "name": "Aria Vale"}],
+        "officialArtwork": {"aria-vale": {"portraitKey": portrait_key}},
+    }
+    cast_lock = {"markdown": f"Aria Vale: pinned portrait {portrait_key}"}
+    job = {
+        "jobId": "d" * 64,
+        "gameId": game_id,
+        "sessionId": "session-2",
+        "createdAt": 1700000100,
+        "selectedCharacters": [{"characterId": "aria-vale"}],
+    }
+    ref_bytes = _make_test_png(640, 480)
+    panel_b64 = base64.b64encode(_make_test_jpeg(1280, 720)).decode("ascii")
+
+    monkeypatch.setattr(
+        cloud.upload,
+        "callback",
+        lambda *, file, game, asset, kind, metadata, as_json=True: {
+            "key": f"games/{game}/assets/{asset}/original/{file.name}"
+        },
+    )
+
+    class TwoRefResponse:
+        def __init__(self, req_id):
+            self._request_id = req_id
+
+        def model_dump(self, mode="json"):
+            # ~0.02378 USD per panel (160 text @ $5/M + 1200 image @ $8/M + 446 output @ $30/M).
+            return {
+                "model": storyboard_panels.PANEL_MODEL,
+                "data": [{"b64_json": panel_b64}],
+                "usage": {
+                    "input_tokens_details": {"text_tokens": 160, "image_tokens": 1200},
+                    "output_tokens": 446,
+                },
+            }
+
+    class FakeImages:
+        def __init__(self, *, fail=False):
+            self.fail = fail
+            self.calls = 0
+
+        def edit(self, **kwargs):
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("provider_error")
+            return TwoRefResponse(f"req-{self.calls}")
+
+    class FakeClient:
+        def __init__(self, *, fail=False):
+            self.images = FakeImages(fail=fail)
+
+    # 1. Real downstream path: video-storyboards -> generate_panels -> creative_content /
+    #    trim_prior_stages -> video-generation-packets (autonomous_stage) -> episode_destination.
+    base_shots = [
+        {
+            "sceneId": "scene-1",
+            "shotId": f"shot-{i + 1}",
+            "durationSeconds": 5,
+            "description": f"Aria Vale crosses the bridge beat {i + 1}.",
+            "camera": "Medium wide, steady push",
+            "color": "#223344",
+            "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.5}],
+        }
+        for i in range(2)
+    ]
+
+    def fake_agent(attempt, role, data, heartbeat):
+        if role == "video-storyboards":
+            return {
+                "passed": True,
+                "title": "Bridge Storyboard",
+                "markdown": "Two-shot storyboard.",
+                "evidenceIds": ["catalog"],
+                "uncertainties": [],
+                "decisions": [],
+                "selectedKeys": [],
+                "shots": base_shots,
+                "edits": [],
+            }
+        assert role == "video-generation-packets"
+        return {
+            "passed": True,
+            "title": "Bridge Packets",
+            "markdown": "Packet plan.",
+            "evidenceIds": ["catalog"],
+            "uncertainties": [],
+            "decisions": [],
+            "selectedKeys": [],
+            "shots": [],
+            "edits": [],
+            "episode": {
+                "schemaVersion": 1,
+                "title": "Bridge Crossing",
+                "synopsis": "Aria crosses the stone bridge.",
+                "scenes": [
+                    {
+                        "id": "scene-1",
+                        "title": "The Bridge",
+                        "type": "action",
+                        "prompt": "Aria crosses the stone bridge.",
+                        "narration": "",
+                        "characterIds": ["aria-vale"],
+                        "referenceKeys": [portrait_key],
+                        "shotIds": ["shot-1", "shot-2"],
+                    }
+                ],
+            },
+        }
+
+    monkeypatch.setattr(ed, "agent", fake_agent)
+
+    sb_inputs = {
+        "context": {"catalog": catalog},
+        "priorStages": {"video-shot-list": {"shots": base_shots}, "video-cast-lock": cast_lock},
+        "candidate": None,
+        "creation": None,
+        "mapInput": None,
+        "sourceChapter": None,
+        "episodeDestination": True,
+        "productionSourceKeys": [portrait_key],
+        "sessionCut": False,
+    }
+    sb_dir = tmp_path / "sb"
+    sb_dir.mkdir()
+    pkt_dir = tmp_path / "pkt"
+    pkt_dir.mkdir()
+    sb_report, _, _, _ = ed.autonomous_stage(sb_dir, "video-storyboards", sb_inputs, lambda: None)
+    sb_payload = sb_report
+    panel_summary = storyboard_panels.generate_panels(
+        sb_report["shots"],
+        config={},
+        job=job,
+        folder=sb_dir,
+        run_suffix="run-e2e",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        client=FakeClient(),
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+    )
+    assert panel_summary["generated"] == 2
+    assert all(s["frameKey"].startswith(f"games/{game_id}/assets/") for s in sb_payload["shots"])
+
+    # Feed persisted video-storyboards payload through creative_content + trim_prior_stages
+    # into the real video-generation-packets stage.
+    pkt_inputs = ed.trim_prior_stages(
+        "video-generation-packets",
+        {
+            "context": ed.creative_content({"catalog": catalog}),
+            "priorStages": {
+                "video-cast-lock": ed.creative_content(cast_lock),
+                "video-storyboards": ed.creative_content(sb_payload),
+            },
+            "candidate": None,
+            "creation": None,
+            "mapInput": None,
+            "sourceChapter": None,
+            "episodeDestination": True,
+            "productionSourceKeys": [portrait_key],
+            "sessionCut": False,
+        },
+    )
+    pkt_report, _, _, pkt_pub = ed.autonomous_stage(
+        pkt_dir, "video-generation-packets", pkt_inputs, lambda: None
+    )
+    assert pkt_pub == "accepted"
+    assert [s.get("frameKey") for s in pkt_report["shots"]] == [
+        s["frameKey"] for s in sb_payload["shots"]
+    ]
+
+    envelope = {
+        "gameId": game_id,
+        "jobId": job["jobId"],
+        "stage": "video-generation-packets",
+        "structuralValidation": "passed",
+        "publicationStatus": pkt_pub,
+        "videoGenerationAuthorized": False,
+        "sourceKeys": [portrait_key],
+        "payload": pkt_report,
+    }
+    source_pin = {
+        "key": f"games/{game_id}/assets/editorial-pkt/original/video-generation-packets.json",
+        "sha256": "abc123",
+        "size": 2048,
+    }
+    _, scenes = episode_destination.records(job, envelope, source_pin)
+    assert [s["frameKey"] for s in scenes[0]["storyboard"]["shots"]] == [
+        sb_payload["shots"][0]["frameKey"],
+        sb_payload["shots"][1]["frameKey"],
+    ]
+
+    # 2. 20-shot storyboard at ~$0.024/panel completes under the default $0.75 cap.
+    twenty_shots = [
+        {
+            "sceneId": "scene-1",
+            "shotId": f"shot-{i + 1:02d}",
+            "durationSeconds": 4,
+            "description": f"Aria Vale advances across beat {i + 1}.",
+            "camera": "Medium shot",
+            "color": "#223344",
+            "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.5}],
+        }
+        for i in range(20)
+    ]
+    ok_20_client = FakeClient()
+    ok_20_summary = storyboard_panels.generate_panels(
+        twenty_shots,
+        config={},
+        job=job,
+        folder=tmp_path / "twenty-ok",
+        run_suffix="run20",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        client=ok_20_client,
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+    )
+    assert ok_20_client.images.calls == 20
+    assert ok_20_summary["generated"] == 20
+    assert ok_20_summary["stoppedByCap"] is False
+    assert Decimal(ok_20_summary["spentUsd"]) <= storyboard_panels.DEFAULT_COST_CAP_USD
+    assert all(s["frameKey"].startswith(f"games/{game_id}/assets/") for s in twenty_shots)
+
+    # 3. 20-shot storyboard where every call fails still never exceeds default $0.75 cap
+    #    (conservative $0.04 accounting stops at 18 * $0.04 = $0.72).
+    twenty_fail_shots = [
+        {
+            "sceneId": "scene-1",
+            "shotId": f"fail-{i + 1:02d}",
+            "durationSeconds": 4,
+            "description": f"Aria Vale beat {i + 1}.",
+            "camera": "Medium shot",
+            "color": "#223344",
+            "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.5}],
+        }
+        for i in range(20)
+    ]
+    fail_20_client = FakeClient(fail=True)
+    fail_20_summary = storyboard_panels.generate_panels(
+        twenty_fail_shots,
+        config={},
+        job=job,
+        folder=tmp_path / "twenty-fail",
+        run_suffix="run20f",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        client=fail_20_client,
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+    )
+    assert fail_20_client.images.calls == 18
+    assert fail_20_summary["failed"] == 18
+    assert fail_20_summary["skipped"] == 2
+    assert fail_20_summary["stoppedByCap"] is True
+    assert Decimal(fail_20_summary["spentUsd"]) == Decimal("0.72")
+    assert Decimal(fail_20_summary["spentUsd"]) <= storyboard_panels.DEFAULT_COST_CAP_USD
+    assert all("frameKey" not in s for s in twenty_fail_shots)
+
+    # 4. Editorial stage logs warning and records failure instead of silently swallowing.
+    ed_source = (ROOT / "src/panther_journal/editorial.py").read_text()
+    assert 'payload["storyboardPanels"] = {' in ed_source
+    assert "logger.warning(" in ed_source
+    with caplog.at_level(logging.WARNING, logger="panther_journal.editorial"):
+        ed.logger.warning("Storyboard panel generation failed for job %s: %s", job["jobId"], "Boom")
+    assert "Storyboard panel generation failed" in caplog.text

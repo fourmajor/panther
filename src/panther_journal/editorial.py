@@ -5,6 +5,7 @@ import copy
 import hashlib
 import html
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -23,6 +24,8 @@ from panther_journal.editorial_contract import (
     apply_corrections,
     voice_profile_proposals,
 )
+
+logger = logging.getLogger(__name__)
 
 # The observed CLI turn/start transport rejects prompts above 1,048,576 characters.
 PROMPT_LIMIT = 1_000_000
@@ -2235,8 +2238,16 @@ def process(config, root, claim):
                         cast_lock=prior.get("video-cast-lock"),
                         heartbeat=heartbeat,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning(
+                        "Storyboard panel generation failed for job %s: %s",
+                        job.get("jobId"),
+                        type(exc).__name__,
+                    )
+                    payload["storyboardPanels"] = {
+                        "status": "failed",
+                        "error": type(exc).__name__,
+                    }
             cursor = 0.0
             payload["animaticTimeline"] = []
             for shot in report["shots"]:
