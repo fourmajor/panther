@@ -2393,6 +2393,9 @@ def _require_inference():
 
 
 AUTH_FAILURE_EXIT = 3
+UNREACHABLE_EXIT = 75
+MAX_UNREACHABLE_ENV = "PANTHER_WORKER_MAX_UNREACHABLE_SECONDS"
+DEFAULT_MAX_UNREACHABLE_SECONDS = 900
 _AUTH_FAILURE_MARKERS = (
     "panther login",
     "sign in",
@@ -2413,6 +2416,30 @@ def claim_backoff(failures):
     return min(900, 60 * 2 ** max(0, failures - 1))
 
 
+def _max_unreachable_seconds():
+    raw = os.environ.get(MAX_UNREACHABLE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MAX_UNREACHABLE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_MAX_UNREACHABLE_SECONDS
+    return max(0.0, value)
+
+
+def _check_unreachable(last_contact, max_unreachable):
+    if max_unreachable <= 0:
+        return
+    elapsed = time.monotonic() - last_contact
+    if elapsed >= max_unreachable:
+        click.echo(
+            f"Worker exiting: no successful Panther API contact for {int(elapsed)} s; "
+            "a supervisor should restart it.",
+            err=True,
+        )
+        raise SystemExit(UNREACHABLE_EXIT)
+
+
 @editorial.command("worker")
 @click.option("--work-dir", type=click.Path(path_type=Path), required=True)
 @click.option("--once", is_flag=True)
@@ -2431,10 +2458,12 @@ def worker(work_dir, once):
     os.environ.setdefault(inference.REQUESTS_ENV, str(root / "agent-requests"))
     refused = 0
     idle = 0
+    max_unreachable = _max_unreachable_seconds()
     with lock(root, "worker.lock"):
         if once and not worker_backoff.due(root):
             # Idle backoff across one-shot timer ticks; any claimed stage resets it.
             return
+        last_contact = time.monotonic()
         while True:
             try:
                 config = cloud.configuration()
@@ -2445,6 +2474,7 @@ def worker(work_dir, once):
                     raise
                 if auth_failure(exc.format_message()):
                     raise SystemExit(AUTH_FAILURE_EXIT)
+                _check_unreachable(last_contact, max_unreachable)
                 time.sleep(900)
                 continue
             try:
@@ -2453,6 +2483,8 @@ def worker(work_dir, once):
                 click.echo(str(exc), err=True)
                 if not once and auth_failure(exc.format_message()):
                     raise SystemExit(AUTH_FAILURE_EXIT)
+            else:
+                last_contact = time.monotonic()
             try:
                 claim = cloud.api(
                     config, "POST", "/editorial-jobs/claim", json={"workflowVersion": PLAN["version"]}
@@ -2464,11 +2496,13 @@ def worker(work_dir, once):
                 if auth_failure(exc.format_message()):
                     click.echo(exc.format_message(), err=True)
                     raise SystemExit(AUTH_FAILURE_EXIT)
+                _check_unreachable(last_contact, max_unreachable)
                 refused += 1
                 wait = claim_backoff(refused)
                 click.echo(f"Claim refused ({exc.format_message()}); retrying in {wait}s.", err=True)
                 time.sleep(wait)
                 continue
+            last_contact = time.monotonic()
             refused = 0
             if claim["task"]:
                 lease = {
@@ -2488,6 +2522,7 @@ def worker(work_dir, once):
                     _report_failure(config, lease, str(exc), deterministic=False)
                 except Exception as exc:
                     _report_failure(config, lease, f"{type(exc).__name__}: {exc}", deterministic=False)
+                last_contact = time.monotonic()
             if once:
                 worker_backoff.record(root, bool(claim["task"]))
                 return

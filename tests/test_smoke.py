@@ -1395,6 +1395,68 @@ def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
     assert result.exit_code == editorial.AUTH_FAILURE_EXIT == 3
     assert "access denied" in result.output.lower()
 
+
+def test_editorial_worker_exits_after_unreachable_threshold(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from panther_journal import cloud, editorial
+
+    monkeypatch.setattr(editorial, "_require_inference", lambda: None)
+    monkeypatch.setattr(cloud, "configuration", lambda: {})
+    monkeypatch.setattr(cloud, "token", lambda _c: "t")
+
+    # 1. Consecutive unreachable failures past the default 900s threshold exit 75.
+    now = [0.0]
+    monkeypatch.delenv(editorial.MAX_UNREACHABLE_ENV, raising=False)
+    monkeypatch.setattr(editorial.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(editorial.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+
+    def always_unreachable(_config, _method, _route, **_kwargs):
+        raise click.ClickException("Could not reach Panther. Check your connection and retry.")
+
+    monkeypatch.setattr(cloud, "api", always_unreachable)
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w1")])
+    assert result.exit_code == editorial.UNREACHABLE_EXIT == 75
+    assert "no successful panther api contact" in result.output.lower()
+    assert now[0] == 900.0
+
+    # 2. A successful API round-trip resets the timer; only a full subsequent outage exits 75.
+    now = [0.0]
+    attempts = [0]
+
+    def recover_once(_config, _method, route, **_kwargs):
+        if route == "/editorial-jobs/claim":
+            attempts[0] += 1
+            if attempts[0] == 3:
+                return {"task": None}
+        raise click.ClickException("Could not reach Panther. Check your connection and retry.")
+
+    monkeypatch.setenv(editorial.MAX_UNREACHABLE_ENV, "200")
+    monkeypatch.setattr(cloud, "api", recover_once)
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w2")])
+    assert result.exit_code == editorial.UNREACHABLE_EXIT == 75
+    # Fail at t=0 (+60), t=60 (+120), succeed at t=180 (resets last_contact=180, idle +60 -> t=240),
+    # then fail at t=240 (+60), t=300 (+120), t=420 (elapsed 240 >= 200 -> exit 75).
+    assert now[0] == 420.0
+
+    # 3. Setting PANTHER_WORKER_MAX_UNREACHABLE_SECONDS=0 disables the exit.
+    now = [0.0]
+
+    class Stop(Exception):
+        pass
+
+    def sleep_capped(seconds):
+        now[0] += seconds
+        if now[0] > 3000:
+            raise Stop()
+
+    monkeypatch.setenv(editorial.MAX_UNREACHABLE_ENV, "0")
+    monkeypatch.setattr(cloud, "api", always_unreachable)
+    monkeypatch.setattr(editorial.time, "sleep", sleep_capped)
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w3")])
+    assert isinstance(result.exception, Stop)
+    assert now[0] > 3000
+
 def test_ended_executions_fail_their_runs_and_open_stages(monkeypatch):
     """An aborted/missing execution must not leave its run showing running or queued."""
     for name, value in {"AWS_DEFAULT_REGION": "us-west-2", "WORKSHOP_TABLE": "test-index", "TOPIC_ARN": "arn:test",
