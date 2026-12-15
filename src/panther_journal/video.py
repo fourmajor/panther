@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import struct
 import time
 from urllib.parse import urlsplit
@@ -31,37 +32,46 @@ EXTENDED_LIMIT_CENTS = 5100  # Explicitly owner-approved extension ceiling, neve
 ZERO_OUTPUT_ERRORS = {"content_policy_violation", "no_media_generated"}
 PLATFORM = "https://api.fal.ai/v1"
 QUEUE = "https://queue.fal.run"
+OPENROUTER_API = "https://openrouter.ai/api/v1"
+OPENROUTER_KEY_ENV = "OPENROUTER_API_KEY"
+OPENROUTER_KEY_FILE_ENV = "OPENROUTER_KEY_FILE"
+# Disqualified models that refused or softened legal content (gore, violence, realistic faces).
+DISQUALIFIED_MODELS = frozenset(
+    {
+        "h3-max",
+        "h3-max-image",
+        "minimax/hailuo-3-max",
+        "minimax/h3-max/text-to-video",
+        "minimax/h3-max/image-to-video",
+        "minimax/h3-max/reference-to-video",
+        "seedance-2.0",
+        "seedance-2.0-image",
+        "seedance-2.5",
+        "bytedance/seedance-2.5",
+    }
+)
 # Reviewed bounded text/image-to-video profiles only. Do not accept arbitrary model arguments,
 # unreviewed billing units, voice references, multi-shot expansion or automatic prompt rewriting.
 PROFILES = {
+    "wan-3.0": {
+        "provider": "openrouter",
+        "endpoint": "alibaba/wan-3.0",
+        "floor": "0.05",  # List price $0.05/s at 480p as of 2026-12-15.
+        "multiplier": "1",
+        "resolution": "480p",
+        "source": "https://openrouter.ai/alibaba/wan-3.0",
+        "imageField": "frame_images",
+        "optionalImage": True,
+    },
     "kling-3-pro-image-silent": {
+        "provider": "fal",
         "endpoint": "fal-ai/kling-video/v3/pro/image-to-video",
         "floor": "0.112", "multiplier": "1", "reviewedBase": "0.14",
         "source": "https://fal.ai/models/fal-ai/kling-video/v3/pro/image-to-video",
         "imageField": "start_image_url",
     },
-    "h3-max": {
-        "endpoint": "minimax/h3-max/text-to-video",
-        "floor": "0.08",
-        "multiplier": "1.6",
-        "source": "https://fal.ai/models/minimax/h3-max/text-to-video",
-    },
-    "h3-max-image": {
-        "endpoint": "minimax/h3-max/image-to-video",
-        "floor": "0.08",
-        "multiplier": "1.6",
-        "source": "https://fal.ai/models/minimax/h3-max/image-to-video",
-        "imageField": "image_url",
-    },
-    "seedance-2.0-image": {
-        "endpoint": "bytedance/seedance-2.0/image-to-video",
-        "floor": "0.014",
-        "multiplier": "1",
-        "unit": "1000 tokens",
-        "source": "https://fal.ai/models/bytedance/seedance-2.0/image-to-video",
-        "imageField": "image_url",
-    },
     "kling-3-pro-image": {
+        "provider": "fal",
         "endpoint": "fal-ai/kling-video/v3/pro/image-to-video",
         "floor": "0.21",
         "multiplier": "1.5",
@@ -69,19 +79,61 @@ PROFILES = {
         "imageField": "start_image_url",
     },
     "kling-3-pro": {
+        "provider": "fal",
         "endpoint": "fal-ai/kling-video/v3/pro/text-to-video",
         "floor": "0.21",
         "multiplier": "1.5",
         "source": "https://fal.ai/models/fal-ai/kling-video/v3/pro/text-to-video",
     },
-    "seedance-2.0": {
-        "endpoint": "bytedance/seedance-2.0/text-to-video",
-        "floor": "0.014",
-        "multiplier": "1",
-        "unit": "1000 tokens",
-        "source": "https://fal.ai/models/bytedance/seedance-2.0/text-to-video",
-    },
 }
+
+
+def check_not_disqualified(model, *, use_click=True):
+    """Refuse H3 Max and Seedance profiles with a clear disqualified-model error."""
+    if isinstance(model, str) and (
+        model in DISQUALIFIED_MODELS
+        or model.startswith(("h3-max", "seedance", "minimax/hailuo-3-max", "bytedance/seedance"))
+    ):
+        message = (
+            f"Disqualified model {model!r}: refused or softened legal content; "
+            "use wan-3.0 or an explicit Kling profile."
+        )
+        if use_click:
+            fail(message)
+        raise ValueError(message)
+
+
+def load_openrouter_key(env=None):
+    """Read OpenRouter API key from OPENROUTER_API_KEY or OPENROUTER_KEY_FILE.
+
+    Rejects symlinked or non-regular key files. Never prints or raises the key value.
+    """
+    source = os.environ if env is None else env
+    key = str(source.get(OPENROUTER_KEY_ENV, "")).strip()
+    if key:
+        return key
+    key_file = str(source.get(OPENROUTER_KEY_FILE_ENV, "")).strip()
+    if not key_file:
+        return None
+    try:
+        st = os.lstat(key_file)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(key_file, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return None
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                fd = -1
+                value = handle.read(4096).strip()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return value or None
+    except OSError:
+        return None
 
 
 def fail(message):
@@ -466,49 +518,131 @@ class Fal:
         return price
 
 
+class OpenRouter:
+    """OpenRouter video client for Wan 3.0 (alibaba/wan-3.0) with no automatic retries."""
+
+    def __init__(self, env=None):
+        key = load_openrouter_key(env)
+        if not key:
+            fail(
+                "OpenRouter key missing; set OPENROUTER_API_KEY or OPENROUTER_KEY_FILE "
+                "(regular, non-symlink file)."
+            )
+        self.session = requests.Session()
+        self.session.trust_env = False
+        self.session.headers["Authorization"] = "Bearer " + key
+        self.session.headers["Content-Type"] = "application/json"
+
+    def billing(self):
+        return {"account": "openrouter", "balanceUsd": None}
+
+    def price(self, model):
+        check_not_disqualified(model)
+        if model not in PROFILES or PROFILES[model].get("provider") != "openrouter":
+            fail("Unsupported OpenRouter video profile.")
+        return number(PROFILES[model]["floor"])
+
+    def request(self, method, path, *, raw=False, **kwargs):
+        url = OPENROUTER_API + path
+        parts = urlsplit(url)
+        if (
+            parts.scheme != "https"
+            or parts.netloc != "openrouter.ai"
+            or parts.username
+            or parts.fragment
+        ):
+            fail("Refusing to send OpenRouter credentials to an untrusted URL.")
+        try:
+            response = self.session.request(
+                method, url, timeout=(15, 300), allow_redirects=False, **kwargs
+            )
+            if not 200 <= response.status_code < 300:
+                fail(
+                    f"OpenRouter returned HTTP {response.status_code}; no automatic retry was made."
+                )
+            if raw:
+                return response.content
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ValueError()
+            return result
+        except (requests.RequestException, ValueError):
+            fail("OpenRouter response unavailable or invalid. No automatic retry was made.")
+
+    def submit_video(self, body):
+        return self.request("POST", "/videos", json=body)
+
+    def poll_video(self, video_id):
+        if not isinstance(video_id, str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", video_id):
+            fail("Invalid OpenRouter video ID.")
+        return self.request("GET", f"/videos/{video_id}")
+
+    def download_video(self, video_id):
+        if not isinstance(video_id, str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", video_id):
+            fail("Invalid OpenRouter video ID.")
+        return self.request("GET", f"/videos/{video_id}/content?index=0", raw=True)
+
+
 def production_duration(model, duration):
     """Explicit supported output duration; never silently round a paid request."""
-    if type(duration) not in (int, float) or not 1 <= duration <= 15:
-        fail("Production duration must be a finite number between 1 and 15 seconds.")
+    check_not_disqualified(model)
+    if type(duration) is bool or type(duration) not in (int, float):
+        fail("Production duration must be a finite number.")
+    if model == "wan-3.0":
+        if not (2 <= duration <= 30 and float(duration).is_integer()):
+            fail("Wan 3.0 duration must be an integer between 2 and 30 seconds.")
+        return int(duration)
     if model.startswith("kling-3-pro"):
-        valid = duration >= 3 and float(duration).is_integer()
-    else:
-        valid = model in {"h3-max", "h3-max-image"}
-    if not valid:
-        fail("Unsupported production duration for this model; no automatic rounding or fallback.")
-    return int(duration) if model.startswith("kling-3-pro") else duration
+        if not (3 <= duration <= 15 and float(duration).is_integer()):
+            fail("Kling 3 Pro duration must be an integer between 3 and 15 seconds.")
+        return int(duration)
+    fail("Unsupported production duration for this model; no automatic rounding or fallback.")
 
 
 def quote_key(manifest, shot):
     if manifest["schemaVersion"] != 2:
         return shot["model"]
-    resolution = h3_resolution(shot)
+    resolution = shot.get("resolution") or PROFILES.get(shot["model"], {}).get("resolution")
     suffix = f"@{resolution}" if resolution else ""
     return f"{shot['model']}@{shot['durationSeconds']}s{suffix}"
 
 
-def shot_quote(fal, manifest, shot):
+def shot_quote(client, manifest, shot):
     return quote(
-        fal,
+        client,
         shot["model"],
         duration_seconds=shot.get("durationSeconds", 8),
         resolution=shot.get("resolution"),
     )
 
 
-def quote(fal, model, *, duration_seconds=8, resolution=None, _base_price=None):
+def quote(client, model, *, duration_seconds=8, resolution=None, _base_price=None):
+    check_not_disqualified(model)
+    if model not in PROFILES:
+        fail("Unsupported model profile.")
     if duration_seconds != 8:
         production_duration(model, duration_seconds)
     profile = PROFILES[model]
-    base = fal.price(model) if _base_price is None else _base_price
+    if profile.get("provider") == "openrouter":
+        chosen_res = (resolution or profile.get("resolution") or "480p").lower()
+        if chosen_res != "480p":
+            fail("Wan 3.0 default profile supports 480p.")
+        base = number(profile["floor"]) if _base_price is None else number(_base_price)
+        estimate = base * number(duration_seconds)
+        return {
+            "baseUnitPriceUsd": str(base),
+            "conservativeEstimateUsd": str(estimate),
+            "reserveCents": cents(estimate),
+            "quotedAt": int(time.time()),
+            "source": profile["source"],
+            "unit": profile.get("unit", "seconds"),
+            "durationSeconds": duration_seconds,
+            "resolution": chosen_res,
+        }
+    base = client.price(model) if _base_price is None else _base_price
     # fal pricing API returns a base, not a settings-aware binding quotation. Audio can be
     # a multiplier (Kling); use the higher reviewed rate, then reserve another 25% headroom.
     floor = profile["floor"]
-    if model in {"h3-max", "h3-max-image"}:
-        chosen = resolution or "768P"
-        if chosen not in H3_RESOLUTIONS:
-            fail("H3 Max resolution must be 768P or 480P.")
-        floor = H3_RESOLUTION_FLOORS[chosen]
     rate = max(number(floor), base * number(profile["multiplier"]))
     if "reviewedBase" in profile:
         # Public settings-specific rate reviewed against this exact API base. Never infer
@@ -517,14 +651,6 @@ def quote(fal, model, *, duration_seconds=8, resolution=None, _base_price=None):
             fail("Silent profile pricing changed; review settings-specific pricing before spending.")
         rate = number(profile["floor"])
     estimate = rate * number(duration_seconds)
-    details = {}
-    if model in {"seedance-2.0", "seedance-2.0-image"}:
-        # Fixed 16:9 720p, 8s, no reference video: fal's documented output-token formula.
-        # The live unit is *1000* tokens, never output seconds. Also honor the slightly
-        # higher published 720p per-second approximation before adding 25% headroom.
-        tokens = Decimal(1280 * 720 * 8 * 24) / 1024
-        estimate = max(rate * tokens / 1000, Decimal("0.3034") * 8)
-        details = {"estimatedTokens": int(tokens), "width": 1280, "height": 720, "fps": 24}
     return {
         "baseUnitPriceUsd": str(base),
         "conservativeEstimateUsd": str(estimate),
@@ -533,7 +659,6 @@ def quote(fal, model, *, duration_seconds=8, resolution=None, _base_price=None):
         "source": profile["source"],
         "unit": profile.get("unit", "seconds"),
         "durationSeconds": duration_seconds,
-        **details,
     }
 
 
@@ -586,6 +711,7 @@ def validate_manifest(value, *, check_prompt_policy=True):
                 "Each shot requires id, model, prompt and maxAttempts; arbitrary provider arguments are forbidden."
             )
         identifier(shot["id"])
+        check_not_disqualified(shot["model"])
         if shot["id"] in seen or shot["model"] not in PROFILES:
             fail("Duplicate shot or unsupported model profile.")
         seen.add(shot["id"])
@@ -595,7 +721,8 @@ def validate_manifest(value, *, check_prompt_policy=True):
             fail("Shot prompt needs repair: " + "; ".join(blockers))
         if value["schemaVersion"] == 2:
             production_duration(shot["model"], shot.get("durationSeconds"))
-        if bool(PROFILES[shot["model"]].get("imageField")) != ("image" in shot):
+        profile = PROFILES[shot["model"]]
+        if not profile.get("optionalImage") and bool(profile.get("imageField")) != ("image" in shot):
             fail("Image profiles require exactly one pinned image; text profiles forbid it.")
         if "endImage" in shot and shot["model"] not in {"kling-3-pro-image", "kling-3-pro-image-silent"}:
             fail("Ending frames are verified only for kling-3-pro-image; no silent fallback.")
@@ -618,7 +745,9 @@ def validate_manifest(value, *, check_prompt_policy=True):
                 fail("Invalid image path or checksum.")
         if not isinstance(shot["prompt"], str) or not shot["prompt"].strip():
             fail("Prompts must contain text.")
-        h3_resolution(shot)
+        if "resolution" in shot:
+            if shot["model"] != "wan-3.0" or str(shot["resolution"]).lower() != "480p":
+                fail("Resolution is fixed to 480p on Wan 3.0 and not supported on other profiles.")
         attempt_limit = 1 if value["schemaVersion"] == 2 else 2
         if type(shot["maxAttempts"]) is not int or not 1 <= shot["maxAttempts"] <= attempt_limit:
             fail(
@@ -635,11 +764,12 @@ def reviewed_estimate(shots):
     total = 0
     for shot in shots:
         model = shot["model"]
+        check_not_disqualified(model)
+        if model not in PROFILES:
+            fail("Unsupported model profile.")
         duration = number(shot.get("durationSeconds", 8))
-        resolution = shot.get("resolution", "768P") if str(model).startswith("h3-max") else None
-        rate = number(H3_RESOLUTION_FLOORS[resolution] if resolution else PROFILES[model]["floor"])
-        if resolution == "480P":
-            rate = max(rate, rate * number(PROFILES[model]["multiplier"]))
+        resolution = PROFILES[model].get("resolution")
+        rate = number(PROFILES[model]["floor"])
         amount = cents(rate * duration) * shot.get("maxAttempts", 1)
         total += amount
         lines.append({
@@ -668,10 +798,7 @@ def fit_prompt(text, limit=2500):
     return prefix[:boundary].rstrip() if boundary >= limit * .9 else prefix.rstrip()
 
 
-DEFAULT_VIDEO_MODEL = "h3-max-image"
-H3_RESOLUTIONS = ("768P", "480P")
-# 768P is the reviewed regular rate. 480P is the 2026-09-10 settings base, still raised by the live quote.
-H3_RESOLUTION_FLOORS = {"768P": "0.08", "480P": "0.0125"}
+DEFAULT_VIDEO_MODEL = "wan-3.0"
 PLANNED_SHOT_MIN = 2
 PLANNED_SHOT_MAX = 12
 PLANNED_CUT_SECONDS = 90
@@ -680,8 +807,9 @@ PLANNED_SESSION_MIN_SHOTS = 8
 
 
 def configured_video_model():
-    """The first cut is H3 Max image-to-video. A per-shot model is an explicit override."""
+    """The default scene video model is Wan 3.0 (480p, OpenRouter). Kling is an explicit override."""
     value = os.environ.get("PANTHER_VIDEO_MODEL", DEFAULT_VIDEO_MODEL).strip() or DEFAULT_VIDEO_MODEL
+    check_not_disqualified(value, use_click=False)
     if value not in PROFILES:
         raise ValueError("PANTHER_VIDEO_MODEL is not a reviewed video profile")
     folded = value.casefold()
@@ -691,11 +819,12 @@ def configured_video_model():
 
 
 def scene_model(job):
-    """Every scene uses h3-max-image unless the shot names another reviewed profile."""
+    """Every scene uses wan-3.0 unless the shot names another reviewed profile."""
     if job.get("sceneType", job.get("type")) == "map" and not job.get("mapPin") and not job.get("model"):
         raise ValueError("Choose a map asset for this scene")
     override = job.get("model")
     model = override.strip() if isinstance(override, str) and override.strip() else configured_video_model()
+    check_not_disqualified(model, use_click=False)
     if model not in PROFILES:
         raise ValueError("Unsupported scene video model")
     framed = bool(job.get("storyboardFramePin") or job.get("mapPin"))
@@ -728,25 +857,14 @@ def assert_planned_cut(shots, *, session=False):
         raise ValueError("A session cut is 60–90 seconds" if session else "A cut is 90 seconds or less")
 
 
-def h3_resolution(shot):
-    model = shot.get("model", "")
-    if not str(model).startswith("h3-max"):
-        if "resolution" in shot:
-            fail("Resolution is an H3 Max option.")
-        return None
-    value = shot.get("resolution", "768P")
-    if value not in H3_RESOLUTIONS:
-        fail("H3 Max resolution must be 768P or 480P.")
-    return value
-
-
 def generation_duration(model, planned):
     """Duration capability of the chosen model; the comparison CLI remains fixed at 8s."""
     import math
-    if type(planned) not in (int, float) or not math.isfinite(planned) or planned <= 0:
+    check_not_disqualified(model, use_click=False)
+    if type(planned) is bool or type(planned) not in (int, float) or not math.isfinite(planned) or planned <= 0:
         raise ValueError('Choose a positive finite video duration')
-    if model.startswith('h3-max'):
-        duration = min(15, max(1, planned))
+    if model == 'wan-3.0':
+        duration = min(30, max(2, math.ceil(planned)))
     elif model.startswith('kling-3-pro'):
         duration = min(15, max(3, math.ceil(planned)))
     else:
@@ -757,13 +875,32 @@ def generation_duration(model, planned):
 
 
 def payload(shot, *, duration_seconds=None, check_prompt_policy=True):
+    check_not_disqualified(shot["model"])
     from panther_journal.film_prompt_policy import prompt_blockers
     blockers = prompt_blockers(shot['prompt']) if check_prompt_policy else []
     if blockers:
         fail('Shot prompt needs repair: ' + '; '.join(blockers))
     duration_seconds = shot.get("durationSeconds", 8) if duration_seconds is None else duration_seconds
-    if not shot['model'].startswith('seedance'):
-        duration_seconds = production_duration(shot['model'], duration_seconds)
+    duration_seconds = production_duration(shot['model'], duration_seconds)
+    if shot["model"] == "wan-3.0":
+        body = {
+            "model": PROFILES["wan-3.0"]["endpoint"],
+            "prompt": fit_prompt(shot["prompt"]),
+            "duration": duration_seconds,
+            "resolution": "480p",
+            "aspect_ratio": "16:9",
+            "generate_audio": False,
+        }
+        if "image" in shot:
+            img = dict(shot["image"]) if isinstance(shot["image"], dict) else shot["image"]
+            body["frame_images"] = [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": img},
+                    "frame_type": "first_frame",
+                }
+            ]
+        return body
     body = {"prompt": fit_prompt(shot["prompt"]), "aspect_ratio": "16:9", "generate_audio": True}
     model = shot["model"].removesuffix("-silent")
     if shot["model"].endswith("-silent"):
@@ -772,16 +909,6 @@ def payload(shot, *, duration_seconds=None, check_prompt_policy=True):
         body.update(duration=str(duration_seconds), shot_type="customize")
         if model.endswith("-image"):
             body.pop("aspect_ratio")  # The bounded input frame supplies 16:9.
-    elif shot["model"] in {"seedance-2.0", "seedance-2.0-image"}:
-        body.update(duration="8", resolution="720p", bitrate_mode="standard")
-    elif shot["model"] in {"h3-max", "h3-max-image"}:
-        # Native audio is integral; canvas follows the pinned image. No prompt rewrite.
-        body = {"prompt": fit_prompt(shot["prompt"]), "duration": duration_seconds,
-                "resolution": h3_resolution(shot),
-                "prompt_expansion_mode": "disabled", "enable_safety_checker": True,
-                "sync_mode": False}
-        if shot["model"] == "h3-max":
-            body["aspect_ratio"] = "16:9"
     else:
         fail("Unsupported model profile.")
     if "image" in shot:
@@ -849,19 +976,37 @@ def reference_bytes(ref, *, verify_cloud=False):
     return data
 
 
-def prepare(value, fal):
+def provider_for(model):
+    return PROFILES[model].get("provider", "fal")
+
+
+def prepare(value, client):
     validate_manifest(value)
     for shot in value["shots"]:
         for name in ("image", "endImage"):
             if name in shot:
                 reference_bytes(shot[name], verify_cloud=True)
-    billing = fal.billing()
+    billing = client.billing()
     # One live pricing read per endpoint, not one repeated call per short shot.
     # Submission still refreshes independently before its money reservation.
-    prices = {model: fal.price(model) for model in {s["model"] for s in value["shots"]}}
-    quotes = {quote_key(value, s): quote(fal, s["model"],
-              duration_seconds=s.get("durationSeconds", 8), _base_price=prices[s["model"]])
-              for s in value["shots"]}
+    prices = {
+        model: (
+            number(PROFILES[model]["floor"])
+            if provider_for(model) == "openrouter"
+            else client.price(model)
+        )
+        for model in {s["model"] for s in value["shots"]}
+    }
+    quotes = {
+        quote_key(value, s): quote(
+            client,
+            s["model"],
+            duration_seconds=s.get("durationSeconds", 8),
+            resolution=s.get("resolution"),
+            _base_price=prices[s["model"]],
+        )
+        for s in value["shots"]
+    }
     plan = {
         "profileVersion": value["schemaVersion"],
         "manifest": value,
@@ -892,6 +1037,7 @@ def prepare(value, fal):
             "a" * 64,
             quotes[quote_key(value, shot)]["reserveCents"],
             "0" * 64,
+            provider=provider_for(shot["model"]),
         )
     with database() as db:
         check_budget(db, plan, plan["worstCaseReservationCents"])
@@ -978,7 +1124,7 @@ def queue_url(url, request_id, endpoint, kind):
     return url
 
 
-def submit(plan_id, shot_id, ordinal, reason, fal):
+def submit(plan_id, shot_id, ordinal, reason, client):
     with database() as db:
         previous = db.execute(
             "SELECT * FROM attempts WHERE plan_id=? AND shot=? AND ordinal=?",
@@ -995,14 +1141,14 @@ def submit(plan_id, shot_id, ordinal, reason, fal):
         if not shot or not 1 <= ordinal <= shot["maxAttempts"]:
             fail("Attempt not allowed by the pinned plan.")
         payload(shot)  # Current creative safeguards apply before any new paid request.
-    current_quote = shot_quote(fal, plan["manifest"], shot)
-    billing = fal.billing()
+    provider = provider_for(shot["model"])
+    current_quote = shot_quote(client, plan["manifest"], shot)
+    billing = client.billing()
     reserve = plan["quotes"][quote_key(plan["manifest"], shot)]["reserveCents"]
     if current_quote["reserveCents"] > reserve:
         fail("Pricing increased. Prepare and approve a new plan before spending.")
-    if (
-        billing["account"] != plan["billingAccount"]
-        or number(billing["balanceUsd"]) * 100 < reserve
+    if billing["account"] != plan["billingAccount"] or (
+        billing.get("balanceUsd") is not None and number(billing["balanceUsd"]) * 100 < reserve
     ):
         fail(
             "Billing account changed or credit balance cannot cover this reservation."
@@ -1010,6 +1156,7 @@ def submit(plan_id, shot_id, ordinal, reason, fal):
     attempt_id = hashlib.sha256(f"{plan_id}:{shot_id}:{ordinal}".encode()).hexdigest()
     endpoint = PROFILES[shot["model"]]["endpoint"]
     content = {
+        "provider": provider,
         "endpoint": endpoint,
         "input": payload(shot),
         "quote": current_quote,
@@ -1017,14 +1164,29 @@ def submit(plan_id, shot_id, ordinal, reason, fal):
         "retryReason": reason,
     }
     request_input = dict(content["input"])
-    for name, field in (("image", PROFILES[shot["model"]].get("imageField")),
-                        ("endImage", "end_image_url")):
-        if name not in shot:
-            continue
-        data = reference_bytes(shot[name])
-        request_input[field] = (
-            "data:image/png;base64," + base64.b64encode(data).decode()
-        )
+    if provider == "openrouter":
+        if "image" in shot:
+            data = reference_bytes(shot["image"])
+            request_input["frame_images"] = [
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64," + base64.b64encode(data).decode()
+                    },
+                    "frame_type": "first_frame",
+                }
+            ]
+        if "frame_images" in request_input and "input_references" in request_input:
+            fail("Alibaba Wan 3.0 does not accept input_references alongside frame_images.")
+    else:
+        for name, field in (("image", PROFILES[shot["model"]].get("imageField")),
+                            ("endImage", "end_image_url")):
+            if name not in shot:
+                continue
+            data = reference_bytes(shot[name])
+            request_input[field] = (
+                "data:image/png;base64," + base64.b64encode(data).decode()
+            )
     with database() as db:
         previous = db.execute("SELECT * FROM attempts WHERE id=?", (attempt_id,)).fetchone()
         if previous:
@@ -1054,7 +1216,15 @@ def submit(plan_id, shot_id, ordinal, reason, fal):
     # The full reservation is durable before any byte of a billable POST is sent.
     # Never automatically retry this POST (including 4xx, 5xx, timeouts and bad JSON).
     try:
-        result = fal.request(
+        if provider == "openrouter":
+            result = client.submit_video(request_input)
+            request_id = result["id"]
+            if not isinstance(request_id, str) or not re.fullmatch(
+                r"[a-zA-Z0-9_.:-]{1,128}", request_id
+            ):
+                raise ValueError()
+            return update_attempt(attempt_id, "SUBMITTED", {"requestId": request_id})
+        result = client.request(
             "POST",
             QUEUE + "/" + endpoint,
             json=request_input,
@@ -1077,11 +1247,11 @@ def submit(plan_id, shot_id, ordinal, reason, fal):
     except (click.ClickException, KeyError, ValueError, TypeError):
         update_attempt(attempt_id, "UNKNOWN", {})
         fail(
-            f"Submission outcome uncertain. Reservation retained. Do NOT resubmit. Inspect attempt {attempt_id} and fal request history."
+            f"Submission outcome uncertain. Reservation retained. Do NOT resubmit. Inspect attempt {attempt_id} and provider request history."
         )
 
 
-def poll(attempt_id, fal):
+def poll(attempt_id, client):
     with database() as db:
         row = db.execute("SELECT * FROM attempts WHERE id=?", (attempt_id,)).fetchone()
         if not row:
@@ -1089,11 +1259,45 @@ def poll(attempt_id, fal):
         data = json.loads(row["content"])
         if row["state"] in {"COMPLETED", "FAILED", "UNAVAILABLE"}:
             return summary(row)
-        if not data.get("requestId") or not data.get("urls"):
+        provider = data.get("provider", "fal")
+        if provider == "openrouter":
+            if not data.get("requestId"):
+                fail(
+                    "Request ID missing after uncertain submission. Inspect OpenRouter history; do not retry or erase the reservation."
+                )
+        elif not data.get("requestId") or not data.get("urls"):
             fail(
                 "Request ID or verified queue URLs missing after uncertain submission. Inspect fal history; do not retry or erase the reservation."
             )
-    status = fal.request(
+    if data.get("provider") == "openrouter":
+        status = client.poll_video(data["requestId"])
+        state = str(status.get("status") or "").lower()
+        if state == "completed":
+            cost = (status.get("usage") or {}).get("cost")
+            extra = {"result": status}
+            if cost is not None:
+                extra["billedUsd"] = str(cost)
+            return update_attempt(attempt_id, "COMPLETED", extra)
+        if state in {"failed", "cancelled", "expired"}:
+            err = status.get("error")
+            if isinstance(err, dict):
+                err_msg = err.get("message") or err.get("code") or json.dumps(err)
+            elif isinstance(err, str) and err:
+                err_msg = err
+            else:
+                err_msg = status.get("error_message") or status.get("message") or ""
+            cost = (status.get("usage") or {}).get("cost")
+            extra = {"providerError": True, "result": status}
+            if err_msg:
+                extra["providerErrorMessage"] = str(err_msg)
+            if cost is not None:
+                extra["billedUsd"] = str(cost)
+            lower = str(err_msg).lower()
+            if "green net" in lower or "datainspectionfailed" in lower or "rejected video" in lower:
+                extra["rejected"] = True
+            return update_attempt(attempt_id, "FAILED", extra)
+        return update_attempt(attempt_id, "IN_PROGRESS", {})
+    status = client.request(
         "GET", queue_url(data["urls"]["status"], data["requestId"], data["endpoint"], "status")
     )
     if status.get("status") not in {"IN_QUEUE", "IN_PROGRESS", "COMPLETED"}:
@@ -1103,7 +1307,7 @@ def poll(attempt_id, fal):
     if status.get("error") or status.get("error_type"):
         return update_attempt(attempt_id, "FAILED", {"providerError": True})
     try:
-        result = fal.request(
+        result = client.request(
             "GET",
             queue_url(data["urls"]["response"], data["requestId"], data["endpoint"], "response"),
             completed_result=True,
@@ -1185,7 +1389,14 @@ def media_url(url):
     fail("Generated media is not on an approved fal delivery host.")
 
 
-def upload_metadata(manifest, shot, endpoint, request_id, plan_id, attempt_id, reserve, digest, billed=None):
+def upload_metadata(
+    manifest, shot, endpoint, request_id, plan_id, attempt_id, reserve, digest, billed=None, *, provider="fal"
+):
+    gen = (
+        generation.openrouter(endpoint, request_id, billed)
+        if provider == "openrouter"
+        else generation.fal(endpoint, request_id, billed)
+    )
     metadata = {
         "title": f"Video comparison — {shot}",
         "category": "creative-reimagining",
@@ -1194,9 +1405,9 @@ def upload_metadata(manifest, shot, endpoint, request_id, plan_id, attempt_id, r
         "characterIds": manifest.get("characterIds", []),
         "tags": ["video-comparison", "ai-generated"],
         "extra": {
-            "generation": generation.fal(endpoint, request_id, billed),
+            "generation": gen,
             "relationshipRole": "finished",
-            "provider": "fal",
+            "provider": provider,
             "endpoint": endpoint,
             "requestId": request_id,
             "planId": plan_id,
@@ -1248,7 +1459,7 @@ def compact_provenance_manifest(key, manifest, plan_id, attempt_id, request_id):
     return {**manifest, "sourceKeys": [key]}
 
 
-def download(attempt_id, *, recover_existing=False, provenance_key=None):
+def download(attempt_id, *, recover_existing=False, provenance_key=None, client=None):
     with database() as db:
         row = db.execute("SELECT * FROM attempts WHERE id=?", (attempt_id,)).fetchone()
         if not row or row["state"] != "COMPLETED":
@@ -1257,7 +1468,7 @@ def download(attempt_id, *, recover_existing=False, provenance_key=None):
         plan, _ = read_plan(db, row["plan_id"])
     metadata_manifest = (compact_provenance_manifest(provenance_key, plan["manifest"],
         row["plan_id"], attempt_id, data["requestId"]) if provenance_key else plan["manifest"])
-    url = media_url(data["result"]["video"]["url"])
+    provider = data.get("provider", "fal")
     folder = private_root() / "outputs"
     folder.mkdir(mode=0o700, exist_ok=True)
     target = folder / f"{attempt_id}.mp4"
@@ -1272,25 +1483,39 @@ def download(attempt_id, *, recover_existing=False, provenance_key=None):
     temporary = folder / f".{uuid.uuid4().hex}.partial"
     digest, size = hashlib.sha256(), 0
     try:
-        # A separate, unauthenticated client: never attach either API key to a CDN download.
-        with requests.Session() as session:
-            session.trust_env = False
-            with session.get(url, stream=True, timeout=(10, 30), allow_redirects=False) as response:
-                if response.status_code != 200:
-                    fail(
-                        "Media download failed; poll/inspect the existing request, do not regenerate."
-                    )
-                with os.fdopen(
-                    os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
-                ) as stream:
-                    for chunk in response.iter_content(1024 * 1024):
-                        size += len(chunk)
-                        if size > 128 * 1024**2:
-                            fail("Generated video exceeds the 128 MiB download limit.")
-                        digest.update(chunk)
-                        stream.write(chunk)
-                    stream.flush()
-                    os.fsync(stream.fileno())
+        if provider == "openrouter":
+            raw = (client or OpenRouter()).download_video(data["requestId"])
+            size = len(raw)
+            if size > 128 * 1024**2:
+                fail("Generated video exceeds the 128 MiB download limit.")
+            digest.update(raw)
+            with os.fdopen(
+                os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+            ) as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        else:
+            url = media_url(data["result"]["video"]["url"])
+            # A separate, unauthenticated client: never attach either API key to a CDN download.
+            with requests.Session() as session:
+                session.trust_env = False
+                with session.get(url, stream=True, timeout=(10, 30), allow_redirects=False) as response:
+                    if response.status_code != 200:
+                        fail(
+                            "Media download failed; poll/inspect the existing request, do not regenerate."
+                        )
+                    with os.fdopen(
+                        os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+                    ) as stream:
+                        for chunk in response.iter_content(1024 * 1024):
+                            size += len(chunk)
+                            if size > 128 * 1024**2:
+                                fail("Generated video exceeds the 128 MiB download limit.")
+                            digest.update(chunk)
+                            stream.write(chunk)
+                        stream.flush()
+                        os.fsync(stream.fileno())
         with temporary.open("rb") as stream:
             if size < 12 or stream.read(12)[4:8] != b"ftyp":
                 fail("Expected an MP4 original; inspect the provider output without rerunning it.")
@@ -1308,12 +1533,16 @@ def download(attempt_id, *, recover_existing=False, provenance_key=None):
         temporary.unlink(missing_ok=True)
     manifest = metadata_manifest
     billed = None
-    try:
-        event = Fal.billing_events([data["requestId"]]).get(data["requestId"])
-        if event and event["endpoint"] == data["endpoint"]:
-            billed = event["amount"]
-    except click.ClickException:
-        pass  # Preserve the download; unavailable/delayed billing is explicitly unknown.
+    if provider == "openrouter":
+        cost = (data.get("result", {}).get("usage") or {}).get("cost")
+        billed = str(cost) if cost is not None else data.get("billedUsd")
+    else:
+        try:
+            event = Fal.billing_events([data["requestId"]]).get(data["requestId"])
+            if event and event["endpoint"] == data["endpoint"]:
+                billed = event["amount"]
+        except click.ClickException:
+            pass  # Preserve the download; unavailable/delayed billing is explicitly unknown.
     details = upload_metadata(
             manifest,
             row["shot"],
@@ -1324,6 +1553,7 @@ def download(attempt_id, *, recover_existing=False, provenance_key=None):
             row["reserved_cents"],
             digest.hexdigest(),
             billed,
+            provider=provider,
         )
     if metadata.exists():
         if json.loads(metadata.read_text()) != details:
@@ -1372,17 +1602,23 @@ def costs():
     with database() as db:
         attempts = [{"shot": r["shot"], "reservedUsd": f"{r['reserved_cents'] / 100:.2f}",
                      **json.loads(r["content"])} for r in db.execute("SELECT * FROM attempts")]
-    ids = [r["requestId"] for r in attempts if r.get("requestId")]
+    fal_ids = [r["requestId"] for r in attempts if r.get("requestId") and r.get("provider", "fal") == "fal"]
     events = {}
-    for i in range(0, len(ids), 50):
-        events.update(Fal.billing_events(ids[i:i + 50]))
+    for i in range(0, len(fal_ids), 50):
+        events.update(Fal.billing_events(fal_ids[i:i + 50]))
     rows = []
     for r in attempts:
         rid, endpoint = r.get("requestId"), r.get("endpoint")
-        event = events.get(rid)
-        billed = event["amount"] if event and event["endpoint"] == endpoint else None
+        if r.get("provider") == "openrouter":
+            cost = (r.get("result", {}).get("usage") or {}).get("cost")
+            billed = str(cost) if cost is not None else r.get("billedUsd")
+            gen = generation.openrouter(endpoint, rid, billed)
+        else:
+            event = events.get(rid)
+            billed = event["amount"] if event and event["endpoint"] == endpoint else None
+            gen = generation.fal(endpoint, rid, billed)
         rows.append({"shot": r["shot"], "requestId": rid, "reservedUsd": r["reservedUsd"],
-                     "generation": generation.fal(endpoint, rid, billed)})
+                     "generation": gen})
     click.echo(json.dumps({"attempts": rows}, indent=2))
 
 
@@ -1448,6 +1684,21 @@ def extend_budget(expected_limit, limit, reason, owner_approved):
         click.echo(json.dumps({**totals(db), "extension": dict(db.execute("SELECT * FROM budget_extension WHERE id=1").fetchone())}, indent=2))
 
 
+def _client_for_manifest(value):
+    providers = {provider_for(s["model"]) for s in value.get("shots", []) if s.get("model") in PROFILES}
+    if providers == {"openrouter"}:
+        return OpenRouter()
+    return Fal()
+
+
+def _client_for_attempt(attempt_id):
+    with database() as db:
+        row = db.execute("SELECT content FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+    if row and json.loads(row["content"]).get("provider") == "openrouter":
+        return OpenRouter()
+    return Fal()
+
+
 @video.command("prepare")
 @click.argument("manifest", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 def prepare_command(manifest):
@@ -1458,7 +1709,8 @@ def prepare_command(manifest):
         value = json.loads(manifest.read_text())
     except ValueError:
         fail("Invalid JSON manifest.")
-    click.echo(json.dumps(prepare(value, Fal()), indent=2))
+    validate_manifest(value)
+    click.echo(json.dumps(prepare(value, _client_for_manifest(value)), indent=2))
 
 
 @video.command("reconcile-rejection")
@@ -1513,7 +1765,11 @@ def approve(plan_id, models_and_rights_approved, auto_topup_disabled):
 @click.option("--reason", default="", help="Required for another paid attempt.")
 def submit_command(plan_id, shot, attempt, reason):
     """Submit one explicitly approved attempt. Repeating the command never duplicates it."""
-    click.echo(json.dumps(submit(plan_id, shot, attempt, reason, Fal()), indent=2))
+    with database() as db:
+        plan, _ = read_plan(db, plan_id)
+    target = next((s for s in plan["manifest"]["shots"] if s["id"] == shot), None)
+    client = OpenRouter() if target and provider_for(target["model"]) == "openrouter" else Fal()
+    click.echo(json.dumps(submit(plan_id, shot, attempt, reason, client), indent=2))
     from panther_journal.workflows import report_video
     report_video(plan_id)
 
@@ -1522,7 +1778,7 @@ def submit_command(plan_id, shot, attempt, reason):
 @click.argument("attempt_id")
 def poll_command(attempt_id):
     """Resume one existing request; does not submit or retry a generation."""
-    click.echo(json.dumps(poll(attempt_id, Fal()), indent=2))
+    click.echo(json.dumps(poll(attempt_id, _client_for_attempt(attempt_id)), indent=2))
     from panther_journal.workflows import report_video
     with database() as db:
         row = db.execute("SELECT plan_id FROM attempts WHERE id=?", (attempt_id,)).fetchone()

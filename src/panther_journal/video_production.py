@@ -89,7 +89,7 @@ class Shot(Record):
     inSeconds: float = Field(ge=0, default=0)
     outSeconds: float = Field(gt=0, le=30, default=8)
     nativeAudio: Literal["mute", "keep-mixed"] = "keep-mixed"
-    resolution: Literal["768P", "480P"] | None = None
+    resolution: Literal["480p", "480P"] | None = None
     sounds: list[Sound] = Field(default_factory=list, max_length=30)
     captions: list[Caption] = Field(default_factory=list, max_length=30)
     model: str | None = None
@@ -98,6 +98,8 @@ class Shot(Record):
     def consistent(self):
         for name in (self.id, self.sceneId):
             cloud.slug(name)
+        if self.model:
+            video.check_not_disqualified(self.model, use_click=False)
         if not 0.5 <= self.outSeconds - self.inSeconds <= 30:
             raise ValueError("Selected shot must last 0.5–30 seconds")
         if self.appearances and not self.startImage:
@@ -108,8 +110,8 @@ class Shot(Record):
             not self.startImage or self.model not in {"kling-3-pro-image", "kling-3-pro-image-silent"}
         ):
             raise ValueError("End frames are an explicit Kling image override")
-        if self.resolution and not (self.model or video.DEFAULT_VIDEO_MODEL).startswith("h3-max"):
-            raise ValueError("480P and 768P are H3 Max options")
+        if self.resolution and (self.model or video.DEFAULT_VIDEO_MODEL) != "wan-3.0":
+            raise ValueError("480p is the Wan 3.0 resolution option")
         ids = [a.characterId for a in self.appearances]
         if len(set(ids)) != len(ids):
             raise ValueError("Duplicate appearance selection")
@@ -473,8 +475,9 @@ def sheets(path, start, duration, folder, prefix, *, fps=4):
 
 
 def model_for(shot):
-    """First cut is h3-max-image. Kling is an explicit per-shot override."""
+    """First cut is wan-3.0 (480p, OpenRouter). Kling is an explicit per-shot override."""
     chosen = shot.model or video.DEFAULT_VIDEO_MODEL
+    video.check_not_disqualified(chosen)
     if chosen not in video.PROFILES:
         raise click.ClickException("Shot model is not a reviewed video profile")
     if shot.endImage and chosen not in {"kling-3-pro-image", "kling-3-pro-image-silent"}:
@@ -520,13 +523,8 @@ def prepare(plan, folder, refs, reviewer=review):
             "maxAttempts": 1,
             "durationSeconds": duration,
         }
-        if entry["model"].startswith("h3-max"):
-            entry["resolution"] = shot.resolution or "768P"
-        if entry["model"].startswith("h3-max-image") and not shot.startImage:
-            blockers.append({
-                "shotId": shot.id,
-                "reason": "Prepare a start frame with gpt-image-2.6-flare medium or a Blender render",
-            })
+        if entry["model"] == "wan-3.0":
+            entry["resolution"] = "480p"
         if not video.PLANNED_SHOT_MIN <= duration <= video.PLANNED_SHOT_MAX:
             blockers.append({"shotId": shot.id, "reason": "Each planned shot is 2–12 seconds"})
         for attr, field in (("startImage", "image"), ("endImage", "endImage")):
@@ -567,7 +565,7 @@ def prepare(plan, folder, refs, reviewer=review):
                 role: sum(c.role == role for s in plan.shots for c in s.sounds)
                 for role in ("dialogue", "music", "effects", "ambience")
             },
-            "notice": "H3 Max audio is the baseline and stays in the edit when native audio is kept. Add ElevenLabs only when a shot needs separately generated speech. A take that fails review is kept and flagged.",
+            "notice": "Wan 3.0 scene shots run at 480p with native audio off; the locked master mix and ElevenLabs narration provide the soundtrack. A take that fails review is kept and flagged.",
         },
         "estimatedCost": video.reviewed_estimate(shots),
         "startFrames": {

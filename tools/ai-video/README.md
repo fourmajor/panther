@@ -15,8 +15,8 @@ SESSION/
 
 ```sh
 python3 tools/ai-video/ai_video.py validate SESSION          # schema, routing, identity blocks, cost
-python3 tools/ai-video/ai_video.py sheet SESSION endrik      # painted reference sheet from the portraits
-python3 tools/ai-video/ai_video.py frame SESSION S03         # composed first frame
+python3 tools/ai-video/ai_video.py sheet SESSION endrik      # reference sheet from the portraits (Runware FLUX.2 klein 4B)
+python3 tools/ai-video/ai_video.py frame SESSION S03         # composed first frame (Runware FLUX.2 klein 4B)
 python3 tools/ai-video/ai_video.py take SESSION S03          # first take
 python3 tools/ai-video/ai_video.py review SESSION S03 1 --reject lip-sync
 python3 tools/ai-video/ai_video.py take SESSION S03 --defect lip-sync    # re-roll: named defect, max 3 takes
@@ -30,7 +30,7 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 ```json
 {
   "budgetUsd": 9.0, "fps": 24, "size": "1280x720", "output": "session.mp4",
-  "style": "the painted game-portrait style",
+  "style": "the game's visual style",
   "master": {"mix": "audio/mix.wav"},
   "cast": {"hero": {"identity": "One paragraph of visible facts...", "sheet": "cast/hero.png",
                     "portraits": ["refs/hero-portrait.png"]}},
@@ -46,15 +46,19 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 
 - Shots are contiguous on the master timeline, 2–12 s each. `kind` sets the model:
   - `dialogue` uses Wan 3.0 (`alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s),
-    driven by the shot's audio window and first frame. A dialogue shot holds one visible
-    speaker's consecutive lines.
-  - `scene` uses H3 Max.
+    sending `input_references` (the shot's `audio_url` plus up to 3 cast-sheet `image_url`
+    references downscaled to `<=1024px`) and no `frame_images` (Alibaba rejects sending both).
+    A dialogue shot holds one visible speaker's consecutive lines.
+  - `scene` uses Wan 3.0 (`alibaba/wan-3.0`, 480p default, $0.05/s, min 2 s, `generate_audio: false`)
+    with optional `frame_images` (first frame) and no `input_references`.
   - `still` is a slow push-in on the first frame and costs nothing beyond the image.
-  A `model` override (`h3-max` or `wan-3.0`) is allowed for scene shots only.
+  Disqualified models (`h3-max`, `seedance-2.5`) are refused as unknown models.
+- Cast sheets and first frames use Runware FLUX.2 [klein] 4B (`runware:400@4`, 1280x720 PNG,
+  worst-case ledger reservation $0.005/call).
 - A line's `start` is where its clip begins on the master (the speech start minus the clip's lead-in).
 - `validate` refuses a prompt that lacks the identity block of any listed cast member, and a dialogue
   shot whose speaker isn't visible.
-- H3 bills at least 5 s and Wan 3.0 at least 2 s. The cut trims to the shot length.
+- Wan 3.0 bills at least 2 s. The cut trims to the shot length.
 
 ## Guards
 
@@ -64,7 +68,10 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 - **Takes.** The first take needs no reason. A re-roll needs a named defect that review has recorded
   (`lip-sync`, `identity`, `hands-anatomy`, `wrong-action`, `artefact`, `continuity`, `camera`).
   Three takes is the hard maximum.
-- **Key.** The OpenRouter key comes from `OPENROUTER_API_KEY` or `OPENROUTER_KEY_FILE` and is never printed.
+- **Keys.** The OpenRouter key for video takes comes from `OPENROUTER_API_KEY` or `OPENROUTER_KEY_FILE`
+  (regular, non-symlink file). The Runware key for cast sheets and first frames comes from
+  `PANTHER_RUNWARE_KEY_FILE` (preferred, regular non-symlink file) or `RUNWARE_API_KEY`. Keys are
+  never printed.
 
 ## Sync
 

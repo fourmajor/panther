@@ -67,16 +67,25 @@ def test_fal_cap_and_session_budget_refuse_overspend(tmp_path, monkeypatch):
     shots = [
         {
             "id": f"shot-{index}",
-            "model": "h3-max-image",
+            "model": "wan-3.0",
             "durationSeconds": 5,
-            "resolution": "768P",
+            "resolution": "480p",
             "maxAttempts": 1,
         }
         for index in range(16)
     ]
+    assert video.DEFAULT_VIDEO_MODEL == "wan-3.0"
+    assert video.configured_video_model() == "wan-3.0"
+    assert video.scene_model({"type": "action"}) == "wan-3.0"
+    assert video.scene_model({"type": "action", "model": "kling-3-pro"}) == "kling-3-pro"
+    for bad_model in ("h3-max", "h3-max-image", "seedance-2.0", "seedance-2.0-image", "seedance-2.5"):
+        with pytest.raises(ValueError, match="Disqualified model"):
+            video.scene_model({"type": "action", "model": bad_model})
+        with pytest.raises(click.ClickException, match="Disqualified model"):
+            video.reviewed_estimate([{"id": "s1", "model": bad_model, "durationSeconds": 5}])
     video.assert_planned_cut(shots, session=True)
     estimate = video.reviewed_estimate(shots)
-    assert estimate["estimatedCents"] == 640
+    assert estimate["estimatedCents"] == 400
     assert estimate["estimatedCents"] <= 900
     with pytest.raises(ValueError, match="8–16"):
         video.assert_planned_cut(shots[:7], session=True)
@@ -960,15 +969,25 @@ def test_grok_bot_handoff_validates_answers_and_resumes(tmp_path, monkeypatch):
         editorial._backend("novel-brief")
 
 
-def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path):
+def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch):
     import importlib.util
     import sys as _sys
+    from io import BytesIO
+    from PIL import Image
 
     folder = Path(__file__).resolve().parents[1] / "tools/ai-video"
     _sys.path.insert(0, str(folder))
     spec = importlib.util.spec_from_file_location("ai_video", folder / "ai_video.py")
     ai = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ai)
+
+    def make_png(path, size=(1280, 720), color=(40, 80, 120)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        buf = BytesIO()
+        Image.new("RGB", size, color).save(buf, format="PNG")
+        path.write_bytes(buf.getvalue())
+        return buf.getvalue()
+
     ident = "A tall paladin in his thirties, black wavy hair, stubble, black feathered pauldrons."
     book = {
         "cast": {"hero": {"identity": ident, "sheet": "cast/hero.png"}},
@@ -980,22 +999,54 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path):
         ],
     }
     assert ai.validate(book)
-    assert ai.route(book["shots"][0]) == "wan-3.0" and ai.route(book["shots"][1]) == "h3-max"
+    assert ai.route(book["shots"][0]) == "wan-3.0" and ai.route(book["shots"][1]) == "wan-3.0"
     assert ai.route({**book["shots"][1], "model": "wan-3.0"}) == "wan-3.0"
-    assert ai.billed_seconds(book["shots"][1]) == 5  # H3 bills at least 5 s; the cut trims
-    assert ai.estimate(book["shots"][0]) == 0.25 and ai.estimate(book["shots"][1]) == 0.4
+    assert ai.billed_seconds(book["shots"][1]) == 3  # Wan 3.0 bills integer 2..30 s
+    assert ai.estimate(book["shots"][0]) == 0.25 and ai.estimate(book["shots"][1]) == 0.15
+
+    # Create cast sheets (oversized to verify <=1024px downscale) and first frames.
+    make_png(tmp_path / "cast/hero.png", size=(1600, 900))
+    make_png(tmp_path / "frames/a.png", size=(1280, 720))
+    make_png(tmp_path / "frames/b.png", size=(1280, 720))
     (tmp_path / "audio-urls.json").write_text(json.dumps({"a": "https://example.invalid/a.wav"}))
+
+    # Dialogue shot: input_references has audio_url + cast sheet image_url (<=1024px) and NO frame_images.
     dlg_body = ai.video_body(tmp_path, book, book["shots"][0])
     assert dlg_body["model"] == "alibaba/wan-3.0" and dlg_body["resolution"] == "480p"
     assert dlg_body["aspect_ratio"] == "16:9" and dlg_body["generate_audio"] is True
-    assert dlg_body["input_references"] == [
-        {"type": "audio_url", "audio_url": {"url": "https://example.invalid/a.wav"}}
-    ]
-    scene_wan = ai.video_body(tmp_path, book, {**book["shots"][1], "model": "wan-3.0"})
+    assert "frame_images" not in dlg_body
+    assert dlg_body["input_references"][0] == {
+        "type": "audio_url",
+        "audio_url": {"url": "https://example.invalid/a.wav"},
+    }
+    assert len(dlg_body["input_references"]) == 2
+    assert dlg_body["input_references"][1]["type"] == "image_url"
+    ref_b64 = dlg_body["input_references"][1]["image_url"]["url"].split(",", 1)[1]
+    with Image.open(BytesIO(base64.b64decode(ref_b64))) as scaled_sheet:
+        assert max(scaled_sheet.width, scaled_sheet.height) <= 1024
+
+    # Dialogue shot with 4 cast members caps cast-sheet refs to 3 (plus 1 audio_url = 4 total).
+    extra_cast = dict(book["cast"])
+    for idx in range(2, 5):
+        cid = f"c{idx}"
+        extra_cast[cid] = {"identity": ident, "sheet": f"cast/{cid}.png"}
+        make_png(tmp_path / f"cast/{cid}.png", size=(1400, 800))
+    four_cast_shot = {**book["shots"][0], "cast": ["hero", "c2", "c3", "c4"]}
+    four_body = ai.video_body(tmp_path, {**book, "cast": extra_cast}, four_cast_shot)
+    assert "frame_images" not in four_body
+    assert len(four_body["input_references"]) == 4
+
+    # Scene shot: keeps frame_images (first_frame) and NO input_references, generate_audio=False.
+    scene_wan = ai.video_body(tmp_path, book, book["shots"][1])
+    assert scene_wan["model"] == "alibaba/wan-3.0" and scene_wan["resolution"] == "480p"
     assert scene_wan["generate_audio"] is False and "input_references" not in scene_wan
+    assert len(scene_wan["frame_images"]) == 1
+    assert scene_wan["frame_images"][0]["frame_type"] == "first_frame"
+
     for broken, message in (
         ({**book["shots"][1], "prompt": "He turns."}, "identity block"),
-        ({**book["shots"][0], "model": "h3-max"}, "Wan 3.0"),
+        ({**book["shots"][0], "model": "h3-max"}, "unknown model"),
+        ({**book["shots"][1], "model": "h3-max"}, "unknown model"),
         ({**book["shots"][0], "model": "seedance-2.5"}, "unknown model"),
         ({**book["shots"][1], "model": "seedance-2.5"}, "unknown model"),
         ({**book["shots"][1], "start": 6}, "previous shot ends"),
@@ -1005,6 +1056,129 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path):
         bad = {**book, "shots": shots}
         with pytest.raises(ai.Refused, match=message):
             ai.validate(bad)
+
+    # Content-check rejection (Green net / DataInspectionFailed): recorded as rejected verbatim,
+    # settles to reported cost (or reservation when unknown), no retry/fallback.
+    rej_dir = tmp_path / "rej-session"
+    rej_dir.mkdir()
+    make_png(rej_dir / "frames/b.png", size=(1280, 720))
+    posted = []
+
+    def fake_call_billed(method, path, body=None, raw=False):
+        if method == "POST" and path == "/videos":
+            posted.append(body)
+            return {"id": "vid-rej-1"}
+        if method == "GET" and path == "/videos/vid-rej-1":
+            return {
+                "status": "failed",
+                "error": "Green net check rejected video (output)",
+                "usage": {"cost": 0.12},
+            }
+        raise AssertionError(f"Unexpected call {method} {path}")
+
+    monkeypatch.setattr(ai, "call", fake_call_billed)
+    rec = ai.run_take(rej_dir, book, "b", poll=0)
+    assert len(posted) == 1
+    assert rec["status"] == "rejected"
+    assert rec["error"] == "Green net check rejected video (output)"
+    assert ai.Ledger(rej_dir, 9.0).committed() == pytest.approx(0.12)
+
+    rej_unknown_dir = tmp_path / "rej-unknown-session"
+    rej_unknown_dir.mkdir()
+    make_png(rej_unknown_dir / "frames/b.png", size=(1280, 720))
+
+    def fake_call_unknown_cost(method, path, body=None, raw=False):
+        if method == "POST" and path == "/videos":
+            return {"id": "vid-rej-2"}
+        if method == "GET" and path == "/videos/vid-rej-2":
+            return {"status": "failed", "error": {"code": "DataInspectionFailed"}}
+        raise AssertionError(f"Unexpected call {method} {path}")
+
+    monkeypatch.setattr(ai, "call", fake_call_unknown_cost)
+    rec2 = ai.run_take(rej_unknown_dir, book, "b", poll=0)
+    assert rec2["status"] == "rejected"
+    assert rec2["error"] == "DataInspectionFailed"
+    # Unknown cost on rejected output keeps the reservation ($0.15 for 3s at 480p).
+    assert ai.Ledger(rej_unknown_dir, 9.0).committed() == pytest.approx(0.15)
+
+    # Frames/sheets use Runware FLUX.2 [klein] 4B (runware:400@4) with ledger reservation/settlement.
+    rw_dir = tmp_path / "rw-session"
+    rw_dir.mkdir()
+    rw_key = tmp_path / "rw.key"
+    rw_key.write_text("rw-test-key\n")
+    rw_refs = [rw_dir / f"ref-{i}.png" for i in range(5)]
+    for p in rw_refs:
+        make_png(p, size=(1024, 1024))
+    out_png_bytes = make_png(tmp_path / "sample-out.png", size=(1280, 720))
+    captured_tasks = []
+
+    def rw_ok_transport(url, *, headers, payload, timeout):
+        assert url == "https://api.runware.ai/v1"
+        assert headers["Authorization"] == "Bearer rw-test-key"
+        captured_tasks.extend(payload)
+        resp = {
+            "data": [
+                {
+                    "imageBase64Data": base64.b64encode(out_png_bytes).decode("ascii"),
+                    "cost": 0.0018,
+                }
+            ]
+        }
+        return 200, json.dumps(resp).encode("utf-8")
+
+    settled = ai.run_image(
+        rw_dir,
+        9.0,
+        "frame b",
+        "Opening frame",
+        rw_refs,
+        rw_dir / "frames/b.png",
+        transport=rw_ok_transport,
+        env={"PANTHER_RUNWARE_KEY_FILE": str(rw_key)},
+    )
+    assert settled == pytest.approx(0.0018)
+    assert len(captured_tasks) == 1
+    task = captured_tasks[0]
+    assert task["taskType"] == "imageInference"
+    assert task["model"] == "runware:400@4"
+    assert task["width"] == 1280 and task["height"] == 720
+    assert task["outputFormat"] == "PNG" and task["outputType"] == "base64Data"
+    assert task["includeCost"] is True
+    assert len(task["inputs"]["referenceImages"]) == 4  # capped at MAX_REFS
+    assert ai.Ledger(rw_dir, 9.0).committed() == pytest.approx(0.0018)
+
+    # 4xx Runware error settles at $0; 5xx/timeout keeps the $0.005 reservation.
+    def rw_400_transport(url, *, headers, payload, timeout):
+        return 400, json.dumps({"errors": [{"code": "invalidParameter"}]}).encode("utf-8")
+
+    with pytest.raises(ai.Refused, match="invalidParameter"):
+        ai.run_image(
+            rw_dir,
+            9.0,
+            "frame err400",
+            "Bad",
+            [],
+            rw_dir / "frames/err400.png",
+            transport=rw_400_transport,
+            env={"PANTHER_RUNWARE_KEY_FILE": str(rw_key)},
+        )
+    assert ai.Ledger(rw_dir, 9.0).committed() == pytest.approx(0.0018)
+
+    def rw_500_transport(url, *, headers, payload, timeout):
+        return 503, b"service unavailable"
+
+    with pytest.raises(ai.Refused):
+        ai.run_image(
+            rw_dir,
+            9.0,
+            "frame err503",
+            "Timeout",
+            [],
+            rw_dir / "frames/err503.png",
+            transport=rw_500_transport,
+            env={"PANTHER_RUNWARE_KEY_FILE": str(rw_key)},
+        )
+    assert ai.Ledger(rw_dir, 9.0).committed() == pytest.approx(0.0018 + ai.IMAGE_EST_USD)
 
     ledger = ai.Ledger(tmp_path, 9.0)
     entry = ledger.reserve("take a#1", 8.5)
@@ -1553,16 +1727,20 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
     asset_metadata = importlib.import_module("asset_metadata")
     episode_destination = importlib.import_module("episode_destination")
 
-    # Env scrubbing removes Runware credentials from subprocess environments.
+    # Env scrubbing removes Runware and OpenRouter credentials from subprocess environments.
     scrubbed = neon.child_env(
         {
             "PATH": "/usr/bin",
             "RUNWARE_API_KEY": "rw-secret",
             "PANTHER_RUNWARE_KEY_FILE": "/tmp/rw.key",
+            "OPENROUTER_API_KEY": "or-secret",
+            "OPENROUTER_KEY_FILE": "/tmp/or.key",
         }
     )
     assert "RUNWARE_API_KEY" not in scrubbed
     assert "PANTHER_RUNWARE_KEY_FILE" not in scrubbed
+    assert "OPENROUTER_API_KEY" not in scrubbed
+    assert "OPENROUTER_KEY_FILE" not in scrubbed
 
     game_id = "test-game"
     portrait_key = f"games/{game_id}/assets/char-aria/original/portrait.png"
@@ -2324,3 +2502,114 @@ def test_storyboard_panels_prompt_creature_lookup_and_action_order():
     )
     assert len(truncated) <= 220
     assert action_body in truncated
+
+
+def test_video_openrouter_wan_3_0_profile_and_guards(tmp_path, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+
+    monkeypatch.setattr(video, "ROOT", tmp_path / "private-video")
+
+    # Key loading: OPENROUTER_API_KEY or regular non-symlink OPENROUTER_KEY_FILE.
+    real_key = tmp_path / "or.key"
+    real_key.write_text("or-secret-key\n")
+    sym_key = tmp_path / "or-link.key"
+    sym_key.symlink_to(real_key)
+    assert video.load_openrouter_key({"OPENROUTER_API_KEY": "env-key"}) == "env-key"
+    assert video.load_openrouter_key({"OPENROUTER_KEY_FILE": str(real_key)}) == "or-secret-key"
+    assert video.load_openrouter_key({"OPENROUTER_KEY_FILE": str(sym_key)}) is None
+
+    # Prepare, approve, submit, poll, and download a Wan 3.0 shot with optional first frame.
+    frame_path = tmp_path / "frame.png"
+    buf = BytesIO()
+    Image.new("RGB", (1280, 720), (10, 20, 30)).save(buf, format="PNG")
+    frame_bytes = buf.getvalue()
+    frame_path.write_bytes(frame_bytes)
+    frame_sha = hashlib.sha256(frame_bytes).hexdigest()
+    frame_key = "games/test-game/assets/frame-1/original/frame.png"
+
+    monkeypatch.setattr(
+        video.cloud,
+        "configuration",
+        lambda: {},
+    )
+    monkeypatch.setattr(
+        video.cloud,
+        "api",
+        lambda cfg, method, path, params=None: {
+            "sha256": base64.b64encode(hashlib.sha256(frame_bytes).digest()).decode(),
+            "size": len(frame_bytes),
+            "contentType": "image/png",
+        },
+    )
+
+    class FakeOpenRouter:
+        def __init__(self):
+            self.submitted = []
+
+        def billing(self):
+            return {"account": "openrouter", "balanceUsd": None}
+
+        def submit_video(self, body):
+            self.submitted.append(body)
+            return {"id": "or-vid-1"}
+
+        def poll_video(self, vid):
+            assert vid == "or-vid-1"
+            return {"id": vid, "status": "completed", "usage": {"cost": 0.25}}
+
+        def download_video(self, vid):
+            assert vid == "or-vid-1"
+            return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+
+    fake = FakeOpenRouter()
+    with video.database(initialize=True):
+        pass
+    manifest = {
+        "schemaVersion": 1,
+        "gameId": "test-game",
+        "sessionId": "session-1",
+        "sourceKeys": [frame_key],
+        "shots": [
+            {
+                "id": "shot-1",
+                "model": "wan-3.0",
+                "prompt": "A knight draws a blade in the rain.",
+                "maxAttempts": 1,
+                "image": {"path": str(frame_path), "sha256": frame_sha, "key": frame_key},
+            }
+        ],
+    }
+    prepared = video.prepare(manifest, fake)
+    # 8s * $0.05/s at 480p = $0.40 exact conservative reservation.
+    assert prepared["estimatedCostUsd"] == "0.40"
+    assert prepared["worstCaseReservationUsd"] == "0.40"
+
+    with video.database() as db:
+        db.execute("UPDATE plans SET approved=1 WHERE id=?", (prepared["planId"],))
+
+    sub = video.submit(prepared["planId"], "shot-1", 1, "", fake)
+    assert sub["state"] == "SUBMITTED"
+    assert len(fake.submitted) == 1
+    sent = fake.submitted[0]
+    assert sent["model"] == "alibaba/wan-3.0"
+    assert sent["resolution"] == "480p"
+    assert sent["aspect_ratio"] == "16:9"
+    assert sent["duration"] == 8
+    assert sent["generate_audio"] is False
+    assert "input_references" not in sent
+    assert sent["frame_images"][0]["frame_type"] == "first_frame"
+    assert sent["frame_images"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+
+    polled = video.poll(sub["attemptId"], fake)
+    assert polled["state"] == "COMPLETED"
+    downloaded = video.download(sub["attemptId"], client=fake)
+    assert Path(downloaded["downloadPath"]).is_file()
+    meta = json.loads(Path(downloaded["downloadPath"]).with_suffix(".metadata.json").read_text())
+    assert meta["extra"]["provider"] == "openrouter"
+    assert meta["extra"]["generation"]["provider"] == "OpenRouter"
+    assert meta["extra"]["generation"]["cost"] == {
+        "status": "billed",
+        "amount": "0.25",
+        "currency": "USD",
+    }

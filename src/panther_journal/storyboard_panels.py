@@ -351,7 +351,7 @@ def _format_usd(amount: Decimal) -> str:
     return format(amount.quantize(Decimal("0.00000001")), "f").rstrip("0").rstrip(".") or "0"
 
 
-def _parse_cost_usd(value: object) -> Decimal | None:
+def parse_cost_usd(value: object) -> Decimal | None:
     if isinstance(value, bool) or value is None:
         return None
     try:
@@ -361,6 +361,9 @@ def _parse_cost_usd(value: object) -> Decimal | None:
     if not dec.is_finite() or dec < 0:
         return None
     return dec
+
+
+_parse_cost_usd = parse_cost_usd
 
 
 def _valid_game_image_key(key: object, game_id: str) -> bool:
@@ -736,6 +739,19 @@ def validate_jpeg(data: bytes) -> bytes:
         raise ValueError("Generated panel image is not a valid JPEG")
     if not (1 <= image.width <= 8192 and 1 <= image.height <= 8192):
         raise ValueError("Generated panel dimensions exceed safe bounds")
+    return data
+
+
+def validate_png(data: bytes) -> bytes:
+    """Validate bounded PNG output from the image model."""
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("Generated image is empty or exceeds size bound")
+    image = Image.open(BytesIO(data))
+    image.load()
+    if image.format != "PNG":
+        raise ValueError("Generated image is not a valid PNG")
+    if not (1 <= image.width <= 8192 and 1 <= image.height <= 8192):
+        raise ValueError("Generated image dimensions exceed safe bounds")
     return data
 
 
@@ -1517,7 +1533,16 @@ def build_prompt(
     )
 
 
-def _default_transport(
+class RunwareError(Exception):
+    """Error returned by a Runware image request, carrying billing-uncertainty status."""
+
+    def __init__(self, message: str, *, uncertain: bool = False, cost_usd: Decimal | None = None):
+        super().__init__(message)
+        self.uncertain = uncertain
+        self.cost_usd = cost_usd
+
+
+def runware_transport(
     url: str,
     *,
     headers: dict[str, str],
@@ -1534,28 +1559,166 @@ def _default_transport(
     return reply.status_code, reply.content
 
 
-def _build_runware_task(
+_default_transport = runware_transport
+
+
+def build_runware_task(
     *,
     task_uuid: str,
     prompt: str,
     ref_data_uris: list[str],
+    width: int = PANEL_WIDTH,
+    height: int = PANEL_HEIGHT,
+    output_format: str = PANEL_OUTPUT_FORMAT,
+    steps: int = PANEL_STEPS,
+    model: str = PANEL_MODEL,
 ) -> dict:
     task: dict = {
         "taskType": "imageInference",
         "taskUUID": task_uuid,
-        "model": PANEL_MODEL,
+        "model": model,
         "positivePrompt": prompt[:MAX_PROMPT_CHARS],
-        "width": PANEL_WIDTH,
-        "height": PANEL_HEIGHT,
-        "steps": PANEL_STEPS,
+        "width": width,
+        "height": height,
+        "steps": steps,
         "outputType": "base64Data",
-        "outputFormat": PANEL_OUTPUT_FORMAT,
+        "outputFormat": output_format,
         "includeCost": True,
         "numberResults": 1,
     }
     if ref_data_uris:
         task["inputs"] = {"referenceImages": ref_data_uris[:MAX_REFS]}
     return task
+
+
+_build_runware_task = build_runware_task
+
+
+def runware_generate_image(
+    prompt: str,
+    *,
+    ref_paths: list[Path] | None = None,
+    ref_bytes_list: list[bytes] | None = None,
+    width: int = PANEL_WIDTH,
+    height: int = PANEL_HEIGHT,
+    output_format: str = "PNG",
+    steps: int = PANEL_STEPS,
+    model: str = PANEL_MODEL,
+    env: dict[str, str] | None = None,
+    transport=None,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+) -> tuple[bytes, Decimal | None]:
+    """Run one Runware FLUX.2 [klein] 4B imageInference call with no retries.
+
+    Returns (image_bytes, cost_usd). Raises RunwareError with uncertain=True when
+    billing outcome may be uncertain (5xx, 429, network/timeout, malformed 200).
+    """
+    api_key = load_api_key(env)
+    if not api_key:
+        raise RunwareError(
+            "Set PANTHER_RUNWARE_KEY_FILE (regular non-symlink file) or RUNWARE_API_KEY",
+            uncertain=False,
+        )
+
+    raw_refs: list[bytes] = []
+    if ref_bytes_list:
+        raw_refs.extend(ref_bytes_list[:MAX_REFS])
+    if ref_paths and len(raw_refs) < MAX_REFS:
+        for path in ref_paths[: MAX_REFS - len(raw_refs)]:
+            raw_refs.append(Path(path).read_bytes())
+
+    ref_data_uris: list[str] = []
+    for raw_ref in raw_refs[:MAX_REFS]:
+        scaled = downscale_reference(raw_ref)
+        b64_ref = base64.b64encode(scaled).decode("ascii")
+        ref_data_uris.append(f"data:image/jpeg;base64,{b64_ref}")
+
+    task_uuid = str(uuid.uuid4())
+    task = build_runware_task(
+        task_uuid=task_uuid,
+        prompt=prompt,
+        ref_data_uris=ref_data_uris,
+        width=width,
+        height=height,
+        output_format=output_format,
+        steps=steps,
+        model=model,
+    )
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    send = transport or runware_transport
+    try:
+        status_code, body_bytes = send(
+            RUNWARE_API_URL,
+            headers=headers,
+            payload=[task],
+            timeout=timeout_seconds,
+        )
+    except Exception as exc:
+        raise RunwareError(
+            f"Runware request failed ({type(exc).__name__})",
+            uncertain=True,
+        ) from None
+
+    try:
+        response = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+        if not isinstance(response, dict):
+            raise ValueError("Unexpected Runware response JSON")
+    except Exception as exc:
+        uncertain = status_code >= 500 or status_code == 429 or status_code == 200
+        reason = f"http-{status_code}" if status_code >= 400 else type(exc).__name__
+        raise RunwareError(
+            f"Runware response invalid ({reason})",
+            uncertain=uncertain,
+        ) from None
+
+    errors = response.get("errors")
+    if status_code >= 400 or (isinstance(errors, list) and len(errors) > 0):
+        uncertain = status_code >= 500 or status_code == 429
+        err_code = None
+        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+            err_code = errors[0].get("code")
+        reason = (
+            _sanitize_reason(err_code, f"http-{status_code}")
+            if err_code
+            else f"http-{status_code}" if status_code >= 400 else "runware-error"
+        )
+        raise RunwareError(f"Runware rejected request ({reason})", uncertain=uncertain)
+
+    data_list = response.get("data")
+    item = (
+        data_list[0]
+        if isinstance(data_list, list) and len(data_list) == 1 and isinstance(data_list[0], dict)
+        else None
+    )
+    actual_cost = parse_cost_usd(item.get("cost")) if item else None
+    if item is None:
+        raise RunwareError("Runware returned no image data", uncertain=True, cost_usd=actual_cost)
+    if item.get("NSFWContent") is True:
+        raise RunwareError(
+            "Runware flagged image as NSFW",
+            uncertain=(actual_cost is None),
+            cost_usd=actual_cost,
+        )
+    b64 = item.get("imageBase64Data")
+    if not isinstance(b64, str) or not b64:
+        raise RunwareError("Runware returned no base64 image", uncertain=True, cost_usd=actual_cost)
+    try:
+        raw_image = base64.b64decode(b64, validate=True)
+        fmt = output_format.upper()
+        if fmt == "PNG":
+            raw_image = validate_png(raw_image)
+        elif fmt in {"JPG", "JPEG"}:
+            raw_image = validate_jpeg(raw_image)
+    except Exception as exc:
+        raise RunwareError(
+            f"Runware returned invalid image bytes ({type(exc).__name__})",
+            uncertain=(actual_cost is None),
+            cost_usd=actual_cost,
+        ) from None
+    return raw_image, actual_cost
 
 
 def _sanitize_reason(code: object, fallback: str) -> str:

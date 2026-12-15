@@ -89,12 +89,14 @@ auto-submit preproduction packets, or replace subscription-backed planning with 
 ### Video model selection policy
 
 Session cuts follow plan 14, audio-first, per `docs/ai-video-process.md`.
-On-screen dialogue shots use Wan 3.0 (`alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s) driven by the locked line audio; every other shot uses
-MiniMax H3 Max. A full session cut is 8–16 shots of 2–12 seconds and 60–90 seconds. One take per
-shot; a re-roll needs a named defect and a shot never exceeds 3 takes. Kling 3 Pro is a per-shot
+Both on-screen dialogue shots (audio-driven) and scene shots (`generate_audio: false`) use Wan 3.0
+(`alibaba/wan-3.0`, OpenRouter, 480p default, $0.05/s, min 2 s). MiniMax H3 Max, Seedance 2.5, and
+Nano Banana 2.1 were disqualified on 2026-12-15 because they softened or refused legal content. A
+full session cut is 8–16 shots of 2–12 seconds and 60–90 seconds. One take per shot; a re-roll needs
+a named defect and a shot never exceeds 3 takes. Kling 3 Pro is an explicit non-default per-shot
 override (`PANTHER_VIDEO_MODEL` can name one, and a shot `model` wins). Start frames and reference
-sheets come from an OpenRouter image model; a Blender render is allowed. `tools/ai-video` enforces
-the $9 session budget before every paid call.
+sheets come from Runware FLUX.2 [klein] 4B (`runware:400@4`); a Blender render is allowed.
+`tools/ai-video` enforces the $9 session budget before every paid call.
 Earlier comparison clips used other profiles; do not relabel them.
 
 This policy guides agents preparing executable video plans after preproduction. The existing
@@ -488,8 +490,9 @@ private names or title guesses. This projection applies immediately across all e
 records without deleting or rewriting technical evidence; old jobs retain their pinned context.
 The source indexes themselves keep their existing version and complete-inventory requirement.
 
-Scene types guide planning with the standing per-shot model policy: action recommends Kling
-3 Pro, dialogue recommends Wan 3.0 (`alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s), and other shots use MiniMax H3 Max.
+Scene types guide planning with the standing per-shot model policy: both dialogue (audio-driven)
+and scene shots default to Wan 3.0 (`alibaba/wan-3.0`, OpenRouter, 480p default, $0.05/s, min 2 s),
+with Kling 3 Pro available as an explicit non-default override.
 Travel/map scenes require actual map/location evidence and preserve unknown geography.
 These recommendations never authorize spending. Planning metadata preserves the exact
 `sceneRef` and episode/scene IDs, while its envelope preserves full scene/cast snapshots.

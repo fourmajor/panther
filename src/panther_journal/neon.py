@@ -21,6 +21,7 @@ STRIP_EXACT = frozenset(
         "GOOGLE_CLOUD_PROJECT",
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
+        "OPENROUTER_KEY_FILE",
         "RUNWARE_API_KEY",
         "PANTHER_RUNWARE_KEY_FILE",
         "ANTHROPIC_API_KEY",

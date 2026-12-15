@@ -18,10 +18,8 @@ REVIEW_GUIDANCE = (
     "Use positive visible outcomes instead of long lists of unwanted transformations. "
     "Do not pass a shot merely because its artwork looks attractive. Contradictions fail "
     "movement/object-positions; wrong visible cast fails face/clothing. Uncertainty blocks preparation. "
-    "Provider specifics: H3 image conditioning uses explicit opening-frame alignment followed by "
-    "integrated_multimodal_description, overall_soundscape and non_diegetic_music; reference-to-video "
-    "is a different mode and must not pretend portraits were supplied as first frames. "
-    "Runway-style motion-only guidance is a heuristic, not H3's required syntax. "
+    "Provider specifics: Wan 3.0 (480p, OpenRouter) is the default scene and dialogue model, "
+    "taking an optional first frame and clean scene direction without offscreen cast injection. "
     "Kling uses its verified adapter capabilities, not imagined reference/end-frame controls. "
     "Separate diegetic effects/ambience from score and tie each spoken line to its visible speaker. "
     "Identity must persist throughout the action, not just the first tile. Compare actual closing "
@@ -47,15 +45,7 @@ def motion_prompt(model, direction, *, first_frame=False):
     This is a formatting step, not an AI semantic rewrite or authorization decision.
     Inputs must already reflect the exact approved shot and visible subset.
     """
-    if model.startswith('h3-max'):
-        opening = ("For the target video, at 0.00 seconds into the target video, "
-                   "<Picture 1> (from [Shot 1]) is fully referenced.\n\n") if first_frame else ''
-        visual = ' '.join(direction[k] for k in ('setting', 'lighting', 'mood', 'blocking', 'action', 'camera') if direction[k].strip())
-        prompt = (opening + 'integrated_multimodal_description: [Shot 1] ' + visual
-                  + '\n\noverall_soundscape: ' + (direction['sound'].strip() or 'N/A')
-                  + '\n\nnon_diegetic_music: N/A')
-    else:
-        prompt = '\n'.join(k.title() + ': ' + v for k, v in direction.items() if v.strip())
+    prompt = '\n'.join(k.title() + ': ' + v for k, v in direction.items() if v.strip())
     errors = prompt_blockers(prompt)
     if errors:
         raise ValueError('; '.join(errors))

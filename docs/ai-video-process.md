@@ -20,9 +20,9 @@ session's artifacts in S3, never in this repository.
 | 1 | Source brief | editorial `video-source-brief` | story-relevant facts with transcript citations |
 | 2 | Audio script | editorial `video-audio-script` | line table (lineId, speaker, exact words, delivery, dialogue or narration), voice cast, music cue sheet |
 | 3 | Audio lock | trusted tools | TTS clips, Whisper word timings, procedural score, master mix at -14 LUFS, `timing.json` |
-| 4 | Cast lock | editorial `video-cast-lock` + image model | painted reference sheet and identity block per visible character |
+| 4 | Cast lock | editorial `video-cast-lock` + Runware FLUX.2 [klein] 4B | reference sheet and identity block per visible character |
 | 5 | Shot book | editorial `video-shot-list` + `video-generation-packets` | shots on the master timeline, each with lineIds, kind, cast, prompt |
-| 6 | First frames and board | editorial `video-storyboards` + image model | one composed first frame per shot; `video-preflight` checks the package |
+| 6 | First frames and board | editorial `video-storyboards` + Runware FLUX.2 [klein] 4B | one composed first frame per shot; `video-preflight` checks the package |
 | 7 | Generate, sync, cut, review | `tools/ai-video` | takes, review notes, the cut with the master mix laid back |
 
 Stage 3 reuses `tools/procedural-video` (`voices`, `build-timing`, `score-engine`, `mix`). The audio is
@@ -31,14 +31,19 @@ the shot book; never stretch picture to cover it.
 
 ## Routing
 
-| Shot kind | Model | Why |
+| Shot / asset kind | Model | Why |
 |---|---|---|
-| On-screen dialogue (one visible speaker, one line) | Alibaba Wan 3.0 (OpenRouter `alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s) | Lip-syncs to supplied audio without rejecting photoreal frames. The line clip goes in as an audio reference, with about 0.6 s of lead-in silence. |
-| Everything else | MiniMax H3 Max image-to-video (OpenRouter `minimax/hailuo-3-max`) | Strong holds and camera moves, cheaper per second, no speech needed |
+| On-screen dialogue (one visible speaker, one line) | Alibaba Wan 3.0 (OpenRouter `alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s) | Lip-syncs to supplied audio without refusing realistic faces. Sends `input_references` (`audio_url` plus up to 3 cast-sheet `image_url` references downscaled to `<=1024px`) and no `frame_images` (Alibaba rejects combining both). |
+| Scene shots (everything else) | Alibaba Wan 3.0 (OpenRouter `alibaba/wan-3.0`, 480p default, $0.05/s, min 2 s, `generate_audio: false`) | Same 480p rate with optional first frame via `frame_images` and no `input_references`. |
+| Cast reference sheets & first frames | Runware FLUX.2 [klein] 4B (`runware:400@4`, `1280x720`, PNG, ~$0.002/image) | Fast, low-cost, supports up to 4 reference images (`<=512px`), no refusals on legal content. |
 
-Seedance 2.5 was removed on 2026-12-15 because it rejected every photoreal frame as a possible
-real person. OpenRouter accepts only HTTPS audio URLs, so stage 7 presigns the line clip from the
-session bucket. Veo was removed on 2026-11-12, and Gemini Omni refused the realistic first frame.
+Owner policy: any model that refuses or softens legal content (gore, violence, realistic faces) is
+disqualified. Seedance 2.5, MiniMax H3 Max (all variants, fal or OpenRouter), and Google Nano Banana
+2.1 (`google/gemini-nano-banana-2.1`) were removed on 2026-12-15 because they softened or refused legal
+content. Because no default model rejects realistic faces anymore, the earlier painted-only /
+never-photoreal reference rule is retired. OpenRouter accepts only HTTPS audio URLs, so stage 7
+presigns the line clip from the session bucket. Veo was removed on 2026-11-12, and Gemini Omni
+refused the realistic first frame.
 
 ## Identity block
 
@@ -60,7 +65,10 @@ identity block of any visible cast member.
 `tools/ai-video` keeps a ledger per session. Before every paid call it reserves the estimate and refuses
 if `spent + reserved + estimate` would pass the cap. The default cap is $9.00, and only an explicit owner
 decision raises it. After the call the actual cost replaces the reservation; a failed job settles at $0
-when the provider reports no charge. The ledger lives with the session artifacts.
+when the provider reports no charge. Alibaba's output content check can still fail a take with
+`DataInspectionFailed` / `"Green net check rejected video (output)"`; such takes are recorded as
+`rejected` with the provider message verbatim and settle to the reported cost (or the reservation when
+cost is unknown), with no automatic retry or fallback to another model. The ledger lives with the session artifacts.
 
 ## Storyboard panel images (gated off by default)
 
