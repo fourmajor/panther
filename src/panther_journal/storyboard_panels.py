@@ -52,8 +52,9 @@ WORST_CASE_PANEL_USD = Decimal("0.005")
 MAX_REFS = 4
 MAX_REF_LONG_SIDE = 512
 MAX_PROMPT_CHARS = 10_000
-MAX_CREATURE_NOTES = 4
+MAX_CREATURE_NOTES = 2
 MAX_CREATURE_DESC_CHARS = 320
+MAX_CREATURES_LINE_CHARS = 600
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 DEFAULT_VISUAL_STYLE = (
@@ -134,6 +135,149 @@ _GENERIC_ENTITY_HEADINGS = frozenset(
 _QUANTIFIER_PREFIX_RE = re.compile(
     r"^(?:(?:a|an|the|two|three|four|five|six|several|many|multiple|\d+)\s+)?"
     r"(?:(?:pack|pair|group|flock|herd|swarm|band|cluster|trio|couple)\s+of\s+)?",
+    re.IGNORECASE,
+)
+_NON_CREATURE_STOPWORDS = frozenset(
+    {
+        # Function words, pronouns, determiners, quantifiers, prepositions, conjunctions, auxiliaries.
+        "the", "and", "for", "with", "from", "into", "onto", "over", "under", "near",
+        "through", "across", "around", "behind", "beneath", "beside", "between",
+        "against", "toward", "towards", "within", "without", "about", "above", "below",
+        "down", "back", "away", "out", "off", "then", "than", "that", "this", "these",
+        "those", "their", "there", "here", "where", "when", "while", "which", "what",
+        "who", "whom", "whose", "his", "her", "hers", "its", "our", "ours", "your",
+        "yours", "him", "she", "they", "them", "you", "are", "was", "were", "been",
+        "being", "have", "has", "had", "does", "did", "will", "would", "could",
+        "should", "can", "may", "might", "must", "not", "but", "all", "any", "both",
+        "each", "every", "either", "neither", "few", "more", "most", "much", "many",
+        "other", "others", "another", "some", "such", "only", "own", "same", "none",
+        "very", "just", "now", "still", "also", "even", "plus", "one", "two", "three",
+        "four", "five", "six", "first", "second", "third", "fourth", "last", "next",
+        "half", "quarter", "pair", "couple", "several", "multiple", "newly", "found",
+        "himself", "herself", "itself", "themselves", "someone", "anyone", "everyone",
+        "nobody", "nothing", "something", "anything", "everything",
+        # Document, framing, camera, reference-sheet, and style words.
+        "left", "right", "front", "side", "top", "bottom", "center", "edge", "mid",
+        "full", "wide", "close", "medium", "long", "high", "low", "angle", "shot",
+        "shots", "frame", "frames", "camera", "view", "views", "scene", "scenes",
+        "panel", "panels", "moment", "beat", "action", "focus", "foreground",
+        "background", "silhouette", "shadow", "shadows", "sheet", "sheets", "portrait",
+        "portraits", "reference", "references", "turnaround", "style", "palette",
+        "lighting", "framing", "length", "neutral", "grey", "gray", "dark", "note",
+        "notes", "detail", "details", "description", "identity", "block", "cast",
+        # Common environment, architecture, and material nouns.
+        "room", "hall", "chamber", "corridor", "tunnel", "cave", "cavern", "wall",
+        "walls", "floor", "ground", "ceiling", "door", "doors", "gate", "gates",
+        "arch", "archway", "window", "stairs", "steps", "bridge", "road", "path",
+        "street", "alley", "courtyard", "square", "tavern", "inn", "house", "tower",
+        "castle", "ruin", "ruins", "temple", "altar", "throne", "table", "chair",
+        "bench", "pillar", "column", "stone", "stones", "rock", "rocks", "wood",
+        "metal", "iron", "steel", "adamantine", "gold", "silver", "glass", "water",
+        "river", "sea", "lake", "rain", "snow", "ice", "wind", "mist", "fog", "cloud",
+        "clouds", "sky", "sun", "moon", "night", "dawn", "dusk", "air", "earth",
+        "dirt", "mud", "sand", "dust", "ash", "ashes", "soot", "rubble", "debris",
+        "forest", "woods", "tree", "trees", "grass", "moss",
+        # Lighting, weather, and elemental effects.
+        "fire", "flame", "flames", "ember", "embers", "spark", "sparks", "smoke",
+        "steam", "glow", "light", "lights", "torch", "torches", "lantern", "candle",
+        "heat", "cold", "frost", "lightning", "bolt", "ray", "rays", "cone", "spell",
+        "magic", "energy", "aura", "beam", "flash", "blast", "explosion", "darkness",
+        "gloom",
+        # Body parts and injuries.
+        "body", "head", "face", "eye", "eyes", "mouth", "lip", "lips", "jaw", "jaws",
+        "teeth", "tooth", "fang", "fangs", "claw", "claws", "paw", "paws", "hoof",
+        "hooves", "horn", "horns", "wing", "wings", "tail", "hide", "hides", "fur",
+        "skin", "scale", "scales", "feather", "feathers", "mane", "snout", "muzzle",
+        "jowl", "jowls", "neck", "throat", "shoulder", "shoulders", "chest", "torso",
+        "arm", "arms", "hand", "hands", "finger", "fingers", "fist", "fists", "wrist",
+        "leg", "legs", "thigh", "thighs", "knee", "knees", "foot", "feet", "boot",
+        "boots", "blood", "wound", "wounds", "scar", "scars", "cut", "burn", "bruise",
+        "bone", "bones", "skull", "rib", "ribs", "heart", "breath", "voice", "hair",
+        "beard", "brow",
+        # Weapons, gear, garments, and objects.
+        "sword", "swords", "blade", "blades", "dagger", "daggers", "knife", "knives",
+        "axe", "axes", "spear", "spears", "lance", "bow", "bows", "arrow", "arrows",
+        "staff", "wand", "mace", "hammer", "shield", "shields", "armor", "armour",
+        "helm", "helmet", "hat", "hats", "cloak", "cloaks", "cape", "coat", "robe",
+        "robes", "tunic", "shirt", "sleeve", "sleeves", "jerkin", "vest", "belt",
+        "strap", "pack", "bag", "pouch", "rope", "chain", "chains", "key", "keys",
+        "book", "scroll", "map", "coin", "ring", "amulet", "bottle", "potion", "cup",
+        "mug", "weapon", "weapons", "gear", "torn",
+        # Common action verbs and participles.
+        "standing", "stands", "lying", "lies", "falling", "falls", "running", "runs",
+        "leaping", "leaps", "lunging", "lunges", "charging", "charges", "striking",
+        "strikes", "slashing", "slashes", "swinging", "swings", "holding", "holds",
+        "gripping", "grips", "grabbing", "grabs", "pinning", "pinned", "pins",
+        "seizing", "seizes", "biting", "bites", "wrenching", "wrenches", "tearing",
+        "tears", "clawing", "claws", "snarling", "snarls", "roaring", "roars",
+        "growling", "growls", "stalking", "stalks", "prowling", "prowls", "looming",
+        "looms", "hovering", "hovers", "flying", "flies", "rising", "rises", "sinking",
+        "sinks", "turning", "turns", "looking", "looks", "staring", "stares",
+        "glaring", "glares", "reaching", "reaches", "pulling", "pulls", "pushing",
+        "pushes", "throwing", "throws", "casting", "casts", "dodging", "dodges",
+        "blocking", "blocks", "bleeding", "bleeds", "burning", "burns", "smoking",
+        "smokes", "glowing", "glows", "shining", "gleaming", "dripping", "cracking",
+        "breaking", "shattering", "sliding", "rolling", "crawling", "kneeling",
+        "crouching", "bracing", "fighting", "attacking", "defending", "steps",
+        "moves", "moving", "drags", "dragging", "shakes", "shaking", "savages",
+        "savaging", "mauls", "mauling", "renders",
+        # Generic people/group nouns.
+        "man", "men", "woman", "women", "person", "people", "figure", "figures",
+        "party", "group", "team", "ally", "allies", "friend", "friends", "enemy",
+        "enemies", "foe", "foes", "attacker", "victim", "target", "corpse", "crowd",
+    }
+)
+_META_OR_SHEET_RE = re.compile(
+    r"\b(?:reference\s+sheets?|turnaround|head-and-shoulders|three-quarter|"
+    r"full-length\s+views?|neutral\s+gr[ae]y|face-on|pinned\s+portraits?|"
+    r"portrait\s+key|identity\s+block|visual\s+style|aspect\s+ratio|"
+    r"camera\s+angle|cast\s+lock|shot\s+list)\b",
+    re.IGNORECASE,
+)
+_CREATURE_VERB_AFTER_RE = re.compile(
+    r"^\s+(?:seizes?|pins?|prowls?|lunges?|leaps?|snarls?|roars?|growls?|bites?|"
+    r"drags?|savages?|stalks?|charges?|strikes?|circles?|looms?|hovers?|drifts?|"
+    r"lurks?|snaps?|tears?|claws?|shrieks?|howls?|hisses?|crouches?|stands?|"
+    r"rears?|rushes?|pounces?|sweeps?|glides?|crawls?|slithers?|emerges?|"
+    r"attacks?|mauls?|devours?|rips?|rises?)\b",
+    re.IGNORECASE,
+)
+_MODIFIER_BOUNDARY_WORDS = frozenset(
+    {
+        "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "from", "by",
+        "into", "onto", "over", "under", "near", "through", "across", "around",
+        "behind", "beneath", "beside", "between", "against", "and", "or", "but", "as",
+        "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "that",
+        "this", "these", "those", "which", "where", "when", "while", "then", "than",
+        "his", "her", "its", "their", "our", "your", "my", "some", "several", "many",
+        "two", "three", "four", "five", "six", "one", "each", "every", "both", "no",
+        "not", "only", "just", "now", "still", "also", "even", "there", "here",
+    }
+)
+_CREATURE_APPEARANCE_WORDS = frozenset(
+    {
+        "gigantic", "giant", "massive", "huge", "enormous", "hulking", "towering",
+        "colossal", "monstrous", "gaunt", "skeletal", "winged", "horned", "armored",
+        "armoured", "spined", "fanged", "clawed", "tusked", "antlered", "scaled",
+        "feathered", "furred", "chitinous", "translucent", "spectral", "ethereal",
+        "shadowy", "ashen", "charred", "scorched", "smoldering", "smoking", "smoke",
+        "glowing", "blazing", "burning", "ember", "embers", "icy", "ice", "frozen",
+        "frost", "crystalline", "metallic", "obsidian", "pale", "crimson", "black",
+        "white", "gray", "grey", "green", "blue", "violet", "amber", "golden",
+        "silver", "bronze", "rusted", "rotting", "decayed", "tattered", "ragged",
+        "dripping", "oozing", "bristling", "barbed", "jagged", "twisted", "gnarled",
+        "hollow", "fiery", "spectral", "venomous", "spiked",
+        "jowls", "jowl", "hide", "hides", "fur", "scales", "feathers", "mane", "snout",
+        "muzzle", "jaws", "fangs", "teeth", "claws", "talons", "wings", "horns",
+        "antlers", "tail", "tendrils", "tentacles", "carapace", "shell", "eyes", "eye",
+        "skull", "bones", "ribs", "runnels", "veins", "plates", "spikes", "spines",
+        "bristles", "paws", "hooves", "limbs", "crown", "crest",
+    }
+)
+_APPEARANCE_PHRASE_RE = re.compile(
+    r"\b(?:covered\s+in|draped\s+in|wreathed\s+in|armored\s+in|armoured\s+in|"
+    r"cloaked\s+in|made\s+of|shaped\s+like|resembling|studded\s+with|lined\s+with|"
+    r"rimmed\s+with|caked\s+in|crusted\s+with|sheathed\s+in)\b",
     re.IGNORECASE,
 )
 
@@ -672,18 +816,55 @@ def _clean_entity_name(raw: str) -> str:
     return re.sub(r"\s+", " ", name).strip()
 
 
+def _noun_variants(word: str) -> set[str]:
+    """Return normalized singular/plural variants for an alphabetic noun token."""
+    w = word.lower().strip()
+    if len(w) < 3 or not w.isalpha():
+        return set()
+    variants = {w}
+    if w.endswith("ies") and len(w) > 4:
+        variants.add(w[:-3] + "y")
+        variants.add(w[:-1])
+    if w.endswith("ves") and len(w) > 4:
+        variants.add(w[:-3] + "f")
+        variants.add(w[:-3] + "fe")
+    if w.endswith("es") and len(w) > 4:
+        variants.add(w[:-2])
+        variants.add(w[:-1])
+    if w.endswith("s") and not w.endswith("ss") and len(w) > 3:
+        variants.add(w[:-1])
+    if w.endswith("y") and len(w) > 3 and w[-2] not in "aeiou":
+        variants.add(w[:-1] + "ies")
+    elif w.endswith("fe") and len(w) > 3:
+        variants.add(w[:-2] + "ves")
+    elif w.endswith("f") and len(w) > 3:
+        variants.add(w[:-1] + "ves")
+    elif w.endswith(("s", "x", "z", "ch", "sh")):
+        variants.add(w + "es")
+    else:
+        variants.add(w + "s")
+    return {v for v in variants if len(v) >= 3}
+
+
 def _entity_match_terms(name: str) -> list[str]:
     base = _QUANTIFIER_PREFIX_RE.sub("", _clean_entity_name(name)).strip()
     if len(base) < 3:
         return []
     terms = [base]
-    lower = base.lower()
-    if lower.endswith("ies") and len(base) > 4:
-        terms.append(base[:-3] + "y")
-    elif lower.endswith("es") and len(base) > 4:
-        terms.append(base[:-2])
-    elif lower.endswith("s") and not lower.endswith("ss") and len(base) > 3:
-        terms.append(base[:-1])
+    parts = base.split()
+    head = parts[-1]
+    prefix = " ".join(parts[:-1])
+    head_variants = sorted(_noun_variants(head))
+    for variant in head_variants:
+        candidate = f"{prefix} {variant}".strip() if prefix else variant
+        if candidate.lower() not in {t.lower() for t in terms}:
+            terms.append(candidate)
+    if prefix and head.lower() not in _NON_CREATURE_STOPWORDS:
+        for variant in head_variants:
+            if variant not in _NON_CREATURE_STOPWORDS and variant.lower() not in {
+                t.lower() for t in terms
+            }:
+                terms.append(variant)
     return list(dict.fromkeys(t for t in terms if len(t) >= 3))
 
 
@@ -696,22 +877,19 @@ def _matches_any_term(text: str, terms: list[str]) -> bool:
 
 def _known_character_terms(catalog: dict | None, cast_lock: dict | None) -> set[str]:
     terms: set[str] = set()
-    if isinstance(catalog, dict):
-        for char in catalog.get("characters") or []:
+    for source in (
+        (catalog.get("characters") if isinstance(catalog, dict) else None),
+        (cast_lock.get("characters") if isinstance(cast_lock, dict) else None),
+    ):
+        for char in source or []:
             if not isinstance(char, dict):
                 continue
             cid = str(char.get("id") or char.get("characterId") or "").strip()
             name = str(char.get("name") or cid).strip()
             for t in _character_terms(cid, name):
                 terms.add(t.lower())
-    if isinstance(cast_lock, dict) and isinstance(cast_lock.get("characters"), list):
-        for char in cast_lock["characters"]:
-            if not isinstance(char, dict):
-                continue
-            cid = str(char.get("characterId") or char.get("id") or "").strip()
-            name = str(char.get("name") or cid).strip()
-            for t in _character_terms(cid, name):
-                terms.add(t.lower())
+                for part in re.findall(r"[A-Za-z]{3,}", t):
+                    terms.add(part.lower())
     return terms
 
 
@@ -733,6 +911,99 @@ def _trim_sentence(text: str, limit: int = MAX_CREATURE_DESC_CHARS) -> str:
         return cleaned
     cut = cleaned[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-–—")
     return (cut or cleaned[:limit]).rstrip() + "..."
+
+
+def _is_meta_or_sheet_sentence(sentence: str) -> bool:
+    """Return True for reference-sheet, portrait, or style-guidance boilerplate sentences."""
+    if _META_OR_SHEET_RE.search(sentence):
+        return True
+    low = sentence.lower()
+    if "sheet" in low and ("view" in low or "portrait" in low or "grey" in low or "gray" in low):
+        return True
+    return False
+
+
+def _creature_sentence_score(
+    sentence: str, match: re.Match[str], char_terms: set[str]
+) -> tuple[int, int, bool]:
+    """Score how visually descriptive a sentence is around a matched creature noun."""
+    before = sentence[: match.start()]
+    segment = re.split(r"[,.;:!?—–()]", before)[-1]
+    raw_prev = re.findall(r"[A-Za-z]+(?:-[A-Za-z]+)*", segment)
+    preceding_mods = 0
+    for token in reversed(raw_prev[-4:]):
+        low = token.lower()
+        if low in _MODIFIER_BOUNDARY_WORDS or low in char_terms or len(low) < 3:
+            break
+        preceding_mods += 1
+
+    after = sentence[match.end() :]
+    has_creature_verb = bool(_CREATURE_VERB_AFTER_RE.match(after))
+    appearance = 0
+    if re.match(r"^\s*,?\s*with\s+[A-Za-z]", after, re.IGNORECASE):
+        appearance += 3
+    if _APPEARANCE_PHRASE_RE.search(sentence):
+        appearance += 2
+    hyphen_mods = re.findall(r"\b[A-Za-z]{2,}-[A-Za-z]{2,}\b", sentence)
+    appearance += min(len(hyphen_mods), 2) * 2
+    words = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", sentence)}
+    appearance += min(len(words & _CREATURE_APPEARANCE_WORDS), 6)
+
+    return preceding_mods, appearance, has_creature_verb
+
+
+def _extract_creature_clause(
+    sentence: str, match: re.Match[str], limit: int = MAX_CREATURE_DESC_CHARS
+) -> str:
+    """Keep the sentence intact if short, or trim to the clause describing the matched creature."""
+    if len(sentence) <= limit:
+        return _trim_sentence(sentence, limit=limit)
+    split_re = re.compile(
+        r";\s*|\s+[—–]\s+|,\s+(?=(?:while|as|where|before|after|until|though|although|"
+        r"and\s+(?:the|a|an|he|she|they|it))\b)",
+        re.IGNORECASE,
+    )
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    for sep in split_re.finditer(sentence):
+        spans.append((pos, sep.start()))
+        pos = sep.end()
+    spans.append((pos, len(sentence)))
+
+    for idx, (start, end) in enumerate(spans):
+        if start <= match.start() < end:
+            clause = sentence[start:end].strip(" ,;:-–—")
+            if idx + 1 < len(spans) and len(clause) < limit // 2:
+                next_clause = sentence[spans[idx + 1][0] : spans[idx + 1][1]].strip(" ,;:-–—")
+                if re.match(r"^(?:with|covered|draped|wreathed|glowing|smoking)\b", next_clause, re.I):
+                    combined = f"{clause}, {next_clause}"
+                    if len(combined) <= limit:
+                        clause = combined
+            return _trim_sentence(clause, limit=limit)
+    return _trim_sentence(sentence, limit=limit)
+
+
+def _format_creatures_line(
+    creatures: list[str], limit: int = MAX_CREATURES_LINE_CHARS
+) -> str:
+    """Format deduplicated creature descriptions as a single bounded 'Creatures:' line."""
+    if not creatures:
+        return ""
+    prefix = "Creatures: "
+    parts: list[str] = []
+    used = len(prefix)
+    for item in creatures:
+        sep = " " if parts else ""
+        if used + len(sep) + len(item) <= limit:
+            parts.append(item)
+            used += len(sep) + len(item)
+        elif not parts:
+            avail = max(32, limit - len(prefix))
+            parts.append(_trim_sentence(item, limit=avail))
+            break
+        else:
+            break
+    return prefix + " ".join(parts)
 
 
 def _extract_creature_descriptions(
@@ -762,6 +1033,14 @@ def _extract_creature_descriptions(
         if key in _GENERIC_ENTITY_HEADINGS or key in seen_defs:
             return
         if _is_character_label(name, char_terms):
+            return
+        if _is_meta_or_sheet_sentence(desc):
+            return
+        name_parts = _QUANTIFIER_PREFIX_RE.sub("", name).strip().split()
+        if not name_parts:
+            return
+        head_low = name_parts[-1].lower()
+        if head_low in _NON_CREATURE_STOPWORDS or (_noun_variants(head_low) & _NON_CREATURE_STOPWORDS):
             return
         if _ASSET_KEY_RE.search(desc) and len(_ASSET_KEY_RE.sub("", desc).strip()) < 20:
             return
@@ -842,28 +1121,44 @@ def _extract_creature_descriptions(
 
     # Match structured/markdown entity definitions that appear in the shot.
     results: list[str] = []
-    matched_names: set[str] = set()
+    matched_variants: set[str] = set()
+    seen_output_texts: set[str] = set()
     desc_lower = cleaned_desc.lower()
+
+    def record_matched_name(name: str) -> None:
+        matched_variants.add(name.lower())
+        parts = _QUANTIFIER_PREFIX_RE.sub("", _clean_entity_name(name)).strip().split()
+        if parts:
+            matched_variants.update(_noun_variants(parts[-1]))
+
     for name, desc in entity_defs:
         terms = _entity_match_terms(name)
         if not terms or not _matches_any_term(haystack, terms):
             continue
         if desc.lower() in desc_lower:
-            matched_names.add(name.lower())
+            record_matched_name(name)
             continue
-        matched_names.add(name.lower())
-        results.append(f"{name}: {desc}")
+        record_matched_name(name)
+        if desc.lower() not in seen_output_texts:
+            seen_output_texts.add(desc.lower())
+            results.append(f"{name}: {desc}")
         if len(results) >= MAX_CREATURE_NOTES:
             return results
 
-    # 3. For any non-character subject in shot["subjects"], search free-text context sentences.
+    # Collect free-text context sentences from storyboard/scene context, brief, shot list, and sibling shots.
     free_texts: list[str] = []
     shot_id = shot.get("shotId")
-    if isinstance(shot_list, dict) and isinstance(shot_list.get("shots"), list) and shot_id:
+    scene_id = str(shot.get("sceneId") or "")
+    if isinstance(shot_list, dict) and isinstance(shot_list.get("shots"), list):
         for item in shot_list["shots"]:
-            if isinstance(item, dict) and item.get("shotId") == shot_id:
-                item_desc = item.get("description")
-                if isinstance(item_desc, str) and item_desc.strip():
+            if not isinstance(item, dict):
+                continue
+            item_scene = str(item.get("sceneId") or "")
+            if scene_id and item_scene and item_scene != scene_id:
+                continue
+            item_desc = item.get("description")
+            if isinstance(item_desc, str) and item_desc.strip():
+                if item.get("shotId") != shot_id or item_desc.strip() != str(shot.get("description") or "").strip():
                     free_texts.append(item_desc)
     free_texts.extend(context_markdowns)
     if isinstance(source_brief, dict) and isinstance(source_brief.get("sourceFacts"), list):
@@ -872,6 +1167,7 @@ def _extract_creature_descriptions(
                 free_texts.append(fact_item["fact"])
 
     sentences: list[str] = []
+    seen_sentences: set[str] = set()
     for block in free_texts:
         for raw_line in block.splitlines():
             line = re.sub(r"^\s*(?:[-*•>]|#{1,6})\s*", "", raw_line).strip()
@@ -879,34 +1175,124 @@ def _extract_creature_descriptions(
                 continue
             for sentence in re.split(r"(?<=[.!?])\s+", line):
                 s = _clean_shot_description(sentence)
-                if len(s) >= 24:
+                if len(s) < 18:
+                    continue
+                if _is_meta_or_sheet_sentence(s):
+                    continue
+                if _ASSET_KEY_RE.search(s) and len(_ASSET_KEY_RE.sub("", s).strip()) < 20:
+                    continue
+                norm = s.lower()
+                if norm not in seen_sentences:
+                    seen_sentences.add(norm)
                     sentences.append(s)
 
+    def best_sentence_for_variants(
+        variants: set[str], *, require_descriptive: bool
+    ) -> tuple[int, str, re.Match[str]] | None:
+        if not variants:
+            return None
+        pattern = re.compile(
+            r"\b(?:" + "|".join(re.escape(v) for v in sorted(variants, key=len, reverse=True)) + r")\b",
+            re.IGNORECASE,
+        )
+        best: tuple[int, int, int, str, re.Match[str]] | None = None
+        for sentence in sentences:
+            if sentence.lower() in desc_lower:
+                continue
+            match = pattern.search(sentence)
+            if not match:
+                continue
+            mods, appearance, has_verb = _creature_sentence_score(sentence, match, char_terms)
+            descriptive_score = mods * 3 + appearance
+            is_being = mods >= 1 or has_verb or (
+                re.match(r"^\s*,?\s*with\s+[A-Za-z]", sentence[match.end() :], re.IGNORECASE) is not None
+                and appearance >= 3
+            )
+            if require_descriptive and not (is_being and descriptive_score >= 3):
+                continue
+            if not require_descriptive and len(sentence) < len(match.group(0)) + 15:
+                continue
+            # Prefer sentences with visual modifiers/appearance cues over pure action sentences.
+            rank = (descriptive_score, mods, 1 if has_verb else 0, -len(sentence))
+            if best is None or rank > (best[0], best[1], best[2], -len(best[3])):
+                best = (descriptive_score, mods, 1 if has_verb else 0, sentence, match)
+        if best is None:
+            return None
+        return best[0], best[3], best[4]
+
+    # 3. For any non-character subject in shot["subjects"], search free-text context sentences.
     for subject in shot.get("subjects") or []:
         if not isinstance(subject, dict):
             continue
         label = str(subject.get("label") or "").strip()
         if not label or _is_character_label(label, char_terms):
             continue
+        label_parts = _QUANTIFIER_PREFIX_RE.sub("", _clean_entity_name(label)).strip().split()
+        if not label_parts:
+            continue
+        head_low = label_parts[-1].lower()
+        if head_low in _NON_CREATURE_STOPWORDS or (_noun_variants(head_low) & _NON_CREATURE_STOPWORDS):
+            continue
         terms = _entity_match_terms(label)
         if not terms:
             continue
-        if any(t.lower() in matched_names for t in terms):
+        subj_variants: set[str] = set()
+        for t in terms:
+            subj_variants.add(t.lower())
+            parts = t.split()
+            if parts:
+                subj_variants.update(_noun_variants(parts[-1]))
+        if subj_variants & matched_variants:
             continue
-        for sentence in sentences:
-            if not _matches_any_term(sentence, terms):
-                continue
-            if len(sentence) < len(terms[0]) + 15:
-                continue
-            if sentence.lower() in desc_lower:
-                continue
-            matched_names.add(terms[0].lower())
-            results.append(f"{label}: {_trim_sentence(sentence)}")
-            break
+        found = best_sentence_for_variants(subj_variants, require_descriptive=False)
+        if found:
+            _, sentence, match = found
+            excerpt = _extract_creature_clause(sentence, match)
+            if excerpt.lower() not in seen_output_texts:
+                seen_output_texts.add(excerpt.lower())
+                results.append(f"{label}: {excerpt}")
+            matched_variants.update(subj_variants)
+        if len(results) >= MAX_CREATURE_NOTES:
+            return results
+
+    # 4. Generic noun lookup: match non-character, non-stopword creature nouns from the shot
+    #    description against descriptive sentences in the provided scene context.
+    candidate_words: list[str] = []
+    seen_candidates: set[str] = set()
+    for word in re.findall(r"[A-Za-z]{3,}", cleaned_desc):
+        low = word.lower()
+        if low in seen_candidates or low in _NON_CREATURE_STOPWORDS or low in char_terms:
+            continue
+        variants = _noun_variants(low)
+        if not variants or (variants & _NON_CREATURE_STOPWORDS) or (variants & char_terms):
+            continue
+        seen_candidates.add(low)
+        candidate_words.append(low)
+
+    scored_candidates: list[tuple[int, int, str, set[str]]] = []
+    for order, word in enumerate(candidate_words):
+        variants = _noun_variants(word)
+        if variants & matched_variants:
+            continue
+        found = best_sentence_for_variants(variants, require_descriptive=True)
+        if not found:
+            continue
+        score, sentence, match = found
+        excerpt = _extract_creature_clause(sentence, match)
+        scored_candidates.append((score, -order, excerpt, variants))
+
+    scored_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for _, _, excerpt, variants in scored_candidates:
+        if variants & matched_variants:
+            continue
+        matched_variants.update(variants)
+        if excerpt.lower() not in seen_output_texts:
+            seen_output_texts.add(excerpt.lower())
+            results.append(excerpt)
         if len(results) >= MAX_CREATURE_NOTES:
             break
 
-    return results
+    return results[:MAX_CREATURE_NOTES]
 
 
 def _resolve_prompt_characters(
@@ -971,56 +1357,72 @@ def _resolve_prompt_characters(
 def _assemble_prompt_within_limit(
     *,
     header: str,
-    style_line: str,
-    character_lines: list[str],
-    creature_lines: list[str],
-    scene_line: str,
+    action_line: str,
     camera_line: str,
+    creature_lines: list[str],
+    character_lines: list[str],
+    style_line: str,
+    composition_line: str,
     limit: int = MAX_PROMPT_CHARS,
 ) -> str:
-    """Assemble prompt sections, truncating least important parts first if over limit."""
+    """Assemble prompt sections, keeping the shot action verbatim and truncating other sections first."""
 
     def render(
-        chars: list[str],
-        creatures: list[str],
-        scene: str,
+        action: str,
         camera: str,
+        creatures: list[str],
+        chars: list[str],
+        style: str,
+        composition: str,
     ) -> str:
-        sections = [header, style_line]
-        if chars:
-            sections.append("Characters:\n" + "\n".join(chars))
-        if creatures:
-            sections.append("Creatures and figures:\n" + "\n".join(f"- {c}" for c in creatures))
-        if scene:
-            sections.append(scene)
+        sections = [header]
+        if action:
+            sections.append(action)
         if camera:
             sections.append(camera)
+        if creatures:
+            sections.append(_format_creatures_line(creatures))
+        if chars:
+            sections.append("Characters:\n" + "\n".join(chars))
+        if style:
+            sections.append(style)
+        if composition:
+            sections.append(composition)
         return "\n".join(sections)
 
-    chars = list(character_lines)
-    creatures = list(creature_lines)
-    scene = scene_line
+    action = action_line
     camera = camera_line
+    creatures = list(creature_lines)
+    chars = list(character_lines)
+    style = style_line
+    composition = composition_line
 
-    prompt = render(chars, creatures, scene, camera)
+    prompt = render(action, camera, creatures, chars, style, composition)
     if len(prompt) <= limit:
         return prompt
 
-    # 1. Drop camera first (least critical).
-    if camera:
-        camera = ""
-        prompt = render(chars, creatures, scene, camera)
+    # 1. Drop generic composition wording first.
+    if composition:
+        composition = ""
+        prompt = render(action, camera, creatures, chars, style, composition)
         if len(prompt) <= limit:
             return prompt
 
-    # 2. Drop creature notes from last to first.
+    # 2. Drop camera next.
+    if camera:
+        camera = ""
+        prompt = render(action, camera, creatures, chars, style, composition)
+        if len(prompt) <= limit:
+            return prompt
+
+    # 3. Drop creature notes from last to first.
     while creatures and len(prompt) > limit:
         creatures.pop()
-        prompt = render(chars, creatures, scene, camera)
+        prompt = render(action, camera, creatures, chars, style, composition)
     if len(prompt) <= limit:
         return prompt
 
-    # 3. Trim character lines if still over limit.
+    # 4. Trim/drop character lines.
     while chars and len(prompt) > limit:
         excess = len(prompt) - limit
         last = chars[-1]
@@ -1028,18 +1430,29 @@ def _assemble_prompt_within_limit(
             chars[-1] = last[: len(last) - excess - 3].rstrip() + "..."
         else:
             chars.pop()
-        prompt = render(chars, creatures, scene, camera)
+        prompt = render(action, camera, creatures, chars, style, composition)
     if len(prompt) <= limit:
         return prompt
 
-    # 4. Trim scene description only if still over limit.
-    if scene and len(prompt) > limit:
+    # 5. Trim/drop visual style before touching the shot action.
+    if style and len(prompt) > limit:
         excess = len(prompt) - limit
-        if len(scene) > excess + 16:
-            scene = scene[: len(scene) - excess - 3].rstrip() + "..."
+        if len(style) > excess + 24:
+            style = style[: len(style) - excess - 3].rstrip() + "..."
         else:
-            scene = ""
-        prompt = render(chars, creatures, scene, camera)
+            style = ""
+        prompt = render(action, camera, creatures, chars, style, composition)
+    if len(prompt) <= limit:
+        return prompt
+
+    # 6. Trim action description only as an absolute last resort.
+    if action and len(prompt) > limit:
+        excess = len(prompt) - limit
+        if len(action) > excess + 16:
+            action = action[: len(action) - excess - 3].rstrip() + "..."
+        else:
+            action = ""
+        prompt = render(action, camera, creatures, chars, style, composition)
 
     return prompt[:limit]
 
@@ -1054,13 +1467,22 @@ def build_prompt(
     shot_list: dict | None = None,
     scene_context: str | None = None,
 ) -> str:
-    """Build a single-image 16:9 illustration prompt with style, identity blocks, and creatures."""
-    header = (
-        "One 16:9 widescreen cinematic illustration of a single continuous moment, "
-        "edge to edge, with no text, labels, or watermarks."
+    """Build a single-image 16:9 prompt with verbatim action first, then camera, creatures, cast, and style."""
+    header = "Single 16:9 cinematic image."
+    description = _clean_shot_description(str(shot.get("description") or ""))
+    action_line = f"Action (depict exactly): {description}" if description else ""
+
+    camera = _clean_shot_description(str(shot.get("camera") or ""))
+    camera_line = f"Camera: {camera}" if camera else ""
+
+    creature_lines = _extract_creature_descriptions(
+        shot,
+        catalog,
+        cast_lock,
+        source_brief,
+        shot_list,
+        scene_context,
     )
-    style = _visual_style_text(catalog)
-    style_line = f"Visual style: {style}"
 
     chars = (
         referenced_characters
@@ -1076,28 +1498,21 @@ def build_prompt(
         else:
             character_lines.append(f"Reference image {idx} is {name}.")
 
-    creature_lines = _extract_creature_descriptions(
-        shot,
-        catalog,
-        cast_lock,
-        source_brief,
-        shot_list,
-        scene_context,
+    style = _visual_style_text(catalog)
+    style_line = f"Visual style: {style}"
+    composition_line = (
+        "Composition: One continuous full-bleed 16:9 frame, edge to edge, "
+        "with no text, labels, borders, or watermarks."
     )
-
-    description = _clean_shot_description(str(shot.get("description") or ""))
-    scene_line = f"Scene: {description}" if description else ""
-
-    camera = _clean_shot_description(str(shot.get("camera") or ""))
-    camera_line = f"Camera: {camera}" if camera else ""
 
     return _assemble_prompt_within_limit(
         header=header,
-        style_line=style_line,
-        character_lines=character_lines,
-        creature_lines=creature_lines,
-        scene_line=scene_line,
+        action_line=action_line,
         camera_line=camera_line,
+        creature_lines=creature_lines,
+        character_lines=character_lines,
+        style_line=style_line,
+        composition_line=composition_line,
         limit=MAX_PROMPT_CHARS,
     )
 
