@@ -67,21 +67,24 @@ when the provider reports no charge. The ledger lives with the session artifacts
 
 During `video-storyboards`, the editorial worker can optionally draw a cheap JPEG panel for each shot
 instead of showing only the inline stick-figure SVG sketch. This is **disabled by default**; enable it on
-the editorial worker with `PANTHER_STORYBOARD_PANEL_IMAGES=1` (uses the existing `OPENAI_API_KEY` path in
-`asset_generation.api_client()`).
+the editorial worker host with `PANTHER_STORYBOARD_PANEL_IMAGES=1` plus
+`PANTHER_RUNWARE_KEY_FILE=<path to key file on the editorial worker host>` (a regular, non-symlink file
+containing the Runware API key; `RUNWARE_API_KEY` is accepted as an env fallback when `PANTHER_RUNWARE_KEY_FILE`
+is unset). No AWS Lambda or CDK stack needs this key.
 
-- **Model & settings**: `gpt-image-2.6-flare` via OpenAI Images `edit` at `quality="low"`,
-  `complexity="low"`, `size="1280x720"`, JPEG output, with up to 3 cast-lock reference images downscaled to
-  `<=384px` long side.
-- **Cost & cap** (as of 2026-12-14): ~$0.019 per panel with 1 reference and ~$0.024 with 2 (~446 output
-  tokens; text $5/M, image input $8/M, image output $30/M), or ~$0.40–$0.50 for a typical 16–20 shot
-  storyboard. Spending is hard-capped at `$0.75` per storyboard by default
-  (`PANTHER_STORYBOARD_PANEL_CAP_USD`); before each call, if `spent + worst-case estimate` would exceed the
-  cap, generation stops and remaining shots stay without `frameKey`.
-- **Failure & fallback**: One attempt per panel, no paid retry and no second-model fallback. Any error,
-  refusal, missing reference, cap hit, or disabled flag leaves `frameKey` unset so the episode page falls
-  back to the inline stick-figure SVG sketch; the `video-storyboards` stage never fails because of panel
-  generation.
+- **Provider, model & settings**: Runware FLUX.2 [klein] 4B (`runware:400@4`) via `POST https://api.runware.ai/v1`
+  at `1280x720`, `steps=4`, `JPG` output, with up to 4 cast-lock reference images downscaled to `<=512px`
+  long side and sent as data URIs.
+- **Cost & cap** (as of 2026-12-15): ~$0.002 per panel (~$0.0011–$0.0021 with references), or ~$0.02–$0.04
+  for a typical 16–20 shot storyboard. Spending is hard-capped at `$0.75` per storyboard by default
+  (`PANTHER_STORYBOARD_PANEL_CAP_USD`); before each call, if `spent + $0.005` (worst-case per-panel estimate)
+  would exceed the cap, generation stops and remaining shots stay without `frameKey`. Actual `cost` from the
+  Runware response is tracked when present, and uncertain outcomes (timeouts, 5xx) count the `$0.005`
+  worst-case estimate conservatively.
+- **Failure & fallback**: One attempt per panel, no paid retry and no fallback to any other model. Any
+  missing key, error, refusal, NSFW flag, missing reference, cap hit, or disabled flag leaves `frameKey`
+  unset so the episode page falls back to the inline stick-figure SVG sketch; the `video-storyboards` stage
+  never fails because of panel generation.
 
 ## Sync and cut
 
