@@ -1326,21 +1326,19 @@ def test_password_bootstrap_worker_is_created_without_email_or_message(monkeypat
 def test_refused_claim_backs_off_instead_of_exiting(tmp_path, monkeypatch):
     from click.testing import CliRunner
 
-    from panther_journal import cloud, editorial
+    from panther_journal import cloud, editorial, worker_backoff
 
     assert [editorial.claim_backoff(n) for n in (1, 2, 3, 4, 9)] == [60, 120, 240, 480, 900]
     calls, waits = [], []
 
     def api(_config, _method, route, **_kwargs):
         calls.append(route)
-        if route == "/editorial-jobs/claim":
-            raise click.ClickException("Could not reach Panther. Check your connection and retry.")
-        return {}
+        raise click.ClickException("Could not reach Panther (ConnectTimeout). Check your connection and retry.")
 
     class Stop(Exception):
         pass
 
-    def sleep(seconds):
+    def sleep(seconds, **_kwargs):
         waits.append(seconds)
         if len(waits) == 3:
             raise Stop()
@@ -1348,7 +1346,7 @@ def test_refused_claim_backs_off_instead_of_exiting(tmp_path, monkeypatch):
     monkeypatch.setattr(cloud, "configuration", lambda: {})
     monkeypatch.setattr(cloud, "token", lambda _c: "t")
     monkeypatch.setattr(cloud, "api", api)
-    monkeypatch.setattr(editorial.time, "sleep", sleep)
+    monkeypatch.setattr(worker_backoff, "sleep", sleep)
     result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w")])
     assert isinstance(result.exception, Stop)
     assert waits == [60, 120, 240] and calls.count("/editorial-jobs/claim") == 3
@@ -1357,7 +1355,7 @@ def test_refused_claim_backs_off_instead_of_exiting(tmp_path, monkeypatch):
 def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
     from click.testing import CliRunner
 
-    from panther_journal import cloud, editorial
+    from panther_journal import cloud, editorial, worker_backoff
 
     for message in (
         "Your session expired. Run panther login again.",
@@ -1367,9 +1365,9 @@ def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
     ):
         assert editorial.auth_failure(message)
     for message in (
-        "Could not reach Panther. Check your connection and retry.",
-        "Could not reach Panther authentication. Check your connection and retry.",
-        "Cannot load Panther's CLI configuration. Check your connection.",
+        "Could not reach Panther (ConnectTimeout). Check your connection and retry.",
+        "Could not reach Panther authentication (EndpointConnectionError). Check your connection and retry.",
+        "Cannot load Panther's CLI configuration (ConnectionError). Check your connection.",
         "",
     ):
         assert not editorial.auth_failure(message)
@@ -1379,7 +1377,7 @@ def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cloud, "configuration", lambda: {})
     monkeypatch.setattr(cloud, "token", fail_token)
-    monkeypatch.setattr(editorial.time, "sleep", lambda _s: pytest.fail("slept on auth failure"))
+    monkeypatch.setattr(worker_backoff, "sleep", lambda _s, **_k: pytest.fail("slept on auth failure"))
     result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w1")])
     assert result.exit_code == editorial.AUTH_FAILURE_EXIT == 3
     assert "session expired" in result.output.lower()
@@ -1399,7 +1397,7 @@ def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
 def test_editorial_worker_exits_after_unreachable_threshold(tmp_path, monkeypatch):
     from click.testing import CliRunner
 
-    from panther_journal import cloud, editorial
+    from panther_journal import cloud, editorial, worker_backoff
 
     monkeypatch.setattr(editorial, "_require_inference", lambda: None)
     monkeypatch.setattr(cloud, "configuration", lambda: {})
@@ -1409,10 +1407,10 @@ def test_editorial_worker_exits_after_unreachable_threshold(tmp_path, monkeypatc
     now = [0.0]
     monkeypatch.delenv(editorial.MAX_UNREACHABLE_ENV, raising=False)
     monkeypatch.setattr(editorial.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(editorial.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(worker_backoff, "sleep", lambda s, **_k: now.__setitem__(0, now[0] + s))
 
     def always_unreachable(_config, _method, _route, **_kwargs):
-        raise click.ClickException("Could not reach Panther. Check your connection and retry.")
+        raise click.ClickException("Could not reach Panther (ConnectTimeout). Check your connection and retry.")
 
     monkeypatch.setattr(cloud, "api", always_unreachable)
     result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w1")])
@@ -1429,7 +1427,7 @@ def test_editorial_worker_exits_after_unreachable_threshold(tmp_path, monkeypatc
             attempts[0] += 1
             if attempts[0] == 3:
                 return {"task": None}
-        raise click.ClickException("Could not reach Panther. Check your connection and retry.")
+        raise click.ClickException("Could not reach Panther (ConnectTimeout). Check your connection and retry.")
 
     monkeypatch.setenv(editorial.MAX_UNREACHABLE_ENV, "200")
     monkeypatch.setattr(cloud, "api", recover_once)
@@ -1445,17 +1443,118 @@ def test_editorial_worker_exits_after_unreachable_threshold(tmp_path, monkeypatc
     class Stop(Exception):
         pass
 
-    def sleep_capped(seconds):
+    def sleep_capped(seconds, **_kwargs):
         now[0] += seconds
         if now[0] > 3000:
             raise Stop()
 
     monkeypatch.setenv(editorial.MAX_UNREACHABLE_ENV, "0")
     monkeypatch.setattr(cloud, "api", always_unreachable)
-    monkeypatch.setattr(editorial.time, "sleep", sleep_capped)
+    monkeypatch.setattr(worker_backoff, "sleep", sleep_capped)
     result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w3")])
     assert isinstance(result.exception, Stop)
     assert now[0] > 3000
+
+
+def test_resume_aware_sleep_and_heartbeat_claim_backoff(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from panther_journal import cloud, editorial, worker_backoff
+
+    # 1. Resume-aware sleep returns early on a simulated wall-clock jump.
+    mono, wall, chunks, logs = [0.0], [1000.0], [], []
+
+    def sleeper_with_pause(dt):
+        chunks.append(dt)
+        mono[0] += dt
+        wall[0] += dt + (300.0 if len(chunks) == 2 else 0.0)
+
+    resumed = worker_backoff.sleep(
+        600,
+        monotonic=lambda: mono[0],
+        wall=lambda: wall[0],
+        sleeper=sleeper_with_pause,
+        log=logs.append,
+    )
+    assert resumed is True
+    assert chunks == [15, 15]
+    assert len(logs) == 1 and "resumed after ~300 s pause" in logs[0].lower()
+
+    # 2. Without a wall-clock jump, sleep completes the full duration in <= 15s chunks.
+    mono, wall, chunks, logs = [0.0], [2000.0], [], []
+
+    def sleeper_normal(dt):
+        chunks.append(dt)
+        mono[0] += dt
+        wall[0] += dt
+
+    resumed = worker_backoff.sleep(
+        50,
+        monotonic=lambda: mono[0],
+        wall=lambda: wall[0],
+        sleeper=sleeper_normal,
+        log=logs.append,
+    )
+    assert resumed is False
+    assert chunks == [15, 15, 15, 5] and sum(chunks) == 50 and not logs
+
+    # 3. Claim failure after a successful heartbeat stays at the first backoff step (60s).
+    waits = []
+
+    class Stop(Exception):
+        pass
+
+    def record_sleep(seconds, **_kwargs):
+        waits.append(seconds)
+        if len(waits) == 3:
+            raise Stop()
+
+    def heartbeat_ok_claim_fails(_config, _method, route, **_kwargs):
+        if route == "/editorial-jobs/claim":
+            raise click.ClickException("Could not reach Panther (ReadTimeout). Check your connection and retry.")
+        return {}
+
+    monkeypatch.setattr(editorial, "_require_inference", lambda: None)
+    monkeypatch.setattr(cloud, "configuration", lambda: {})
+    monkeypatch.setattr(cloud, "token", lambda _c: "t")
+    monkeypatch.setattr(cloud, "api", heartbeat_ok_claim_fails)
+    monkeypatch.setattr(worker_backoff, "sleep", record_sleep)
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w")])
+    assert isinstance(result.exception, Stop)
+    assert waits == [60, 60, 60]
+
+
+def test_cloud_api_error_messages_and_timeout(monkeypatch):
+    import requests
+
+    from panther_journal import cloud
+
+    seen_timeouts = []
+
+    def fail_timeout(_method, _url, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        raise requests.exceptions.ConnectTimeout("https://example.invalid/secret?token=abc")
+
+    monkeypatch.setattr(cloud, "token", lambda _c, force_refresh=False: "tok")
+    monkeypatch.setattr(cloud.requests, "request", fail_timeout)
+    with pytest.raises(click.ClickException) as exc:
+        cloud.api({"apiUrl": "https://api.example.invalid"}, "POST", "/editorial-jobs/claim")
+    message = exc.value.format_message()
+    assert message.startswith("Could not reach Panther")
+    assert "ConnectTimeout" in message
+    assert "token=abc" not in message and "https://" not in message
+    assert seen_timeouts == [(10, 30)]
+
+    class BadJsonResponse:
+        status_code = 200
+
+        def json(self):
+            raise ValueError("Expecting value")
+
+    monkeypatch.setattr(cloud.requests, "request", lambda *_a, **_k: BadJsonResponse())
+    with pytest.raises(click.ClickException) as exc:
+        cloud.api({"apiUrl": "https://api.example.invalid"}, "GET", "/games")
+    assert exc.value.format_message() == "Unexpected Panther response (invalid JSON)."
 
 def test_ended_executions_fail_their_runs_and_open_stages(monkeypatch):
     """An aborted/missing execution must not leave its run showing running or queued."""

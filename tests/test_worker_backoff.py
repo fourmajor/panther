@@ -54,7 +54,7 @@ def test_editorial_worker_waits_longer_while_idle(tmp_path, monkeypatch):
     class Stop(Exception):
         pass
 
-    def sleep(seconds):
+    def sleep(seconds, **_kwargs):
         waits.append(seconds)
         if len(waits) == 4:
             raise Stop()
@@ -63,7 +63,7 @@ def test_editorial_worker_waits_longer_while_idle(tmp_path, monkeypatch):
     monkeypatch.setattr(cloud, "configuration", lambda: {})
     monkeypatch.setattr(cloud, "token", lambda _c: "t")
     monkeypatch.setattr(cloud, "api", lambda _c, _m, route, **_k: {"task": None} if route.endswith("/claim") else {})
-    monkeypatch.setattr(editorial.time, "sleep", sleep)
+    monkeypatch.setattr(worker_backoff, "sleep", sleep)
     result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w")])
     assert isinstance(result.exception, Stop)
     assert waits == [60, 120, 240, 480]
