@@ -1510,3 +1510,276 @@ def test_episode_storyboard_draws_client_sketch_panels_and_accepts_reused_stages
     assert "scene.generationInputs?.characterIds" in jsx
     assert "<ShotSketch shot={shot} index={index} characters={characters} />" in jsx
     assert "dangerouslySetInnerHTML" not in jsx
+
+
+def _make_test_jpeg(width=1280, height=720, color=(40, 80, 120)):
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _make_test_png(width=800, height=600, color=(120, 60, 40)):
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatch):
+    from decimal import Decimal
+    from io import BytesIO
+    from PIL import Image
+    from panther_journal import cloud, storyboard_panels
+
+    monkeypatch.syspath_prepend(str(ROOT / "infra/lambda/media-api"))
+    asset_metadata = importlib.import_module("asset_metadata")
+    episode_destination = importlib.import_module("episode_destination")
+
+    game_id = "test-game"
+    portrait_key = f"games/{game_id}/assets/char-aria/original/portrait.png"
+    catalog = {
+        "game": {"id": game_id, "visualStyle": "illustrated-fantasy"},
+        "visualStyles": [
+            {
+                "id": "illustrated-fantasy",
+                "label": "Illustrated fantasy",
+                "prompt": "Detailed painted fantasy illustration.",
+            }
+        ],
+        "characters": [{"id": "aria-vale", "name": "Aria Vale"}],
+        "officialArtwork": {"aria-vale": {"portraitKey": portrait_key}},
+    }
+    cast_lock = {"markdown": f"Aria Vale: pinned portrait {portrait_key}"}
+    job = {
+        "jobId": "a" * 64,
+        "gameId": game_id,
+        "sessionId": "session-1",
+        "createdAt": 1700000000,
+        "selectedCharacters": [{"characterId": "aria-vale"}],
+    }
+    ref_bytes = _make_test_png(800, 600)
+    panel_jpeg = _make_test_jpeg(1280, 720)
+    panel_b64 = base64.b64encode(panel_jpeg).decode("ascii")
+
+    def sample_shots(count=2):
+        return [
+            {
+                "sceneId": "scene-1",
+                "shotId": f"shot-{i + 1}",
+                "durationSeconds": 5,
+                "description": f"Aria Vale steps onto the stone bridge in beat {i + 1}.",
+                "camera": "Medium wide, slow push-in",
+                "color": "#223344",
+                "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.5}],
+            }
+            for i in range(count)
+        ]
+
+    # (a) Flag off by default -> no API calls, no frameKey, sketch fallback.
+    monkeypatch.delenv(storyboard_panels.FLAG_ENV, raising=False)
+    assert storyboard_panels.is_enabled() is False
+
+    class NeverCalledImages:
+        def edit(self, **kwargs):
+            raise AssertionError("No image call should run when flag is off")
+
+    class NeverCalledClient:
+        images = NeverCalledImages()
+
+    shots_off = sample_shots(2)
+    off_summary = storyboard_panels.generate_panels(
+        shots_off,
+        config={},
+        job=job,
+        folder=tmp_path / "off",
+        run_suffix="run1",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        client=NeverCalledClient(),
+        fetch_ref=lambda key: ref_bytes,
+    )
+    assert off_summary["enabled"] is False
+    assert off_summary["generated"] == 0
+    assert all("frameKey" not in shot for shot in shots_off)
+
+    # (b) Client raises / refuses -> no frameKey, no retry, never fails stage.
+    fail_calls = []
+
+    class FailingImages:
+        def edit(self, **kwargs):
+            fail_calls.append(kwargs)
+            raise RuntimeError("safety_refusal")
+
+    class FailingClient:
+        images = FailingImages()
+
+    shots_fail = sample_shots(2)
+    fail_summary = storyboard_panels.generate_panels(
+        shots_fail,
+        config={},
+        job=job,
+        folder=tmp_path / "fail",
+        run_suffix="run2",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        client=FailingClient(),
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+    )
+    assert len(fail_calls) == 2  # Exactly one attempt per shot, no retries.
+    assert fail_summary["generated"] == 0
+    assert fail_summary["failed"] == 2
+    assert all("frameKey" not in shot for shot in shots_fail)
+
+    # (c) Cost cap stops generation before exceeding the cap.
+    cap_calls = []
+
+    class FakeResponse:
+        def __init__(self, req_id):
+            self._request_id = req_id
+
+        def model_dump(self, mode="json"):
+            return {
+                "model": storyboard_panels.PANEL_MODEL,
+                "data": [{"b64_json": panel_b64}],
+                "usage": {
+                    "input_tokens_details": {"text_tokens": 160, "image_tokens": 600},
+                    "output_tokens": 446,
+                },
+            }
+
+    class RecordingImages:
+        def __init__(self, sink):
+            self.sink = sink
+
+        def edit(self, **kwargs):
+            self.sink.append(kwargs)
+            return FakeResponse(f"req-{len(self.sink)}")
+
+    class RecordingClient:
+        def __init__(self, sink):
+            self.images = RecordingImages(sink)
+
+    uploaded = []
+
+    def fake_upload_callback(*, file, game, asset, kind, metadata, as_json=True):
+        meta_doc = json.loads(Path(metadata).read_text("utf-8"))
+        asset_metadata.validate_generation(meta_doc["extra"]["generation"])
+        uploaded.append((game, asset, kind, file.name, meta_doc))
+        return {"key": f"games/{game}/assets/{asset}/original/{file.name}"}
+
+    monkeypatch.setattr(cloud.upload, "callback", fake_upload_callback)
+
+    shots_cap = sample_shots(4)
+    # With worst-case estimate $0.04 and cap $0.06: shot 1 runs (actual ~$0.01898),
+    # then 0.01898 + 0.04 = 0.05898 <= 0.06 -> shot 2 runs (~$0.03796 total),
+    # then 0.03796 + 0.04 = 0.07796 > 0.06 -> stops before shot 3.
+    cap_summary = storyboard_panels.generate_panels(
+        shots_cap,
+        config={},
+        job=job,
+        folder=tmp_path / "cap",
+        run_suffix="run3",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        client=RecordingClient(cap_calls),
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+        cap_usd=Decimal("0.06"),
+    )
+    assert len(cap_calls) == 2
+    assert cap_summary["generated"] == 2
+    assert cap_summary["stoppedByCap"] is True
+    assert Decimal(cap_summary["spentUsd"]) <= Decimal("0.06")
+    assert "frameKey" in shots_cap[0] and "frameKey" in shots_cap[1]
+    assert "frameKey" not in shots_cap[2] and "frameKey" not in shots_cap[3]
+
+    # (d) Success sets frameKey under the game's prefix, downscales refs <= 384px,
+    # records valid provenance, and survives episode_destination -> episode_storyboards.
+    ok_calls = []
+    uploaded.clear()
+    shots_ok = sample_shots(2)
+    ok_summary = storyboard_panels.generate_panels(
+        shots_ok,
+        config={},
+        job=job,
+        folder=tmp_path / "ok",
+        run_suffix="run4",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        client=RecordingClient(ok_calls),
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+    )
+    assert len(ok_calls) == 2
+    assert ok_summary["generated"] == 2
+    assert ok_summary["failed"] == 0
+    for call in ok_calls:
+        assert call["model"] == "gpt-image-2.6-flare"
+        assert call["quality"] == "low"
+        assert call["complexity"] == "low"
+        assert call["size"] == "1280x720"
+        assert call["output_format"] == "jpeg"
+        assert len(call["image"]) == 1
+        _, ref_jpeg, mime = call["image"][0]
+        assert mime == "image/jpeg"
+        img = Image.open(BytesIO(ref_jpeg))
+        assert max(img.width, img.height) <= 384
+
+    for shot in shots_ok:
+        assert shot["frameKey"].startswith(f"games/{game_id}/assets/")
+        assert shot["frameKey"].endswith(".jpg")
+
+    assert len(uploaded) == 2
+    _, _, kind, _, meta_doc = uploaded[0]
+    assert kind == "storyboard-panel"
+    assert meta_doc["extra"]["generation"]["model"] == "gpt-image-2.6-flare"
+    assert meta_doc["extra"]["generation"]["cost"]["status"] == "estimated"
+    assert meta_doc["extra"]["panelGeneration"]["size"] == "1280x720"
+    assert meta_doc["extra"]["panelGeneration"]["quality"] == "low"
+    assert meta_doc["extra"]["costEstimate"]["currency"] == "USD"
+
+    source_pin = {
+        "key": f"games/{game_id}/assets/editorial-src/original/packets.json",
+        "sha256": "abc123",
+        "size": 1024,
+    }
+    envelope = {
+        "gameId": game_id,
+        "jobId": job["jobId"],
+        "stage": "video-generation-packets",
+        "structuralValidation": "passed",
+        "publicationStatus": "accepted",
+        "videoGenerationAuthorized": False,
+        "sourceKeys": [portrait_key],
+        "payload": {
+            "shots": shots_ok,
+            "episode": {
+                "schemaVersion": 1,
+                "title": "Bridge Crossing",
+                "synopsis": "Aria crosses the stone bridge.",
+                "scenes": [
+                    {
+                        "id": "scene-1",
+                        "title": "The Bridge",
+                        "type": "action",
+                        "prompt": "Aria crosses the stone bridge.",
+                        "narration": "",
+                        "characterIds": ["aria-vale"],
+                        "referenceKeys": [portrait_key],
+                        "shotIds": ["shot-1", "shot-2"],
+                    }
+                ],
+            },
+        },
+    }
+    _, scenes = episode_destination.records(job, envelope, source_pin)
+    assert [s["frameKey"] for s in scenes[0]["storyboard"]["shots"]] == [
+        shots_ok[0]["frameKey"],
+        shots_ok[1]["frameKey"],
+    ]

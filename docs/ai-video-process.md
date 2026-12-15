@@ -63,6 +63,26 @@ if `spent + reserved + estimate` would pass the cap. The default cap is $9.00, a
 decision raises it. After the call the actual cost replaces the reservation; a failed job settles at $0
 when the provider reports no charge. The ledger lives with the session artifacts.
 
+## Storyboard panel images (gated off by default)
+
+During `video-storyboards`, the editorial worker can optionally draw a cheap JPEG panel for each shot
+instead of showing only the inline stick-figure SVG sketch. This is **disabled by default**; enable it on
+the editorial worker with `PANTHER_STORYBOARD_PANEL_IMAGES=1` (uses the existing `OPENAI_API_KEY` path in
+`asset_generation.api_client()`).
+
+- **Model & settings**: `gpt-image-2.6-flare` via OpenAI Images `edit` at `quality="low"`,
+  `complexity="low"`, `size="1280x720"`, JPEG output, with up to 3 cast-lock reference images downscaled to
+  `<=384px` long side.
+- **Cost & cap** (as of 2026-12-14): ~$0.019 per panel with 1 reference and ~$0.024 with 2 (~446 output
+  tokens; text $5/M, image input $8/M, image output $30/M), or ~$0.40–$0.50 for a typical 16–20 shot
+  storyboard. Spending is hard-capped at `$0.75` per storyboard by default
+  (`PANTHER_STORYBOARD_PANEL_CAP_USD`); before each call, if `spent + worst-case estimate` would exceed the
+  cap, generation stops and remaining shots stay without `frameKey`.
+- **Failure & fallback**: One attempt per panel, no paid retry and no second-model fallback. Any error,
+  refusal, missing reference, cap hit, or disabled flag leaves `frameKey` unset so the episode page falls
+  back to the inline stick-figure SVG sketch; the `video-storyboards` stage never fails because of panel
+  generation.
+
 ## Sync and cut
 
 - For each dialogue take, measure the offset between the take's own audio and the line clip by

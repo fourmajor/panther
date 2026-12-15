@@ -2221,6 +2221,22 @@ def process(config, root, claim):
             payload["storyboardKey"] = upload(
                 config, board, job, "storyboard", "creative-reimagining", sources, suffix
             )
+            from panther_journal import storyboard_panels
+
+            if storyboard_panels.is_enabled():
+                try:
+                    payload["storyboardPanels"] = storyboard_panels.generate_panels(
+                        report["shots"],
+                        config=config,
+                        job=job,
+                        folder=folder,
+                        run_suffix=suffix,
+                        catalog=evidence.get("catalog"),
+                        cast_lock=prior.get("video-cast-lock"),
+                        heartbeat=heartbeat,
+                    )
+                except Exception:
+                    pass
             cursor = 0.0
             payload["animaticTimeline"] = []
             for shot in report["shots"]:
