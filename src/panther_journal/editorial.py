@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sys
 import time
 import uuid
 
@@ -2573,17 +2574,36 @@ def agent_requests(work_dir):
     }, indent=2))
 
 
+@editorial.command("agent-request")
+@click.option("--work-dir", type=click.Path(path_type=Path), required=True)
+@click.option("--request", "request_id", required=True)
+def agent_request(work_dir, request_id):
+    """Print one pending editorial request as JSON, including prompt text, schema, and image path."""
+    from panther_journal import inference
+
+    root = work_dir.expanduser().resolve() / "agent-requests"
+    try:
+        payload = inference.read_request(root, request_id)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(payload, indent=2))
+
+
 @editorial.command("agent-answer")
 @click.option("--work-dir", type=click.Path(path_type=Path), required=True)
 @click.option("--request", "request_id", required=True)
-@click.option("--file", "source", type=click.Path(path_type=Path, exists=True), required=True)
+@click.option("--file", "source", required=True, help="Path to answer JSON, or '-' to read from stdin.")
 def agent_answer(work_dir, request_id, source):
     """Validate an answer against its request's schema.json and hand it to the waiting worker."""
     from panther_journal import inference
 
     root = work_dir.expanduser().resolve() / "agent-requests"
     try:
-        installed = inference.submit_answer(root, request_id, source)
+        if source == "-":
+            raw = sys.stdin.buffer.read(inference.ANSWER_LIMIT + 1)
+            installed = inference.submit_answer_bytes(root, request_id, raw)
+        else:
+            installed = inference.submit_answer(root, request_id, Path(source))
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps({"accepted": True, "answer": str(installed)}))

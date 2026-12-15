@@ -425,6 +425,7 @@ warnings and unassigned speaker identities; never invent player attribution. Lat
 identification belongs in a separate annotated version. See [browser recording](browser-recording.md).
 
 For an unattended trigger that replaces a periodic polling routine, see [editorial watch](../tools/editorial-watch/README.md).
+To run `panther editorial worker` as a Linux user systemd service on a home server with remote SSH request handoff, see [systemd editorial worker](../ops/editorial-worker/systemd/README.md).
 
 ## Browser creation requests (workflow 3)
 

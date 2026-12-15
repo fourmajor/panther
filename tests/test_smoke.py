@@ -1556,6 +1556,192 @@ def test_cloud_api_error_messages_and_timeout(monkeypatch):
         cloud.api({"apiUrl": "https://api.example.invalid"}, "GET", "/games")
     assert exc.value.format_message() == "Unexpected Panther response (invalid JSON)."
 
+
+def test_agent_request_and_stdin_agent_answer(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from panther_journal import editorial, inference
+
+    work = tmp_path / "jobs"
+    monkeypatch.setenv(inference.REQUESTS_ENV, str(work / "agent-requests"))
+    schema_file = tmp_path / "schema.json"
+    schema_obj = {
+        "type": "object",
+        "required": ["summary"],
+        "properties": {"summary": {"type": "string"}},
+        "additionalProperties": False,
+    }
+    schema_file.write_text(json.dumps(schema_obj), encoding="utf-8")
+    req_dir = inference.prepare(
+        "novel-chapter", "high", "Write a summary.", schema_file, work, job_id="job-1"
+    )
+    rid = req_dir.name
+
+    runner = CliRunner()
+    res_req = runner.invoke(
+        editorial.editorial,
+        ["agent-request", "--work-dir", str(work), "--request", rid],
+    )
+    assert res_req.exit_code == 0, res_req.output
+    fetched = json.loads(res_req.output)
+    assert fetched["requestId"] == rid
+    assert fetched["prompt"] == "Write a summary."
+    assert fetched["schema"] == schema_obj
+    assert fetched["image"] is None
+
+    # Schema-invalid JSON on stdin is rejected and leaves no answer.json behind.
+    res_bad = runner.invoke(
+        editorial.editorial,
+        ["agent-answer", "--work-dir", str(work), "--request", rid, "--file", "-"],
+        input=json.dumps({"wrong": 1}),
+    )
+    assert res_bad.exit_code != 0
+    assert not (req_dir / "answer.json").exists()
+
+    # Valid JSON on stdin is accepted and installed atomically.
+    res_ok = runner.invoke(
+        editorial.editorial,
+        ["agent-answer", "--work-dir", str(work), "--request", rid, "--file", "-"],
+        input=json.dumps({"summary": "Done."}),
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert json.loads((req_dir / "answer.json").read_text(encoding="utf-8")) == {"summary": "Done."}
+
+
+def test_systemd_stuck_check_and_install_dry_run(tmp_path, capsys):
+    import importlib.util
+
+    def _load(rel_path, mod_name):
+        spec = importlib.util.spec_from_file_location(mod_name, ROOT / rel_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    stuck = _load("ops/editorial-worker/systemd/stuck_check.py", "editorial_stuck_check")
+    installer = _load("ops/editorial-worker/systemd/install.py", "editorial_systemd_install")
+
+    # 1. install.py --dry-run renders units with Restart=on-failure and worker ExecStart.
+    installer.main(["--dry-run"])
+    rendered = capsys.readouterr().out
+    assert "Restart=on-failure" in rendered
+    assert "panther editorial worker --work-dir" in rendered
+    assert "OnBootSec=3min" in rendered
+    assert "alert --unit-failure" in rendered
+
+    # 2. stuck_check decision logic (no network, no systemctl).
+    sd = tmp_path / "jobs"
+    sd.mkdir()
+    alerts, restarts = [], []
+
+    def fake_alert(text, dry_run):
+        alerts.append((text, dry_run))
+        return "sent-204"
+
+    # Stale-but-just-started -> none (records staleUptime=0).
+    r1 = stuck.evaluate(
+        state_dir=sd, now=10_000, mono=100, active=True,
+        health=("offline", 1800), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r1["action"] == "none" and r1["staleUptime"] == 0 and not restarts
+
+    # Busy guard (pending agent request) suppresses stale restart even after 15 min monotonic.
+    pending_dir = sd / "agent-requests" / "req1"
+    pending_dir.mkdir(parents=True)
+    req_json = pending_dir / "request.json"
+    req_json.write_text("{}", encoding="utf-8")
+    os.utime(req_json, (11_000, 11_000))
+    r_busy = stuck.evaluate(
+        state_dir=sd, now=11_000, mono=1_100, active=True,
+        health=("offline", 1800), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r_busy["action"] == "none" and r_busy.get("busy") == "pending agent request"
+    (pending_dir / "answer.json").write_text("{}", encoding="utf-8")
+    os.utime(pending_dir / "answer.json", (1_000, 1_000))
+    os.utime(req_json, (1_000, 1_000))
+
+    # Stale 15 min monotonic -> restart #1.
+    r2 = stuck.evaluate(
+        state_dir=sd, now=11_000, mono=1_000, active=True,
+        health=("offline", 1800), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r2["action"] == "restart" and r2["restarts"] == 1 and len(restarts) == 1
+
+    # Within RESTART_GAP (900s) -> backoff.
+    r3 = stuck.evaluate(
+        state_dir=sd, now=11_300, mono=2_000, active=True,
+        health=("offline", 2100), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r3["action"] == "backoff" and len(restarts) == 1
+
+    # Restarts #2 and #3, then alert once after 3 restarts have not cleared it.
+    for step in range(2):
+        res = stuck.evaluate(
+            state_dir=sd, now=12_000 + step * 1_000, mono=3_000 + step * 1_000, active=True,
+            health=("offline", 3000), log_lines=[], do_restart=True,
+            restart_fn=restarts.append, alert_fn=fake_alert,
+        )
+        assert res["action"] == "restart"
+    assert len(alerts) == 0
+
+    r_alert = stuck.evaluate(
+        state_dir=sd, now=14_000, mono=5_000, active=True,
+        health=("offline", 4000), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r_alert["alert"] == "sent-204" and len(alerts) == 1 and (sd / "WORKER-STUCK").exists()
+
+    # Subsequent stuck tick does not re-alert.
+    r_no_dup = stuck.evaluate(
+        state_dir=sd, now=15_000, mono=6_000, active=True,
+        health=("offline", 5000), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert "alert" not in r_no_dup and len(alerts) == 1
+
+    # Recovery (fresh health and no loop) resets counter, marker, and alert sentinel.
+    r_rec = stuck.evaluate(
+        state_dir=sd, now=16_000, mono=7_000, active=True,
+        health=("ready", 30), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r_rec["action"] == "none" and "recovered" in r_rec["reason"]
+    assert not (sd / "WORKER-STUCK").exists()
+    assert not (sd / "stuck-restarts").exists()
+    assert not (sd / "stuck-alert-sent").exists()
+
+    # 3. read_journal_lines scopes to the current run via ActiveEnterTimestamp (--since),
+    # and returns [] without calling journalctl when the timestamp is unavailable.
+    seen_cmds = []
+
+    class FakeProc:
+        def __init__(self, rc, stdout):
+            self.returncode = rc
+            self.stdout = stdout
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmds.append(cmd)
+        if cmd[0] == "systemctl":
+            return FakeProc(0, "Tue 2026-12-15 09:20:00 UTC\n")
+        return FakeProc(0, "Claim refused (ReadTimeout)\n")
+
+    lines = stuck.read_journal_lines("panther-editorial-worker.service", run=fake_run)
+    assert lines == ["Claim refused (ReadTimeout)"]
+    assert seen_cmds[1] == [
+        "journalctl", "--user", "-u", "panther-editorial-worker.service",
+        "--since", "Tue 2026-12-15 09:20:00 UTC", "-n", "200", "-o", "cat",
+    ]
+
+    seen_cmds.clear()
+    assert stuck.read_journal_lines(
+        "panther-editorial-worker.service",
+        run=lambda cmd, **_k: (seen_cmds.append(cmd), FakeProc(0, "\n"))[1],
+    ) == []
+    assert len(seen_cmds) == 1 and seen_cmds[0][0] == "systemctl"
+
 def test_ended_executions_fail_their_runs_and_open_stages(monkeypatch):
     """An aborted/missing execution must not leave its run showing running or queued."""
     for name, value in {"AWS_DEFAULT_REGION": "us-west-2", "WORKSHOP_TABLE": "test-index", "TOPIC_ARN": "arn:test",
