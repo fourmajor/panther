@@ -4669,7 +4669,7 @@ async function showEditorialProgress(jobId, host, gameId, target) {
       const link=await api('/object-url',{key:task.output.key});const response=await fetch(link.url);if(!response.ok)throw new Error('Storyboard unavailable');
       const bytes=await response.arrayBuffer();if(bytes.byteLength!==task.output.size||bytes.byteLength>2*1024**2)throw new Error('Storyboard size mismatch');
       const checksum=btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))));if(checksum!==task.output.sha256)throw new Error('Storyboard changed');
-      const artifact=JSON.parse(new TextDecoder().decode(bytes));if(artifact.jobId!==jobId||artifact.gameId!==gameId||artifact.stage!=='video-storyboards')throw new Error('Invalid storyboard');
+      const artifact=JSON.parse(new TextDecoder().decode(bytes));if((artifact.jobId!==jobId&&!task.reusedFrom)||artifact.gameId!==gameId||artifact.stage!=='video-storyboards')throw new Error('Invalid storyboard');
       if(state.gameId!==gameId||!host.isConnected)return;
       const boardKey=artifact.payload?.storyboardKey;
       if(sameGameKey(boardKey)) {

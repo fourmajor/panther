@@ -1497,3 +1497,16 @@ def test_terminal_failures_set_completed_at_for_model_and_playback_jobs(broker, 
     internal_item = playback.read(internal_id)
     assert internal_item["status"] == "FAILED"
     assert int(internal_item["completedAt"]) >= before
+
+
+def test_episode_storyboard_draws_client_sketch_panels_and_accepts_reused_stages():
+    app_js = (ROOT / "web/media-explorer/app.js").read_text()
+    jsx = (ROOT / "web/ui/src/scene-storyboard.jsx").read_text()
+    assert "(artifact.jobId!==jobId&&!task.reusedFrom)" in app_js
+    assert "loadStoryboardSketch" not in app_js
+    assert "onLoadSketch" not in app_js
+    assert "export function ShotSketch(" in jsx
+    assert 'viewBox="0 0 640 310"' in jsx
+    assert "scene.generationInputs?.characterIds" in jsx
+    assert "<ShotSketch shot={shot} index={index} characters={characters} />" in jsx
+    assert "dangerouslySetInnerHTML" not in jsx

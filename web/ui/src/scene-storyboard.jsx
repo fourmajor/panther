@@ -12,8 +12,99 @@ import { GlassActionButton } from "./components/liquid-glass/glass-action-button
 import { GlassBadge } from "./components/liquid-glass/glass-badge.tsx";
 import { PANTHER_CARD_OPTICS } from "./components/ui/glass-theme.js";
 
+function hashHue(value) {
+  const text = String(value || "");
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % 360;
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function characterDisplayName(id) {
+  return String(id || "")
+    .trim()
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+}
+
+function truncateText(text, max) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+}
+
+export function ShotSketch({ shot, index, characters }) {
+  const hue = hashHue(shot?.shotId || `shot-${index}`);
+  const description = typeof shot?.description === "string" ? shot.description : "";
+  const matched = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(characters) ? characters : []) {
+    const full = String(raw || "").trim();
+    if (!full || seen.has(full.toLowerCase())) continue;
+    const first = full.split(/\s+/)[0];
+    const terms = first && first !== full ? [full, first] : [full];
+    let earliest = -1;
+    for (const term of terms) {
+      const match = new RegExp(`\\b${escapeRegExp(term)}\\b`, "i").exec(description);
+      if (match && (earliest < 0 || match.index < earliest)) earliest = match.index;
+    }
+    if (earliest >= 0) {
+      seen.add(full.toLowerCase());
+      matched.push({ name: full, pos: earliest });
+    }
+  }
+  matched.sort((a, b) => a.pos - b.pos);
+  const figures = matched.slice(0, 6);
+  const duration =
+    shot?.durationSeconds !== null && shot?.durationSeconds !== "" && Number.isFinite(Number(shot?.durationSeconds))
+      ? `${shot.durationSeconds}s`
+      : "";
+  const header = duration ? `Shot ${index + 1} · ${duration}` : `Shot ${index + 1}`;
+  const camera = truncateText(shot?.camera, 70);
+  return (
+    <svg viewBox="0 0 640 310" role="img" aria-label={`Sketch for shot ${index + 1}`} className="w-full rounded-xl border border-white/15">
+      <rect width="640" height="310" fill={`hsl(${hue} 22% 18%)`} />
+      <text x="20" y="28" fill="#ffffff" fontSize="14" fontWeight="600">
+        {header}
+      </text>
+      {figures.map((figure, i) => {
+        const x = figures.length === 1 ? 320 : Math.round(90 + ((550 - 90) * i) / (figures.length - 1));
+        const y = 132 + (i % 2 === 0 ? 0 : 12);
+        return (
+          <g key={figure.name}>
+            <circle cx={x} cy={y} r="12" fill="none" stroke="#ffffff" strokeWidth="4" />
+            <path
+              d={`M ${x} ${y + 12} v 38 m -15 -20 h 30 M ${x} ${y + 50} l -14 32 M ${x} ${y + 50} l 14 32`}
+              fill="none"
+              stroke="#ffffff"
+              strokeWidth="4"
+              strokeLinecap="round"
+            />
+            <text x={x} y={y + 102} textAnchor="middle" fill="#ffffff" fontSize="12">
+              {figure.name}
+            </text>
+          </g>
+        );
+      })}
+      {camera && (
+        <text x="20" y="290" fill="#cbd5e1" fontSize="12">
+          {camera}
+        </text>
+      )}
+    </svg>
+  );
+}
+
 export function SceneStoryboard({ scene, scope, onSave, onLoadFrames, onOpenFrame, onLoadTakes, onLoadVideo, onGenerateShot, onLoadJobs, onAssemble }) {
   const board = scene.storyboard;
+  const characters = (scene.generationInputs?.characterIds || []).map(characterDisplayName).filter(Boolean);
   const keys = (board?.shots || []).map((shot) => shot.frameKey).filter(Boolean);
   const frames = useQuery({
     queryKey: ["storyboard-frames", scope, scene.gameId, keys],
@@ -183,7 +274,7 @@ export function SceneStoryboard({ scene, scope, onSave, onLoadFrames, onOpenFram
             return (
               <li key={shot.shotId} className="min-w-0">
                 <GlassCard tint={0.54} blur={5} optics={PANTHER_CARD_OPTICS} className="flex min-w-0 flex-col gap-2.5 rounded-[22px] p-4">
-                  {shot.frameKey && (
+                  {shot.frameKey ? (
                     <button
                       type="button"
                       className="aspect-video w-full overflow-hidden rounded-xl border border-white/15 transition-colors hover:border-primary focus-visible:outline-2 focus-visible:outline-ring"
@@ -196,6 +287,8 @@ export function SceneStoryboard({ scene, scope, onSave, onLoadFrames, onOpenFram
                         <span className="text-sm text-muted-foreground">{frames.isPending ? "Loading frame…" : "Open frame"}</span>
                       )}
                     </button>
+                  ) : (
+                    <ShotSketch shot={shot} index={index} characters={characters} />
                   )}
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-sm font-medium">
