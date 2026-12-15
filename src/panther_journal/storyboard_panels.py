@@ -52,10 +52,89 @@ WORST_CASE_PANEL_USD = Decimal("0.005")
 MAX_REFS = 4
 MAX_REF_LONG_SIDE = 512
 MAX_PROMPT_CHARS = 10_000
+MAX_CREATURE_NOTES = 4
+MAX_CREATURE_DESC_CHARS = 320
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+DEFAULT_VISUAL_STYLE = (
+    "Painterly dark-fantasy illustration, visible brushwork, rich atmospheric lighting, "
+    "hand-painted texture, not a photograph."
+)
 _ASSET_KEY_RE = re.compile(
     r"games/[a-z0-9-]+/assets/[a-z0-9-]+/(?:original|derived/[a-z0-9-]+)/[A-Za-z0-9._-]+"
+)
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_IDENTITY_LINE_RE = re.compile(
+    r"^\s*(?:[>*\-•]\s*)*(?:\*{1,2}|_{1,2})?identity\s+block(?:\*{1,2}|_{1,2})?\s*[:\-–—]\s*(.*)$",
+    re.IGNORECASE,
+)
+_INLINE_IDENTITY_RE = re.compile(
+    r"(?:\*{1,2}|_{1,2})?identity\s+block(?:\*{1,2}|_{1,2})?\s*[:\-–—]\s*(.+)$",
+    re.IGNORECASE,
+)
+_FIELD_LABEL_RE = re.compile(
+    r"^\s*(?:[-*•]\s+)?(?:\*{1,2}|_{1,2})?[A-Za-z][A-Za-z0-9 /-]{1,36}(?:\*{1,2}|_{1,2})?\s*:"
+)
+_BOLD_DEF_RE = re.compile(
+    r"^\s*(?:[-*•]\s+)?\*\*([^*\n]{2,60})\*\*\s*[:\-–—]\s*(.+)$"
+)
+_GENERIC_ENTITY_HEADINGS = frozenset(
+    {
+        "cast lock",
+        "cast",
+        "characters",
+        "character",
+        "source brief",
+        "overview",
+        "summary",
+        "notes",
+        "uncertainties",
+        "uncertainty",
+        "decisions",
+        "locations",
+        "recurring locations",
+        "location",
+        "setting",
+        "props",
+        "hero props",
+        "visual style",
+        "style",
+        "audio",
+        "music",
+        "dialogue",
+        "narration",
+        "shots",
+        "shot",
+        "shot list",
+        "scenes",
+        "scene",
+        "creatures",
+        "monsters",
+        "npcs",
+        "enemies",
+        "identity block",
+        "reference-sheet request",
+        "reference sheet request",
+        "reference sheet",
+        "pinned portrait",
+        "pinned portraits",
+        "continuity",
+        "lighting",
+        "mood",
+        "palette",
+        "camera",
+        "framing",
+        "action",
+        "duration",
+        "transition",
+        "transitions",
+        "acceptance checks",
+    }
+)
+_QUANTIFIER_PREFIX_RE = re.compile(
+    r"^(?:(?:a|an|the|two|three|four|five|six|several|many|multiple|\d+)\s+)?"
+    r"(?:(?:pack|pair|group|flock|herd|swarm|band|cluster|trio|couple)\s+of\s+)?",
+    re.IGNORECASE,
 )
 
 
@@ -154,14 +233,16 @@ def _safe_slug(value: str, fallback: str) -> str:
 
 
 def _visual_style_text(catalog: dict | None) -> str:
+    """Resolve the game's visual style guidance from the catalog, or a painted default."""
     if not isinstance(catalog, dict):
-        return ""
+        return DEFAULT_VISUAL_STYLE
     game = catalog.get("game")
-    if not isinstance(game, dict):
-        return ""
-    style_id = game.get("visualStyle")
+    style_id = game.get("visualStyle") if isinstance(game, dict) else None
     if not isinstance(style_id, str) or not style_id.strip():
-        return ""
+        style_id = catalog.get("visualStyle")
+    if not isinstance(style_id, str) or not style_id.strip():
+        return DEFAULT_VISUAL_STYLE
+    style_id = style_id.strip()
     for style in catalog.get("visualStyles") or []:
         if isinstance(style, dict) and style.get("id") == style_id:
             prompt = style.get("prompt")
@@ -170,13 +251,169 @@ def _visual_style_text(catalog: dict | None) -> str:
             label = style.get("label")
             if isinstance(label, str) and label.strip():
                 return label.strip()
-    return style_id.replace("-", " ").strip()
+    return style_id.replace("-", " ").strip() or DEFAULT_VISUAL_STYLE
+
+
+def _split_markdown_sections(markdown: str) -> list[tuple[int, str, list[str]]]:
+    """Return heading-scoped sections where each section spans until the next heading of <= level."""
+    lines = markdown.splitlines()
+    headings: list[tuple[int, int, str]] = []
+    for idx, line in enumerate(lines):
+        match = _HEADING_RE.match(line)
+        if match:
+            headings.append((idx, len(match.group(1)), match.group(2).strip()))
+
+    sections: list[tuple[int, str, list[str]]] = []
+    for i, (start_idx, level, title) in enumerate(headings):
+        end_idx = len(lines)
+        for next_idx, next_level, _ in headings[i + 1 :]:
+            if next_level <= level:
+                end_idx = next_idx
+                break
+        sections.append((level, title, lines[start_idx + 1 : end_idx]))
+    return sections
+
+
+def _collect_paragraph(lines: list[str], start: int, initial: str = "") -> str:
+    """Collect a contiguous paragraph starting from an initial fragment or the next non-blank line."""
+    parts: list[str] = []
+    first = initial.lstrip("> ").strip()
+    if first:
+        parts.append(first)
+    idx = start
+    if not parts:
+        while idx < len(lines) and not lines[idx].strip():
+            idx += 1
+    while idx < len(lines):
+        raw = lines[idx]
+        stripped = raw.strip()
+        if not stripped:
+            break
+        if _HEADING_RE.match(raw):
+            break
+        if parts and _FIELD_LABEL_RE.match(raw):
+            break
+        if parts and re.match(r"^\s*[-*•]\s+", raw):
+            break
+        cleaned = re.sub(r"^\s*>\s?", "", raw).strip()
+        if cleaned:
+            parts.append(cleaned)
+        idx += 1
+    return " ".join(parts).strip()
+
+
+def _extract_identity_from_lines(lines: list[str]) -> str:
+    """Extract a verbatim identity block paragraph from a character's markdown section."""
+    for idx, line in enumerate(lines):
+        heading = _HEADING_RE.match(line)
+        if heading and re.match(r"^identity\s+block\b", heading.group(2), re.IGNORECASE):
+            block = _collect_paragraph(lines, idx + 1)
+            if block:
+                return block
+        match = _IDENTITY_LINE_RE.match(line)
+        if match:
+            block = _collect_paragraph(lines, idx + 1, match.group(1))
+            if block:
+                return block
+    return ""
+
+
+def _character_terms(cid: str, name: str) -> list[str]:
+    terms = [name] if name else []
+    first = name.split()[0] if name else ""
+    if first and first.lower() not in {t.lower() for t in terms}:
+        terms.append(first)
+    if cid and cid.lower() not in {t.lower() for t in terms}:
+        terms.append(cid)
+        spaced = cid.replace("-", " ")
+        if spaced.lower() not in {t.lower() for t in terms}:
+            terms.append(spaced)
+    return terms
+
+
+def _extract_cast_lock_identity_blocks(
+    cast_lock: dict | None, characters: list[tuple[str, str, list[str]]]
+) -> dict[str, str]:
+    """Extract verbatim per-character identity blocks from structured cast-lock fields or markdown."""
+    if not isinstance(cast_lock, dict):
+        return {}
+    blocks: dict[str, str] = {}
+
+    if isinstance(cast_lock.get("characters"), list):
+        for entry in cast_lock["characters"]:
+            if not isinstance(entry, dict):
+                continue
+            cid = entry.get("characterId") or entry.get("id")
+            if not isinstance(cid, str) or not cid:
+                continue
+            for field in ("identityBlock", "identity_block", "identity"):
+                value = entry.get(field)
+                if isinstance(value, str) and value.strip():
+                    blocks[cid] = value.strip()
+                    break
+
+    if isinstance(cast_lock.get("cast"), dict):
+        for cid, entry in cast_lock["cast"].items():
+            if not isinstance(cid, str) or not cid or cid in blocks or not isinstance(entry, dict):
+                continue
+            for field in ("identityBlock", "identity_block", "identity"):
+                value = entry.get(field)
+                if isinstance(value, str) and value.strip():
+                    blocks[cid] = value.strip()
+                    break
+
+    cast_markdown = cast_lock.get("markdown")
+    if not isinstance(cast_markdown, str) or not cast_markdown.strip():
+        return blocks
+
+    sections = _split_markdown_sections(cast_markdown)
+    md_lines = cast_markdown.splitlines()
+
+    for cid, name, terms in characters:
+        if cid in blocks:
+            continue
+        match_terms = [t for t in (name, cid, cid.replace("-", " ")) if t]
+        for _, title, body_lines in sections:
+            if any(re.search(rf"\b{re.escape(term)}\b", title, re.IGNORECASE) for term in match_terms):
+                block = _extract_identity_from_lines(body_lines)
+                if block:
+                    blocks[cid] = block
+                    break
+        if cid in blocks:
+            continue
+
+        # Fallback for non-headed markdown (inline or bulleted character entries).
+        for idx, line in enumerate(md_lines):
+            if not any(
+                re.search(rf"\b{re.escape(term)}\b", line, re.IGNORECASE) for term in match_terms
+            ):
+                continue
+            inline = _INLINE_IDENTITY_RE.search(line)
+            if inline:
+                block = _collect_paragraph(md_lines, idx + 1, inline.group(1))
+                if block:
+                    blocks[cid] = block
+                    break
+            # Check indented/contiguous lines immediately under a bulleted character line.
+            if re.match(r"^\s*(?:[-*•]\s+|\*\*)", line):
+                sub_lines: list[str] = []
+                for next_line in md_lines[idx + 1 :]:
+                    if not next_line.strip() or _HEADING_RE.match(next_line):
+                        break
+                    if re.match(r"^[-*•]\s+\*\*", next_line):
+                        break
+                    sub_lines.append(next_line)
+                block = _extract_identity_from_lines(sub_lines)
+                if block:
+                    blocks[cid] = block
+                    break
+    return blocks
 
 
 def _character_reference_index(
     game_id: str, catalog: dict | None, cast_lock: dict | None
 ) -> list[dict]:
-    """Collect character names, aliases, and pinned portrait/reference-sheet keys."""
+    """Collect character names, aliases, identity blocks, and pinned portrait/reference-sheet keys."""
     catalog = catalog if isinstance(catalog, dict) else {}
     cast_lock = cast_lock if isinstance(cast_lock, dict) else {}
     artwork = catalog.get("officialArtwork")
@@ -201,7 +438,7 @@ def _character_reference_index(
             if keys:
                 cast_keys_by_char[cid] = list(dict.fromkeys(keys))
 
-    entries: list[dict] = []
+    raw_chars: list[tuple[str, str, list[str]]] = []
     seen_ids: set[str] = set()
     for char in catalog.get("characters") or []:
         if not isinstance(char, dict):
@@ -211,6 +448,12 @@ def _character_reference_index(
             continue
         seen_ids.add(cid)
         name = str(char.get("name") or cid).strip()
+        raw_chars.append((cid, name, _character_terms(cid, name)))
+
+    identity_blocks = _extract_cast_lock_identity_blocks(cast_lock, raw_chars)
+
+    entries: list[dict] = []
+    for cid, name, terms in raw_chars:
         keys: list[str] = list(cast_keys_by_char.get(cid, []))
 
         # Check cast-lock markdown lines mentioning this character for explicit ref sheet keys.
@@ -234,17 +477,70 @@ def _character_reference_index(
 
         if not keys:
             continue
-        terms = [name]
-        first = name.split()[0] if name else ""
-        if first and first.lower() != name.lower():
-            terms.append(first)
-        if cid.lower() != name.lower():
-            terms.append(cid)
-            spaced = cid.replace("-", " ")
-            if spaced.lower() not in {t.lower() for t in terms}:
-                terms.append(spaced)
-        entries.append({"id": cid, "name": name, "terms": terms, "keys": keys})
+        entries.append(
+            {
+                "id": cid,
+                "name": name,
+                "terms": terms,
+                "keys": keys,
+                "identityBlock": identity_blocks.get(cid, ""),
+            }
+        )
     return entries
+
+
+def _shot_haystack(shot: dict) -> str:
+    subject_text = " ".join(
+        str(s.get("label") or "")
+        for s in (shot.get("subjects") or [])
+        if isinstance(s, dict)
+    )
+    description = str(shot.get("description") or "")
+    return f"{subject_text}\n{description}"
+
+
+def select_shot_characters(
+    shot: dict,
+    game_id: str,
+    catalog: dict | None,
+    cast_lock: dict | None,
+    *,
+    max_refs: int = MAX_REFS,
+) -> list[dict]:
+    """Select up to max_refs visible characters with unique reference keys, in shot mention order."""
+    entries = _character_reference_index(game_id, catalog, cast_lock)
+    if not entries:
+        return []
+
+    haystack = _shot_haystack(shot)
+    matched: list[tuple[int, dict]] = []
+    for entry in entries:
+        earliest = -1
+        for term in entry["terms"]:
+            m = re.search(rf"\b{re.escape(term)}\b", haystack, re.IGNORECASE)
+            if m and (earliest < 0 or m.start() < earliest):
+                earliest = m.start()
+        if earliest >= 0:
+            matched.append((earliest, entry))
+
+    matched.sort(key=lambda item: item[0])
+    selected: list[dict] = []
+    seen_keys: set[str] = set()
+    for _, entry in matched:
+        key = entry["keys"][0]
+        if key not in seen_keys:
+            seen_keys.add(key)
+            selected.append(
+                {
+                    "id": entry["id"],
+                    "name": entry["name"],
+                    "key": key,
+                    "identityBlock": entry.get("identityBlock", ""),
+                }
+            )
+        if len(selected) >= max_refs:
+            break
+    return selected
 
 
 def select_shot_references(
@@ -256,36 +552,12 @@ def select_shot_references(
     max_refs: int = MAX_REFS,
 ) -> list[str]:
     """Select up to max_refs unique reference image keys for characters visible in the shot."""
-    entries = _character_reference_index(game_id, catalog, cast_lock)
-    if not entries:
-        return []
-
-    subject_text = " ".join(
-        str(s.get("label") or "")
-        for s in (shot.get("subjects") or [])
-        if isinstance(s, dict)
-    )
-    description = str(shot.get("description") or "")
-    haystack = f"{subject_text}\n{description}"
-
-    matched: list[tuple[int, str]] = []
-    for entry in entries:
-        earliest = -1
-        for term in entry["terms"]:
-            m = re.search(rf"\b{re.escape(term)}\b", haystack, re.IGNORECASE)
-            if m and (earliest < 0 or m.start() < earliest):
-                earliest = m.start()
-        if earliest >= 0:
-            matched.append((earliest, entry["keys"][0]))
-
-    matched.sort(key=lambda item: item[0])
-    selected: list[str] = []
-    for _, key in matched:
-        if key not in selected:
-            selected.append(key)
-        if len(selected) >= max_refs:
-            break
-    return selected
+    return [
+        entry["key"]
+        for entry in select_shot_characters(
+            shot, game_id, catalog, cast_lock, max_refs=max_refs
+        )
+    ]
 
 
 def downscale_reference(data: bytes, *, max_long_side: int = MAX_REF_LONG_SIDE) -> bytes:
@@ -359,23 +631,475 @@ def _fetch_reference_bytes(config: dict, key: str, cache_dir: Path) -> bytes:
     return raw
 
 
-def build_prompt(shot: dict, catalog: dict | None) -> str:
-    """Build a concise first-frame storyboard panel prompt."""
-    parts = [
-        "Draw one 16:9 storyboard panel for the opening frame of this shot. "
-        "Keep character appearance consistent with the attached reference images. "
-        "No text, labels, watermarks, borders, or split-screen contact sheets.",
-    ]
-    style = _visual_style_text(catalog)
-    if style:
-        parts.append(f"Visual style: {style}")
-    description = str(shot.get("description") or "").strip()
-    if description:
-        parts.append(f"Frame: {description}")
-    camera = str(shot.get("camera") or "").strip()
+def _clean_shot_description(text: str) -> str:
+    """Strip storyboard/frame labels and trailing transition notes without softening scene content."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    # Strip leading or sentence-initial frame/panel labels (e.g. "First frame:", "Opening frame:").
+    cleaned = re.sub(
+        r"(?i)(?:^|(?<=[\n.:;]))\s*(?:(?:first|opening|start|starting|initial)[-\s]+frames?|"
+        r"storyboard(?:\s+panels?)?|panels?(?:\s+\d+)?)\s*[:\-–—]\s*",
+        " ",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?i)(?:^|(?<=[\n.;]))\s*in\s+the\s+(?:first|opening|start|starting|initial)\s+frame\s*,?\s*",
+        " ",
+        cleaned,
+    )
+    # Strip trailing parenthetical or sentence-final transition/editing notes.
+    cleaned = re.sub(
+        r"(?is)\s*\(\s*(?:transitions?|cut\s+to|dissolve\s+to|fade\s+to|next\s+shot|"
+        r"editing\s+notes?)\s*[:\-–—][^)]*\)\s*$",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?is)(?:^|(?<=[\n.;])\s*|\s+[—–]\s+)(?:transitions?|cut\s+to|dissolve\s+to|fade\s+to|"
+        r"next\s+shot|editing\s+notes?)\s*[:\-–—].*$",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def _clean_entity_name(raw: str) -> str:
+    name = re.sub(r"`[^`]*`", "", raw)
+    name = re.sub(r"\([^)]*\)", "", name)
+    name = name.strip(" *_-–—:")
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def _entity_match_terms(name: str) -> list[str]:
+    base = _QUANTIFIER_PREFIX_RE.sub("", _clean_entity_name(name)).strip()
+    if len(base) < 3:
+        return []
+    terms = [base]
+    lower = base.lower()
+    if lower.endswith("ies") and len(base) > 4:
+        terms.append(base[:-3] + "y")
+    elif lower.endswith("es") and len(base) > 4:
+        terms.append(base[:-2])
+    elif lower.endswith("s") and not lower.endswith("ss") and len(base) > 3:
+        terms.append(base[:-1])
+    return list(dict.fromkeys(t for t in terms if len(t) >= 3))
+
+
+def _matches_any_term(text: str, terms: list[str]) -> bool:
+    for term in terms:
+        if re.search(rf"\b{re.escape(term)}(?:e?s)?\b", text, re.IGNORECASE):
+            return True
+    return False
+
+
+def _known_character_terms(catalog: dict | None, cast_lock: dict | None) -> set[str]:
+    terms: set[str] = set()
+    if isinstance(catalog, dict):
+        for char in catalog.get("characters") or []:
+            if not isinstance(char, dict):
+                continue
+            cid = str(char.get("id") or char.get("characterId") or "").strip()
+            name = str(char.get("name") or cid).strip()
+            for t in _character_terms(cid, name):
+                terms.add(t.lower())
+    if isinstance(cast_lock, dict) and isinstance(cast_lock.get("characters"), list):
+        for char in cast_lock["characters"]:
+            if not isinstance(char, dict):
+                continue
+            cid = str(char.get("characterId") or char.get("id") or "").strip()
+            name = str(char.get("name") or cid).strip()
+            for t in _character_terms(cid, name):
+                terms.add(t.lower())
+    return terms
+
+
+def _is_character_label(label: str, char_terms: set[str]) -> bool:
+    cleaned = _clean_entity_name(label).lower()
+    if not cleaned:
+        return True
+    if cleaned in char_terms:
+        return True
+    return any(
+        len(term) >= 3 and re.search(rf"\b{re.escape(term)}\b", cleaned, re.IGNORECASE)
+        for term in char_terms
+    )
+
+
+def _trim_sentence(text: str, limit: int = MAX_CREATURE_DESC_CHARS) -> str:
+    cleaned = re.sub(r"\s+", " ", _clean_shot_description(text)).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-–—")
+    return (cut or cleaned[:limit]).rstrip() + "..."
+
+
+def _extract_creature_descriptions(
+    shot: dict,
+    catalog: dict | None,
+    cast_lock: dict | None,
+    source_brief: dict | None,
+    shot_list: dict | None,
+    scene_context: str | None,
+) -> list[str]:
+    """Pull creature or non-character figure descriptions from available stage context."""
+    cleaned_desc = _clean_shot_description(str(shot.get("description") or ""))
+    haystack = _shot_haystack({**shot, "description": cleaned_desc})
+    if not haystack.strip():
+        return []
+
+    char_terms = _known_character_terms(catalog, cast_lock)
+    entity_defs: list[tuple[str, str]] = []
+    seen_defs: set[str] = set()
+
+    def add_def(raw_name: str, raw_desc: str) -> None:
+        name = _clean_entity_name(raw_name)
+        desc = _trim_sentence(raw_desc)
+        if not name or not desc:
+            return
+        key = name.lower()
+        if key in _GENERIC_ENTITY_HEADINGS or key in seen_defs:
+            return
+        if _is_character_label(name, char_terms):
+            return
+        if _ASSET_KEY_RE.search(desc) and len(_ASSET_KEY_RE.sub("", desc).strip()) < 20:
+            return
+        seen_defs.add(key)
+        entity_defs.append((name, desc))
+
+    # 1. Structured creature/NPC entries from cast_lock and catalog.
+    for container in (cast_lock, catalog):
+        if not isinstance(container, dict):
+            continue
+        for field in ("creatures", "monsters", "npcs", "entities", "enemies"):
+            items = container.get(field)
+            if not isinstance(items, list):
+                continue
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or entry.get("label") or entry.get("id") or "").strip()
+                desc = ""
+                for desc_field in (
+                    "identityBlock",
+                    "identity_block",
+                    "identity",
+                    "appearance",
+                    "description",
+                    "details",
+                ):
+                    val = entry.get(desc_field)
+                    if isinstance(val, str) and val.strip():
+                        desc = val.strip()
+                        break
+                if name and desc:
+                    add_def(name, desc)
+
+    # 2. Markdown entity definitions (headings and bold bullet items) from stage context.
+    context_markdowns: list[str] = []
+    if isinstance(cast_lock, dict) and isinstance(cast_lock.get("markdown"), str):
+        context_markdowns.append(cast_lock["markdown"])
+    if isinstance(source_brief, dict) and isinstance(source_brief.get("markdown"), str):
+        context_markdowns.append(source_brief["markdown"])
+    if isinstance(catalog, dict) and isinstance(catalog.get("scene"), dict):
+        for field in ("description", "prompt", "markdown"):
+            val = catalog["scene"].get(field)
+            if isinstance(val, str) and val.strip():
+                context_markdowns.append(val)
+    if isinstance(shot_list, dict) and isinstance(shot_list.get("markdown"), str):
+        context_markdowns.append(shot_list["markdown"])
+    if isinstance(scene_context, str) and scene_context.strip():
+        context_markdowns.append(scene_context)
+
+    for md in context_markdowns:
+        for _, title, body_lines in _split_markdown_sections(md):
+            clean_title = _clean_entity_name(title)
+            if (
+                not clean_title
+                or clean_title.lower() in _GENERIC_ENTITY_HEADINGS
+                or _is_character_label(clean_title, char_terms)
+            ):
+                continue
+            desc = _extract_identity_from_lines(body_lines)
+            if not desc:
+                for idx, line in enumerate(body_lines):
+                    stripped = line.strip()
+                    if not stripped or _HEADING_RE.match(line):
+                        continue
+                    if re.match(r"^\s*[-*•]?\s*\*{0,2}(?:pinned|reference)", stripped, re.IGNORECASE):
+                        continue
+                    desc = _collect_paragraph(body_lines, idx)
+                    if desc:
+                        break
+            if desc:
+                add_def(clean_title, desc)
+
+        for line in md.splitlines():
+            match = _BOLD_DEF_RE.match(line)
+            if match:
+                add_def(match.group(1), match.group(2))
+
+    # Match structured/markdown entity definitions that appear in the shot.
+    results: list[str] = []
+    matched_names: set[str] = set()
+    desc_lower = cleaned_desc.lower()
+    for name, desc in entity_defs:
+        terms = _entity_match_terms(name)
+        if not terms or not _matches_any_term(haystack, terms):
+            continue
+        if desc.lower() in desc_lower:
+            matched_names.add(name.lower())
+            continue
+        matched_names.add(name.lower())
+        results.append(f"{name}: {desc}")
+        if len(results) >= MAX_CREATURE_NOTES:
+            return results
+
+    # 3. For any non-character subject in shot["subjects"], search free-text context sentences.
+    free_texts: list[str] = []
+    shot_id = shot.get("shotId")
+    if isinstance(shot_list, dict) and isinstance(shot_list.get("shots"), list) and shot_id:
+        for item in shot_list["shots"]:
+            if isinstance(item, dict) and item.get("shotId") == shot_id:
+                item_desc = item.get("description")
+                if isinstance(item_desc, str) and item_desc.strip():
+                    free_texts.append(item_desc)
+    free_texts.extend(context_markdowns)
+    if isinstance(source_brief, dict) and isinstance(source_brief.get("sourceFacts"), list):
+        for fact_item in source_brief["sourceFacts"]:
+            if isinstance(fact_item, dict) and isinstance(fact_item.get("fact"), str):
+                free_texts.append(fact_item["fact"])
+
+    sentences: list[str] = []
+    for block in free_texts:
+        for raw_line in block.splitlines():
+            line = re.sub(r"^\s*(?:[-*•>]|#{1,6})\s*", "", raw_line).strip()
+            if not line:
+                continue
+            for sentence in re.split(r"(?<=[.!?])\s+", line):
+                s = _clean_shot_description(sentence)
+                if len(s) >= 24:
+                    sentences.append(s)
+
+    for subject in shot.get("subjects") or []:
+        if not isinstance(subject, dict):
+            continue
+        label = str(subject.get("label") or "").strip()
+        if not label or _is_character_label(label, char_terms):
+            continue
+        terms = _entity_match_terms(label)
+        if not terms:
+            continue
+        if any(t.lower() in matched_names for t in terms):
+            continue
+        for sentence in sentences:
+            if not _matches_any_term(sentence, terms):
+                continue
+            if len(sentence) < len(terms[0]) + 15:
+                continue
+            if sentence.lower() in desc_lower:
+                continue
+            matched_names.add(terms[0].lower())
+            results.append(f"{label}: {_trim_sentence(sentence)}")
+            break
+        if len(results) >= MAX_CREATURE_NOTES:
+            break
+
+    return results
+
+
+def _resolve_prompt_characters(
+    shot: dict,
+    catalog: dict | None,
+    cast_lock: dict | None,
+    *,
+    max_refs: int = MAX_REFS,
+) -> list[dict]:
+    """Resolve visible characters and their identity blocks when not pre-selected by generate_panels."""
+    game_id = ""
+    if isinstance(catalog, dict) and isinstance(catalog.get("game"), dict):
+        game_id = str(catalog["game"].get("id") or "").strip()
+    if game_id:
+        selected = select_shot_characters(shot, game_id, catalog, cast_lock, max_refs=max_refs)
+        if selected:
+            return selected
+
+    raw_chars: list[tuple[str, str, list[str]]] = []
+    seen_ids: set[str] = set()
+    for source in (
+        (catalog.get("characters") if isinstance(catalog, dict) else None),
+        (cast_lock.get("characters") if isinstance(cast_lock, dict) else None),
+    ):
+        for char in source or []:
+            if not isinstance(char, dict):
+                continue
+            cid = char.get("id") or char.get("characterId")
+            if not isinstance(cid, str) or not cid or cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            name = str(char.get("name") or cid).strip()
+            raw_chars.append((cid, name, _character_terms(cid, name)))
+
+    if not raw_chars:
+        return []
+
+    identity_blocks = _extract_cast_lock_identity_blocks(cast_lock, raw_chars)
+    haystack = _shot_haystack(shot)
+    matched: list[tuple[int, dict]] = []
+    for cid, name, terms in raw_chars:
+        earliest = -1
+        for term in terms:
+            m = re.search(rf"\b{re.escape(term)}\b", haystack, re.IGNORECASE)
+            if m and (earliest < 0 or m.start() < earliest):
+                earliest = m.start()
+        if earliest >= 0:
+            matched.append(
+                (
+                    earliest,
+                    {
+                        "id": cid,
+                        "name": name,
+                        "identityBlock": identity_blocks.get(cid, ""),
+                    },
+                )
+            )
+    matched.sort(key=lambda item: item[0])
+    return [entry for _, entry in matched[:max_refs]]
+
+
+def _assemble_prompt_within_limit(
+    *,
+    header: str,
+    style_line: str,
+    character_lines: list[str],
+    creature_lines: list[str],
+    scene_line: str,
+    camera_line: str,
+    limit: int = MAX_PROMPT_CHARS,
+) -> str:
+    """Assemble prompt sections, truncating least important parts first if over limit."""
+
+    def render(
+        chars: list[str],
+        creatures: list[str],
+        scene: str,
+        camera: str,
+    ) -> str:
+        sections = [header, style_line]
+        if chars:
+            sections.append("Characters:\n" + "\n".join(chars))
+        if creatures:
+            sections.append("Creatures and figures:\n" + "\n".join(f"- {c}" for c in creatures))
+        if scene:
+            sections.append(scene)
+        if camera:
+            sections.append(camera)
+        return "\n".join(sections)
+
+    chars = list(character_lines)
+    creatures = list(creature_lines)
+    scene = scene_line
+    camera = camera_line
+
+    prompt = render(chars, creatures, scene, camera)
+    if len(prompt) <= limit:
+        return prompt
+
+    # 1. Drop camera first (least critical).
     if camera:
-        parts.append(f"Camera: {camera}")
-    return "\n".join(parts)[:MAX_PROMPT_CHARS]
+        camera = ""
+        prompt = render(chars, creatures, scene, camera)
+        if len(prompt) <= limit:
+            return prompt
+
+    # 2. Drop creature notes from last to first.
+    while creatures and len(prompt) > limit:
+        creatures.pop()
+        prompt = render(chars, creatures, scene, camera)
+    if len(prompt) <= limit:
+        return prompt
+
+    # 3. Trim character lines if still over limit.
+    while chars and len(prompt) > limit:
+        excess = len(prompt) - limit
+        last = chars[-1]
+        if len(last) > excess + 24:
+            chars[-1] = last[: len(last) - excess - 3].rstrip() + "..."
+        else:
+            chars.pop()
+        prompt = render(chars, creatures, scene, camera)
+    if len(prompt) <= limit:
+        return prompt
+
+    # 4. Trim scene description only if still over limit.
+    if scene and len(prompt) > limit:
+        excess = len(prompt) - limit
+        if len(scene) > excess + 16:
+            scene = scene[: len(scene) - excess - 3].rstrip() + "..."
+        else:
+            scene = ""
+        prompt = render(chars, creatures, scene, camera)
+
+    return prompt[:limit]
+
+
+def build_prompt(
+    shot: dict,
+    catalog: dict | None = None,
+    *,
+    cast_lock: dict | None = None,
+    referenced_characters: list[dict] | None = None,
+    source_brief: dict | None = None,
+    shot_list: dict | None = None,
+    scene_context: str | None = None,
+) -> str:
+    """Build a single-image 16:9 illustration prompt with style, identity blocks, and creatures."""
+    header = (
+        "One 16:9 widescreen cinematic illustration of a single continuous moment, "
+        "edge to edge, with no text, labels, or watermarks."
+    )
+    style = _visual_style_text(catalog)
+    style_line = f"Visual style: {style}"
+
+    chars = (
+        referenced_characters
+        if referenced_characters is not None
+        else _resolve_prompt_characters(shot, catalog, cast_lock, max_refs=MAX_REFS)
+    )
+    character_lines: list[str] = []
+    for idx, char in enumerate(chars[:MAX_REFS], start=1):
+        name = str(char.get("name") or char.get("id") or f"Character {idx}").strip()
+        identity_block = str(char.get("identityBlock") or "").strip()
+        if identity_block:
+            character_lines.append(f"Reference image {idx} is {name}: {identity_block}")
+        else:
+            character_lines.append(f"Reference image {idx} is {name}.")
+
+    creature_lines = _extract_creature_descriptions(
+        shot,
+        catalog,
+        cast_lock,
+        source_brief,
+        shot_list,
+        scene_context,
+    )
+
+    description = _clean_shot_description(str(shot.get("description") or ""))
+    scene_line = f"Scene: {description}" if description else ""
+
+    camera = _clean_shot_description(str(shot.get("camera") or ""))
+    camera_line = f"Camera: {camera}" if camera else ""
+
+    return _assemble_prompt_within_limit(
+        header=header,
+        style_line=style_line,
+        character_lines=character_lines,
+        creature_lines=creature_lines,
+        scene_line=scene_line,
+        camera_line=camera_line,
+        limit=MAX_PROMPT_CHARS,
+    )
 
 
 def _default_transport(
@@ -527,6 +1251,9 @@ def generate_panels(
     run_suffix: str,
     catalog: dict | None = None,
     cast_lock: dict | None = None,
+    source_brief: dict | None = None,
+    shot_list: dict | None = None,
+    storyboard_markdown: str | None = None,
     heartbeat=None,
     transport=None,
     fetch_ref=None,
@@ -593,6 +1320,15 @@ def generate_panels(
         "Content-Type": "application/json",
     }
 
+    creation_brief = str((job.get("creation") or {}).get("brief") or "").strip()
+    shots_by_scene: dict[str, list[str]] = {}
+    for item in shots:
+        if isinstance(item, dict):
+            sid = str(item.get("sceneId") or "")
+            desc = str(item.get("description") or "").strip()
+            if sid and desc:
+                shots_by_scene.setdefault(sid, []).append(desc)
+
     for index, shot in enumerate(shots):
         shot_id = str(shot.get("shotId") or f"shot-{index + 1}")
         if spent + panel_estimate_usd > cap:
@@ -603,8 +1339,8 @@ def generate_panels(
             )
             continue
 
-        ref_keys = select_shot_references(shot, game_id, catalog, cast_lock, max_refs=MAX_REFS)
-        if not ref_keys:
+        char_refs = select_shot_characters(shot, game_id, catalog, cast_lock, max_refs=MAX_REFS)
+        if not char_refs:
             summary["skipped"] += 1
             summary["shots"].append(
                 {"shotId": shot_id, "status": "skipped", "reason": "missing-refs"}
@@ -613,13 +1349,16 @@ def generate_panels(
 
         ref_data_uris: list[str] = []
         used_ref_keys: list[str] = []
-        for ref_key in ref_keys:
+        used_characters: list[dict] = []
+        for char_ref in char_refs:
+            ref_key = char_ref["key"]
             try:
                 raw_ref = fetch(ref_key)
                 scaled = downscale_reference(raw_ref)
                 b64_ref = base64.b64encode(scaled).decode("ascii")
                 ref_data_uris.append(f"data:image/jpeg;base64,{b64_ref}")
                 used_ref_keys.append(ref_key)
+                used_characters.append(char_ref)
             except Exception:
                 continue
 
@@ -630,7 +1369,21 @@ def generate_panels(
             )
             continue
 
-        prompt = build_prompt(shot, catalog)
+        scene_parts = [p for p in (storyboard_markdown, creation_brief) if p]
+        scene_id = str(shot.get("sceneId") or "")
+        if scene_id and scene_id in shots_by_scene:
+            scene_parts.extend(shots_by_scene[scene_id])
+        scene_context = "\n".join(scene_parts) if scene_parts else None
+
+        prompt = build_prompt(
+            shot,
+            catalog,
+            cast_lock=cast_lock,
+            referenced_characters=used_characters,
+            source_brief=source_brief,
+            shot_list=shot_list,
+            scene_context=scene_context,
+        )
         task_uuid = str(uuid.uuid4())
         task = _build_runware_task(
             task_uuid=task_uuid,
