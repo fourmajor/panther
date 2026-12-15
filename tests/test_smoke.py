@@ -1144,6 +1144,7 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch)
     assert task["width"] == 1280 and task["height"] == 720
     assert task["outputFormat"] == "PNG" and task["outputType"] == "base64Data"
     assert task["includeCost"] is True
+    assert task["safety"] == {"checkContent": False, "blockContent": False}
     assert len(task["inputs"]["referenceImages"]) == 4  # capped at MAX_REFS
     assert ai.Ledger(rw_dir, 9.0).committed() == pytest.approx(0.0018)
 
@@ -1971,7 +1972,7 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
     assert "frameKey" not in shots_cap[2] and "frameKey" not in shots_cap[3]
 
     # (e) Success reads key from PANTHER_RUNWARE_KEY_FILE, sets frameKey under the game's prefix,
-    #     sends <= 4 downscaled (<= 512px) data-URI referenceImages, uses runware:400@4 1280x720,
+    #     sends <= 4 downscaled (<= 512px) data-URI referenceImages, uses runware:400@2 1280x720,
     #     records valid provenance, never leaks key, and survives episode_destination.
     ok_calls = []
     uploaded.clear()
@@ -1992,14 +1993,14 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
     assert ok_summary["generated"] == 2
     assert ok_summary["failed"] == 0
     assert ok_summary["provider"] == "Runware"
-    assert ok_summary["model"] == "runware:400@4"
+    assert ok_summary["model"] == "runware:400@2"
     for call in ok_calls:
         assert call["url"] == "https://api.runware.ai/v1"
         assert call["headers"]["Authorization"] == f"Bearer {secret_token}"
         assert isinstance(call["payload"], list) and len(call["payload"]) == 1
         task = call["payload"][0]
         assert task["taskType"] == "imageInference"
-        assert task["model"] == "runware:400@4"
+        assert task["model"] == "runware:400@2"
         assert task["width"] == 1280
         assert task["height"] == 720
         assert task["steps"] == 4
@@ -2007,7 +2008,7 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
         assert task["outputFormat"] == "JPG"
         assert task["includeCost"] is True
         assert task["numberResults"] == 1
-        assert "safety" not in task
+        assert task["safety"] == {"checkContent": False, "blockContent": False}
         assert "CFGScale" not in task
         refs = task["inputs"]["referenceImages"]
         assert 1 <= len(refs) <= 4
@@ -2026,11 +2027,11 @@ def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatc
     _, _, kind, _, meta_doc = uploaded[0]
     assert kind == "storyboard-panel"
     assert meta_doc["extra"]["generation"]["provider"] == "Runware"
-    assert meta_doc["extra"]["generation"]["model"] == "runware:400@4"
+    assert meta_doc["extra"]["generation"]["model"] == "runware:400@2"
     assert meta_doc["extra"]["generation"]["cost"]["status"] == "billed"
     assert meta_doc["extra"]["generation"]["cost"]["amount"] == "0.002"
     assert meta_doc["extra"]["panelGeneration"]["provider"] == "Runware"
-    assert meta_doc["extra"]["panelGeneration"]["model"] == "runware:400@4"
+    assert meta_doc["extra"]["panelGeneration"]["model"] == "runware:400@2"
     assert meta_doc["extra"]["panelGeneration"]["size"] == "1280x720"
     assert meta_doc["extra"]["panelGeneration"]["steps"] == 4
     assert meta_doc["extra"]["panelGeneration"]["taskUUID"]

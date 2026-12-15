@@ -59,7 +59,7 @@ DEFECTS = {
     "continuity",
     "camera",
 }
-IMAGE_MODEL = runware_panels.PANEL_MODEL if runware_panels else "runware:400@4"
+IMAGE_MODEL = "runware:400@4"
 IMAGE_EST_USD = float(runware_panels.WORST_CASE_PANEL_USD) if runware_panels else 0.005
 IMAGE_WIDTH = 1280
 IMAGE_HEIGHT = 720
