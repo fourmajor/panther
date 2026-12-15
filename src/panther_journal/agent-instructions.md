@@ -359,7 +359,7 @@ It retains the full reservation and audit trail, records outcome unknown/output 
 forbids retrying that attempt. Never infer a refund or use this for unknown submissions.
 
 Session cuts follow the audio-first process in `docs/ai-video-process.md` and run through
-`tools/ai-video`: Seedance 2.5 for on-screen dialogue (driven by the locked line audio), MiniMax
+`tools/ai-video`: Wan 3.0 (`alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s) for on-screen dialogue (driven by the locked line audio), MiniMax
 H3 Max for every other shot, a cast-lock identity block in every prompt, one take per shot with
 at most 3 takes and a re-roll only for a named defect, and a hard $9 session budget. A full
 session cut is 8–16 shots of 2–12 seconds and 60–90 seconds. Scene-level fal generation keeps

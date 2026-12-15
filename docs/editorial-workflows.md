@@ -89,7 +89,7 @@ auto-submit preproduction packets, or replace subscription-backed planning with 
 ### Video model selection policy
 
 Session cuts follow plan 14, audio-first, per `docs/ai-video-process.md`.
-On-screen dialogue shots use Seedance 2.5 driven by the locked line audio; every other shot uses
+On-screen dialogue shots use Wan 3.0 (`alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s) driven by the locked line audio; every other shot uses
 MiniMax H3 Max. A full session cut is 8–16 shots of 2–12 seconds and 60–90 seconds. One take per
 shot; a re-roll needs a named defect and a shot never exceeds 3 takes. Kling 3 Pro is a per-shot
 override (`PANTHER_VIDEO_MODEL` can name one, and a shot `model` wins). Start frames and reference
@@ -489,7 +489,7 @@ records without deleting or rewriting technical evidence; old jobs retain their 
 The source indexes themselves keep their existing version and complete-inventory requirement.
 
 Scene types guide planning with the standing per-shot model policy: action recommends Kling
-3 Pro, dialogue recommends Seedance 2.5, and other shots use MiniMax H3 Max.
+3 Pro, dialogue recommends Wan 3.0 (`alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s), and other shots use MiniMax H3 Max.
 Travel/map scenes require actual map/location evidence and preserve unknown geography.
 These recommendations never authorize spending. Planning metadata preserves the exact
 `sceneRef` and episode/scene IDs, while its envelope preserves full scene/cast snapshots.
