@@ -25,14 +25,8 @@ def condition(store, job, model, body, verifier):
     if not references:
         return endpoint, body, labels
     frame = job.get('storyboardFramePin') or job.get('mapPin')
-    if model.startswith('h3-max'):
-        endpoint = 'minimax/h3-max/reference-to-video'
-        body['reference_image_urls'] = references
-        if not frame:
-            body['aspect_ratio'] = '16:9'
-        from panther_journal.film_prompt_policy import h3_reference_prompt
-        body['prompt'] = h3_reference_prompt(body['prompt'], [item['name'] for item in labels],
-                                             first_frame=bool(body.get('image_url')))
+    if model == 'wan-3.0':
+        # Wan 3.0 conditions on an optional first frame (frame_images), not fal reference-to-video.
         return endpoint, body, labels
     elif model.startswith('kling-3-pro'):
         if not frame:

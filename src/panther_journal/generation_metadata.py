@@ -41,3 +41,22 @@ def fal(endpoint, request_id, billed=None):
         result["cost"] = {"status": "billed", "amount": str(billed), "currency": "USD"}
         result["evidence"] = f"fal billing event {request_id}"
     return result
+
+
+def openrouter(model, request_id, billed=None):
+    models = {
+        "alibaba/wan-3.0": "Wan 3.0 (OpenRouter)",
+    }
+    result = {
+        "schemaVersion": 1,
+        "method": "ai",
+        "provider": "OpenRouter",
+        "model": models.get(model, model),
+        "inference": "remote",
+        "execution": "remote",
+        "cost": {"status": "unknown"},
+    }
+    if billed is not None:
+        result["cost"] = {"status": "billed", "amount": str(billed), "currency": "USD"}
+        result["evidence"] = f"OpenRouter video {request_id}"
+    return result

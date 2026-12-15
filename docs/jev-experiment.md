@@ -1,5 +1,7 @@
 # Jev experiment: offline preparation, not production inference
 
+> **2026-12-15:** Historical experiment note; MiniMax H3 Max and Seedance (all variants) are disqualified and unselectable in Panther.
+
 Issue #122 remains experimental and disabled. This implementation has no network client,
 credential lookup, background job, production import or asset/transcript mutation. It does not
 authorize API requests, even for synthetic inputs. No OpenRouter account, credit purchase or key

@@ -121,6 +121,41 @@ def eleven(response):
             'assumptions': ['USD depends on the actual subscription and included-credit allocation; no USD amount inferred.'], 'billingStatus': 'not-reconciled'}
 
 
+def openrouter(model, request):
+    """Public-rate estimate for OpenRouter video profiles (Wan 3.0 480p: $0.05/s as of 2026-12-15)."""
+    aliases = {'wan-3.0': 'alibaba/wan-3.0', 'Wan 3.0 (OpenRouter)': 'alibaba/wan-3.0'}
+    canonical = aliases.get(model, model)
+    if canonical != 'alibaba/wan-3.0' or not isinstance(request, dict):
+        return None
+    try:
+        duration = number(request.get('duration', 8))
+        if not 2 <= duration <= 30 or duration != duration.to_integral_value():
+            return None
+        res = str(request.get('resolution', '480p')).lower()
+        rates = {'480p': Decimal('0.05'), '720p': Decimal('0.10')}
+        if res not in rates:
+            return None
+        rate = rates[res]
+        return {
+            **result(
+                rate * duration,
+                'https://openrouter.ai/alibaba/wan-3.0',
+                {
+                    'model': canonical,
+                    'durationSeconds': str(int(duration)),
+                    'resolution': res,
+                    'usdPerSecond': str(rate),
+                },
+                assumptions=(
+                    'Public list-price estimate as of 2026-12-15; actual billed cost comes from OpenRouter usage.cost.',
+                ),
+            ),
+            'rateAsOf': '2026-12-15',
+        }
+    except (ValueError, TypeError):
+        return None
+
+
 def annotate(metadata, request=None, response=None, api_base=None):
     metadata = deepcopy(metadata)
     extra = metadata.setdefault('extra', {})
@@ -132,6 +167,10 @@ def annotate(metadata, request=None, response=None, api_base=None):
     if provider == 'OpenAI':
         usage = response.get('usage') or evidence.get('usage')
         estimate = openai(model, usage, request)
+    elif provider == 'OpenRouter':
+        profile = (request or {}).get('model') or model
+        payload = (request or {}).get('payload', request or {})
+        estimate = openrouter(profile, payload)
     elif provider == 'fal':
         aliases = {'MiniMax H3 Max': 'h3-max', 'MiniMax H3 Max (post-trained by fal)': 'h3-max', 'Kling 3 Pro': 'kling-3-pro'}
         profile = (request or {}).get('model') or aliases.get(model)

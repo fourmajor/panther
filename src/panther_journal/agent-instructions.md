@@ -3,7 +3,7 @@
 Film preparation follows `docs/ai-film-production.md`. Keep the continuity bible as review
 context, not provider prose repeated across shots. Use only the cast/props/effects actually
 visible in this shot and preserve its approved action without clipping. Use model-specific
-prompt structure (H3's audiovisual fields and frame alignment are not generic prose).
+prompt structure appropriate to Wan 3.0 or an explicit Kling override.
 Inspect source takes before continuing a batch after a systemic defect. Failed preparation
 does not emit an executable manifest; failed visual QC blocks ordinary movie publication.
 `--allow-working-draft` is an explicit diagnostic publication choice, not final delivery or
@@ -302,8 +302,8 @@ keep their recorded metadata.
 
 Production should not buy an eight-second take merely to trim it to a short shot.
 Use an explicitly approved version-2 `panther video prepare` manifest with an existing
-audited `projectId` and per-shot `durationSeconds`: Kling integer 3–15,
-H3 Max numeric 1–15. Select a supported duration that covers the whole approved cut;
+audited `projectId` and per-shot `durationSeconds`: Wan 3.0 integer 2–30, Kling integer 3–15.
+Select a supported duration that covers the whole approved cut;
 never silently shorten a storyboard, stretch/loop footage or change model to fit cost.
 Model-and-duration quotes retain conservative rates, 25% headroom and the original
 project ceiling. Version-1 comparisons and historical plans remain exactly eight
@@ -347,11 +347,10 @@ are not exhaustive motion, lip-sync or perceptual audio verification. New genera
 and paid retries still require separate approval. New finishing assets record exact provenance,
 hidden processing roles and subscription/local-processing metadata; never relabel original footage.
 
-H3 Max image shots use `h3-max-image`: one approved pinned starting frame, 2–7 seconds at
-768P with native audio, safety checking on and prompt expansion disabled. `480P` is an explicit
-option. This is H3 Max, not Turbo, and it is the model for every new shot. Existing spending
-and reference-sharing approvals still apply.
-Use `h3-max` for text-only comparisons with the same settings, explicit 16:9 and no reference image.
+Default scene video shots use `wan-3.0` (`alibaba/wan-3.0` via OpenRouter, 480p, $0.05/s,
+integer 2–30 s, optional first frame via `frame_images`). MiniMax H3 Max (`h3-max`, `h3-max-image`),
+Seedance (`seedance-2.0`, `seedance-2.5`), and Nano Banana 2.1 are disqualified and refused because
+they softened or refused legal content. Existing spending and reference-sharing approvals still apply.
 The guard reserves the regular rate plus headroom, even during promotional pricing.
 For a lost result, `panther video reconcile-unavailable ATTEMPT_ID` verifies the original account,
 live completion, exact request identity, result HTTP 404 and a matching zero-charge billing event.
@@ -359,11 +358,12 @@ It retains the full reservation and audit trail, records outcome unknown/output 
 forbids retrying that attempt. Never infer a refund or use this for unknown submissions.
 
 Session cuts follow the audio-first process in `docs/ai-video-process.md` and run through
-`tools/ai-video`: Wan 3.0 (`alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s) for on-screen dialogue (driven by the locked line audio), MiniMax
-H3 Max for every other shot, a cast-lock identity block in every prompt, one take per shot with
-at most 3 takes and a re-roll only for a named defect, and a hard $9 session budget. A full
-session cut is 8–16 shots of 2–12 seconds and 60–90 seconds. Scene-level fal generation keeps
-`h3-max-image` as the default, with **Kling 3 Pro** as an explicit per-shot override.
+`tools/ai-video`: Wan 3.0 (`alibaba/wan-3.0`, OpenRouter, 480p default, $0.05/s, min 2 s) for both
+on-screen dialogue (audio-driven) and scene shots (`generate_audio: false`), Runware FLUX.2 [klein]
+4B (`runware:400@4`, 1280×720 PNG) for cast sheets and first frames, a cast-lock identity block in
+every prompt, one take per shot with at most 3 takes and a re-roll only for a named defect, and a
+hard $9 session budget. A full session cut is 8–16 shots of 2–12 seconds and 60–90 seconds. Scene-level
+generation defaults to `wan-3.0`, with **Kling 3 Pro** as an explicit non-default per-shot override.
 This policy does not change the editorial worker or authorize spending, reference sharing,
 model upgrades or failure fallbacks. The plan records its estimated cost. The session budget
 is the video allowance from `panther narration allocate`. Preserve historical plans and actual
@@ -546,8 +546,8 @@ operation never replaces an existing profile; inspect `character show` after an 
 The page displays its portrait while no model is published. Model registration/publication follows
 the normal workflow below. Initializing a page does not assert new campaign canon or create a player.
 
-Image-anchored fal comparisons additionally support `kling-3-pro-image`
-and `seedance-2.0-image` (standard, fixed 720p/eight seconds, token-based pricing).
+Image-anchored fal comparisons additionally support `kling-3-pro-image` (explicit non-default override;
+Seedance and H3 Max profiles are disqualified).
 Read the trusted comparison runbook before using them. Each shot pins one same-game uploaded PNG
 via `image` with absolute private `path`, hex `sha256`, and stable `key` also in `sourceKeys`.
 Obtain permission to send those images to fal. These are explicit opt-in profiles; existing text-only
@@ -892,8 +892,8 @@ The image laptop worker runs with
 `OPENAI_API_KEY` to call the selected OpenAI Images model directly. Local Generate Asset also supports configured `FAL_API_KEY` text-to-image
 models discovered from the complete active fal catalog. The user-facing image picker offers
 FLUX 1.1 Pro and GPT Image 2 only; unsupported or inactive
-fal choices are omitted. Video offers MiniMax H3 Max and Kling 3 Pro, with
-an optional starting image explicitly choosing the corresponding image-to-video endpoint.
+fal choices are omitted. Video offers Wan 3.0 (480p, OpenRouter, default) and Kling 3 Pro (fal), with
+an optional starting image explicitly choosing first-frame conditioning (or Kling's image-to-video endpoint).
 Older queued selections retain their exact contracts. Jobs pin executable prompt
 contracts, standard defaults and pricing evidence; unknown dispatches are never
 automatically resubmitted. Preserve exact original images and request/response
