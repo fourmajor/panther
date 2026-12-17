@@ -118,7 +118,7 @@ def run(port, database, work_dir, env_file, build=True):
         log = (root / 'server.log').open('ab')
         logs.append(log)
         # Only workers receive provider keys. The server loads credentials narrowly for voice listing.
-        server_environment = {key: value for key, value in os.environ.items() if key not in {'OPENAI_API_KEY', 'FAL_API_KEY', 'ELEVENLABS_API_KEY', 'XAI_API_KEY'}}
+        server_environment = {key: value for key, value in os.environ.items() if key not in {'OPENAI_API_KEY', 'FAL_API_KEY', 'ELEVENLABS_API_KEY', 'XAI_API_KEY', 'OPENROUTER_API_KEY', 'OPENROUTER_KEY_FILE', 'RUNWARE_API_KEY', 'PANTHER_RUNWARE_KEY_FILE'}}
         children.append(('server', subprocess.Popen([sys.executable, str(ROOT / 'tools/dev_server.py'), '--database', str(database), '--port', str(port)], cwd=ROOT, env=server_environment, stdout=log, stderr=subprocess.STDOUT)))
         wait_server(children[-1][1], port, root)
         print(f'Panther is running at http://127.0.0.1:{port}/ — logs: {root}', flush=True)

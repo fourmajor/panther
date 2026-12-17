@@ -1,8 +1,8 @@
 # Shot prompt preparation
 
 A storyboard item is one independently rendered shot and one editable cut, not an
-entire scene. A full session cut is 14–16 shots of 2–7 seconds, targeting 60–80 seconds and
-staying within 60–90, one H3 Max take each. A scene cut stays at most 16 shots and 90 seconds.
+entire scene. A full session cut is 8–16 shots of 2–12 seconds, targeting 60–90 seconds,
+on Wan 3.0 at 480p (OpenRouter). A scene cut stays at most 16 shots and 90 seconds.
 An item may describe a
 clearly timed sequence such as `[shot 1, 0-4s]`, with achievable actions in each beat. The cut duration controls when
 the action must finish; extra source-take time holds the ending rather than delaying
@@ -37,18 +37,20 @@ is used for bounded visual analysis of the actual frame and candidate portraits.
 
 ## Reference modes of the production models
 
-Session cuts follow `docs/ai-video-process.md`: Seedance 2.5 for on-screen dialogue, MiniMax H3 Max
-for everything else. Scene-level generation uses MiniMax H3 Max image-to-video; Kling 3 Pro is an
-explicit per-shot override. Veo was removed on 2026-11-12. Input mode is chosen from that model's documented capabilities; there is
-no provider/model fallback.
+Session cuts and scene-level generation follow `docs/ai-video-process.md`: Wan 3.0 (`alibaba/wan-3.0`,
+OpenRouter, 480p default, $0.05/s, min 2 s) for both on-screen dialogue (audio-driven) and scene shots
+(with optional first frame via `frame_images`, `generate_audio: false`). Kling 3 Pro is an explicit
+non-default per-shot override. MiniMax H3 Max, Seedance 2.5, and Nano Banana 2.1 were disqualified on
+2026-12-15 because they softened or refused legal content; Veo was removed on 2026-11-12. Input mode is
+chosen from that model's documented capabilities; there is no provider/model fallback.
 
 | Model | Shot conditioning |
 | --- | --- |
-| MiniMax H3 Max | `reference-to-video` sends visible portraits through `reference_image_urls`, binds them as Image 1, Image 2, etc., and retains an optional exact starting frame. Prompt expansion stays disabled. |
-| Kling 3 Pro | I2V sends the composed starting frame plus visible identity `elements`, bound as @Element1, etc. A character action shot without a starting frame fails instead of quietly reverting to text-only conditioning. |
+| Wan 3.0 (OpenRouter `alibaba/wan-3.0`) | Optional first frame via `frame_images` (`frame_type: first_frame`), generated with Runware FLUX.2 [klein] 4B (`runware:400@4`) or Blender; dialogue shots additionally supply `input_references` audio URLs. |
+| Kling 3 Pro | Explicit override: I2V sends the composed starting frame plus visible identity `elements`, bound as @Element1, etc. A character action shot without a starting frame fails instead of quietly reverting to text-only conditioning. |
 
 Exact input schemas:
-[H3 Max reference-to-video](https://fal.ai/models/minimax/h3-max/reference-to-video/api),
+[OpenRouter Wan 3.0](https://openrouter.ai/alibaba/wan-3.0),
 [Kling image-to-video](https://fal.ai/models/fal-ai/kling-video/v3/pro/image-to-video/api).
 Reference portraits are individual images, never a contact sheet masquerading as a
 starting frame. Conditioning copies apply EXIF orientation and preserve aspect ratio

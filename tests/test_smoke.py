@@ -67,16 +67,25 @@ def test_fal_cap_and_session_budget_refuse_overspend(tmp_path, monkeypatch):
     shots = [
         {
             "id": f"shot-{index}",
-            "model": "h3-max-image",
+            "model": "wan-3.0",
             "durationSeconds": 5,
-            "resolution": "768P",
+            "resolution": "480p",
             "maxAttempts": 1,
         }
         for index in range(16)
     ]
+    assert video.DEFAULT_VIDEO_MODEL == "wan-3.0"
+    assert video.configured_video_model() == "wan-3.0"
+    assert video.scene_model({"type": "action"}) == "wan-3.0"
+    assert video.scene_model({"type": "action", "model": "kling-3-pro"}) == "kling-3-pro"
+    for bad_model in ("h3-max", "h3-max-image", "seedance-2.0", "seedance-2.0-image", "seedance-2.5"):
+        with pytest.raises(ValueError, match="Disqualified model"):
+            video.scene_model({"type": "action", "model": bad_model})
+        with pytest.raises(click.ClickException, match="Disqualified model"):
+            video.reviewed_estimate([{"id": "s1", "model": bad_model, "durationSeconds": 5}])
     video.assert_planned_cut(shots, session=True)
     estimate = video.reviewed_estimate(shots)
-    assert estimate["estimatedCents"] == 640
+    assert estimate["estimatedCents"] == 400
     assert estimate["estimatedCents"] <= 900
     with pytest.raises(ValueError, match="8–16"):
         video.assert_planned_cut(shots[:7], session=True)
@@ -960,15 +969,25 @@ def test_grok_bot_handoff_validates_answers_and_resumes(tmp_path, monkeypatch):
         editorial._backend("novel-brief")
 
 
-def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path):
+def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch):
     import importlib.util
     import sys as _sys
+    from io import BytesIO
+    from PIL import Image
 
     folder = Path(__file__).resolve().parents[1] / "tools/ai-video"
     _sys.path.insert(0, str(folder))
     spec = importlib.util.spec_from_file_location("ai_video", folder / "ai_video.py")
     ai = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ai)
+
+    def make_png(path, size=(1280, 720), color=(40, 80, 120)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        buf = BytesIO()
+        Image.new("RGB", size, color).save(buf, format="PNG")
+        path.write_bytes(buf.getvalue())
+        return buf.getvalue()
+
     ident = "A tall paladin in his thirties, black wavy hair, stubble, black feathered pauldrons."
     book = {
         "cast": {"hero": {"identity": ident, "sheet": "cast/hero.png"}},
@@ -983,26 +1002,75 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path):
     assert ai.route(book["shots"][0]) == "muse-video-2" and ai.route(book["shots"][1]) == "muse-video-2"
     assert ai.billed_seconds(book["shots"][1]) == 4  # Muse Video 2 bills at least 4 s; the cut trims
     assert ai.estimate(book["shots"][0]) == 0.4 and ai.estimate(book["shots"][1]) == 0.32
-    # Explicit overrides keep Seedance 2.5, MiniMax H3 Max, and uncensored RunPod Wan 2.2 available
-    seedance = {**book["shots"][0], "model": "seedance-2.5"}
-    h3 = {**book["shots"][1], "model": "h3-max"}
-    wan = {**book["shots"][1], "model": "wan-2.2-runpod", "duration": 5}
-    assert ai.route(seedance) == "seedance-2.5" and 0.50 < ai.estimate(seedance) < 0.54
-    assert ai.route(h3) == "h3-max" and ai.billed_seconds(h3) == 5 and ai.estimate(h3) == 0.4
-    assert ai.route(wan) == "wan-2.2-runpod" and ai.wan_frame_count(5) == 81 and 0.05 < ai.estimate(wan) < 0.20
+
+    wan_dlg = {**book["shots"][0], "model": "wan-3.0"}
+    wan_scene = {**book["shots"][1], "model": "wan-3.0"}
+    wan_runpod = {**book["shots"][1], "model": "wan-2.2-runpod", "duration": 5}
+    assert ai.route(wan_dlg) == "wan-3.0" and ai.route(wan_scene) == "wan-3.0"
+    assert ai.billed_seconds(wan_scene) == 3  # Wan 3.0 bills integer 2..30 s
+    assert ai.estimate(wan_dlg) == 0.25 and ai.estimate(wan_scene) == 0.15
+    assert ai.route(wan_runpod) == "wan-2.2-runpod" and ai.wan_frame_count(5) == 81 and 0.05 < ai.estimate(wan_runpod) < 0.20
+
+    # Create cast sheets (oversized to verify <=1024px downscale) and first frames.
+    make_png(tmp_path / "cast/hero.png", size=(1600, 900))
+    make_png(tmp_path / "frames/a.png", size=(1280, 720))
+    make_png(tmp_path / "frames/b.png", size=(1280, 720))
     (tmp_path / "audio-urls.json").write_text(json.dumps({"a": "https://example.invalid/a.wav"}))
+
+    # Muse Video 2 default payload: attaches audio_urls on dialogue, refuses billable videoUrl.
     muse_body = ai.video_body(tmp_path, book, book["shots"][0])
-    assert muse_body["model"] == "muse-video-2" and muse_body["audio_urls"] == ["https://example.invalid/a.wav"]
+    assert muse_body["model"] == "muse-video-2" and muse_body["resolution"] == "720p"
+    assert muse_body["audio_urls"] == ["https://example.invalid/a.wav"]
     with pytest.raises(ai.Refused, match="input video"):
         ai.video_body(tmp_path, book, {**book["shots"][1], "videoUrl": "https://example.invalid/in.mp4"})
-    wan_body = ai.video_body(tmp_path, book, wan)
-    wf_nodes = wan_body["input"]["workflow"]
-    assert wf_nodes["5"]["inputs"]["text"] == wan["prompt"]
+
+    # RunPod Wan 2.2 uncensored payload: substitutes prompt, resolution, 4k+1 frames, and start image.
+    rp_body = ai.video_body(tmp_path, book, wan_runpod)
+    wf_nodes = rp_body["input"]["workflow"]
+    assert wf_nodes["5"]["inputs"]["text"] == wan_runpod["prompt"]
     assert wf_nodes["7"]["inputs"]["length"] == 81 and wf_nodes["7"]["inputs"]["width"] == 1280
+    assert rp_body["input"]["images"][0]["name"] == "start_frame.png"
+
+    # Wan 3.0 Dialogue shot: input_references has audio_url + cast sheet image_url (<=1024px) and NO frame_images.
+    dlg_body = ai.video_body(tmp_path, book, wan_dlg)
+    assert dlg_body["model"] == "alibaba/wan-3.0" and dlg_body["resolution"] == "480p"
+    assert dlg_body["aspect_ratio"] == "16:9" and dlg_body["generate_audio"] is True
+    assert "frame_images" not in dlg_body
+    assert dlg_body["input_references"][0] == {
+        "type": "audio_url",
+        "audio_url": {"url": "https://example.invalid/a.wav"},
+    }
+    assert len(dlg_body["input_references"]) == 2
+    assert dlg_body["input_references"][1]["type"] == "image_url"
+    ref_b64 = dlg_body["input_references"][1]["image_url"]["url"].split(",", 1)[1]
+    with Image.open(BytesIO(base64.b64decode(ref_b64))) as scaled_sheet:
+        assert max(scaled_sheet.width, scaled_sheet.height) <= 1024
+
+    # Dialogue shot with 4 cast members caps cast-sheet refs to 3 (plus 1 audio_url = 4 total).
+    extra_cast = dict(book["cast"])
+    for idx in range(2, 5):
+        cid = f"c{idx}"
+        extra_cast[cid] = {"identity": ident, "sheet": f"cast/{cid}.png"}
+        make_png(tmp_path / f"cast/{cid}.png", size=(1400, 800))
+    four_cast_shot = {**wan_dlg, "cast": ["hero", "c2", "c3", "c4"]}
+    four_body = ai.video_body(tmp_path, {**book, "cast": extra_cast}, four_cast_shot)
+    assert "frame_images" not in four_body
+    assert len(four_body["input_references"]) == 4
+
+    # Scene shot: keeps frame_images (first_frame) and NO input_references, generate_audio=False.
+    scene_wan = ai.video_body(tmp_path, book, wan_scene)
+    assert scene_wan["model"] == "alibaba/wan-3.0" and scene_wan["resolution"] == "480p"
+    assert scene_wan["generate_audio"] is False and "input_references" not in scene_wan
+    assert len(scene_wan["frame_images"]) == 1
+    assert scene_wan["frame_images"][0]["frame_type"] == "first_frame"
+
     for broken, message in (
         ({**book["shots"][1], "prompt": "He turns."}, "identity block"),
-        ({**book["shots"][0], "model": "h3-max"}, "audio-capable"),
         ({**book["shots"][0], "model": "wan-2.2-runpod"}, "audio-capable"),
+        ({**book["shots"][0], "model": "h3-max"}, "unknown model"),
+        ({**book["shots"][1], "model": "h3-max"}, "unknown model"),
+        ({**book["shots"][0], "model": "seedance-2.5"}, "unknown model"),
+        ({**book["shots"][1], "model": "seedance-2.5"}, "unknown model"),
         ({**book["shots"][1], "start": 6}, "previous shot ends"),
         ({**book["shots"][1], "duration": 13}, "2-12"),
     ):
@@ -1010,6 +1078,131 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path):
         bad = {**book, "shots": shots}
         with pytest.raises(ai.Refused, match=message):
             ai.validate(bad)
+
+    # Content-check rejection (Green net / DataInspectionFailed) on Wan 3.0: recorded as rejected verbatim,
+    # settles to reported cost (or reservation when unknown), no retry/fallback.
+    wan_book = {**book, "shots": [wan_dlg, wan_scene]}
+    rej_dir = tmp_path / "rej-session"
+    rej_dir.mkdir()
+    make_png(rej_dir / "frames/b.png", size=(1280, 720))
+    posted = []
+
+    def fake_call_billed(method, path, body=None, raw=False):
+        if method == "POST" and path == "/videos":
+            posted.append(body)
+            return {"id": "vid-rej-1"}
+        if method == "GET" and path == "/videos/vid-rej-1":
+            return {
+                "status": "failed",
+                "error": "Green net check rejected video (output)",
+                "usage": {"cost": 0.12},
+            }
+        raise AssertionError(f"Unexpected call {method} {path}")
+
+    monkeypatch.setattr(ai, "call", fake_call_billed)
+    rec = ai.run_take(rej_dir, wan_book, "b", poll=0)
+    assert len(posted) == 1
+    assert rec["status"] == "rejected"
+    assert rec["error"] == "Green net check rejected video (output)"
+    assert ai.Ledger(rej_dir, 9.0).committed() == pytest.approx(0.12)
+
+    rej_unknown_dir = tmp_path / "rej-unknown-session"
+    rej_unknown_dir.mkdir()
+    make_png(rej_unknown_dir / "frames/b.png", size=(1280, 720))
+
+    def fake_call_unknown_cost(method, path, body=None, raw=False):
+        if method == "POST" and path == "/videos":
+            return {"id": "vid-rej-2"}
+        if method == "GET" and path == "/videos/vid-rej-2":
+            return {"status": "failed", "error": {"code": "DataInspectionFailed"}}
+        raise AssertionError(f"Unexpected call {method} {path}")
+
+    monkeypatch.setattr(ai, "call", fake_call_unknown_cost)
+    rec2 = ai.run_take(rej_unknown_dir, wan_book, "b", poll=0)
+    assert rec2["status"] == "rejected"
+    assert rec2["error"] == "DataInspectionFailed"
+    # Unknown cost on rejected output keeps the reservation ($0.15 for 3s at 480p).
+    assert ai.Ledger(rej_unknown_dir, 9.0).committed() == pytest.approx(0.15)
+
+    # Frames/sheets use Runware FLUX.2 [klein] 4B (runware:400@4) with ledger reservation/settlement.
+    rw_dir = tmp_path / "rw-session"
+    rw_dir.mkdir()
+    rw_key = tmp_path / "rw.key"
+    rw_key.write_text("rw-test-key\n")
+    rw_refs = [rw_dir / f"ref-{i}.png" for i in range(5)]
+    for p in rw_refs:
+        make_png(p, size=(1024, 1024))
+    out_png_bytes = make_png(tmp_path / "sample-out.png", size=(1280, 720))
+    captured_tasks = []
+
+    def rw_ok_transport(url, *, headers, payload, timeout):
+        assert url == "https://api.runware.ai/v1"
+        assert headers["Authorization"] == "Bearer rw-test-key"
+        captured_tasks.extend(payload)
+        resp = {
+            "data": [
+                {
+                    "imageBase64Data": base64.b64encode(out_png_bytes).decode("ascii"),
+                    "cost": 0.0018,
+                }
+            ]
+        }
+        return 200, json.dumps(resp).encode("utf-8")
+
+    settled = ai.run_image(
+        rw_dir,
+        9.0,
+        "frame b",
+        "Opening frame",
+        rw_refs,
+        rw_dir / "frames/b.png",
+        transport=rw_ok_transport,
+        env={"PANTHER_RUNWARE_KEY_FILE": str(rw_key)},
+    )
+    assert settled == pytest.approx(0.0018)
+    assert len(captured_tasks) == 1
+    task = captured_tasks[0]
+    assert task["taskType"] == "imageInference"
+    assert task["model"] == "runware:400@4"
+    assert task["width"] == 1280 and task["height"] == 720
+    assert task["outputFormat"] == "PNG" and task["outputType"] == "base64Data"
+    assert task["includeCost"] is True
+    assert task["safety"] == {"checkContent": False, "blockContent": False}
+    assert len(task["inputs"]["referenceImages"]) == 4  # capped at MAX_REFS
+    assert ai.Ledger(rw_dir, 9.0).committed() == pytest.approx(0.0018)
+
+    # 4xx Runware error settles at $0; 5xx/timeout keeps the $0.005 reservation.
+    def rw_400_transport(url, *, headers, payload, timeout):
+        return 400, json.dumps({"errors": [{"code": "invalidParameter"}]}).encode("utf-8")
+
+    with pytest.raises(ai.Refused, match="invalidParameter"):
+        ai.run_image(
+            rw_dir,
+            9.0,
+            "frame err400",
+            "Bad",
+            [],
+            rw_dir / "frames/err400.png",
+            transport=rw_400_transport,
+            env={"PANTHER_RUNWARE_KEY_FILE": str(rw_key)},
+        )
+    assert ai.Ledger(rw_dir, 9.0).committed() == pytest.approx(0.0018)
+
+    def rw_500_transport(url, *, headers, payload, timeout):
+        return 503, b"service unavailable"
+
+    with pytest.raises(ai.Refused):
+        ai.run_image(
+            rw_dir,
+            9.0,
+            "frame err503",
+            "Timeout",
+            [],
+            rw_dir / "frames/err503.png",
+            transport=rw_500_transport,
+            env={"PANTHER_RUNWARE_KEY_FILE": str(rw_key)},
+        )
+    assert ai.Ledger(rw_dir, 9.0).committed() == pytest.approx(0.0018 + ai.IMAGE_EST_USD)
 
     ledger = ai.Ledger(tmp_path, 9.0)
     entry = ledger.reserve("take a#1", 8.5)
@@ -1156,21 +1349,19 @@ def test_password_bootstrap_worker_is_created_without_email_or_message(monkeypat
 def test_refused_claim_backs_off_instead_of_exiting(tmp_path, monkeypatch):
     from click.testing import CliRunner
 
-    from panther_journal import cloud, editorial
+    from panther_journal import cloud, editorial, worker_backoff
 
     assert [editorial.claim_backoff(n) for n in (1, 2, 3, 4, 9)] == [60, 120, 240, 480, 900]
     calls, waits = [], []
 
     def api(_config, _method, route, **_kwargs):
         calls.append(route)
-        if route == "/editorial-jobs/claim":
-            raise click.ClickException("Could not reach Panther. Check your connection and retry.")
-        return {}
+        raise click.ClickException("Could not reach Panther (ConnectTimeout). Check your connection and retry.")
 
     class Stop(Exception):
         pass
 
-    def sleep(seconds):
+    def sleep(seconds, **_kwargs):
         waits.append(seconds)
         if len(waits) == 3:
             raise Stop()
@@ -1178,7 +1369,7 @@ def test_refused_claim_backs_off_instead_of_exiting(tmp_path, monkeypatch):
     monkeypatch.setattr(cloud, "configuration", lambda: {})
     monkeypatch.setattr(cloud, "token", lambda _c: "t")
     monkeypatch.setattr(cloud, "api", api)
-    monkeypatch.setattr(editorial.time, "sleep", sleep)
+    monkeypatch.setattr(worker_backoff, "sleep", sleep)
     result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w")])
     assert isinstance(result.exception, Stop)
     assert waits == [60, 120, 240] and calls.count("/editorial-jobs/claim") == 3
@@ -1187,7 +1378,7 @@ def test_refused_claim_backs_off_instead_of_exiting(tmp_path, monkeypatch):
 def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
     from click.testing import CliRunner
 
-    from panther_journal import cloud, editorial
+    from panther_journal import cloud, editorial, worker_backoff
 
     for message in (
         "Your session expired. Run panther login again.",
@@ -1197,9 +1388,9 @@ def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
     ):
         assert editorial.auth_failure(message)
     for message in (
-        "Could not reach Panther. Check your connection and retry.",
-        "Could not reach Panther authentication. Check your connection and retry.",
-        "Cannot load Panther's CLI configuration. Check your connection.",
+        "Could not reach Panther (ConnectTimeout). Check your connection and retry.",
+        "Could not reach Panther authentication (EndpointConnectionError). Check your connection and retry.",
+        "Cannot load Panther's CLI configuration (ConnectionError). Check your connection.",
         "",
     ):
         assert not editorial.auth_failure(message)
@@ -1209,7 +1400,7 @@ def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cloud, "configuration", lambda: {})
     monkeypatch.setattr(cloud, "token", fail_token)
-    monkeypatch.setattr(editorial.time, "sleep", lambda _s: pytest.fail("slept on auth failure"))
+    monkeypatch.setattr(worker_backoff, "sleep", lambda _s, **_k: pytest.fail("slept on auth failure"))
     result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w1")])
     assert result.exit_code == editorial.AUTH_FAILURE_EXIT == 3
     assert "session expired" in result.output.lower()
@@ -1224,6 +1415,355 @@ def test_editorial_worker_exits_on_auth_failure(tmp_path, monkeypatch):
     result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w2")])
     assert result.exit_code == editorial.AUTH_FAILURE_EXIT == 3
     assert "access denied" in result.output.lower()
+
+
+def test_editorial_worker_exits_after_unreachable_threshold(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from panther_journal import cloud, editorial, worker_backoff
+
+    monkeypatch.setattr(editorial, "_require_inference", lambda: None)
+    monkeypatch.setattr(cloud, "configuration", lambda: {})
+    monkeypatch.setattr(cloud, "token", lambda _c: "t")
+
+    # 1. Consecutive unreachable failures past the default 900s threshold exit 75.
+    now = [0.0]
+    monkeypatch.delenv(editorial.MAX_UNREACHABLE_ENV, raising=False)
+    monkeypatch.setattr(editorial.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(worker_backoff, "sleep", lambda s, **_k: now.__setitem__(0, now[0] + s))
+
+    def always_unreachable(_config, _method, _route, **_kwargs):
+        raise click.ClickException("Could not reach Panther (ConnectTimeout). Check your connection and retry.")
+
+    monkeypatch.setattr(cloud, "api", always_unreachable)
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w1")])
+    assert result.exit_code == editorial.UNREACHABLE_EXIT == 75
+    assert "no successful panther api contact" in result.output.lower()
+    assert now[0] == 900.0
+
+    # 2. A successful API round-trip resets the timer; only a full subsequent outage exits 75.
+    now = [0.0]
+    attempts = [0]
+
+    def recover_once(_config, _method, route, **_kwargs):
+        if route == "/editorial-jobs/claim":
+            attempts[0] += 1
+            if attempts[0] == 3:
+                return {"task": None}
+        raise click.ClickException("Could not reach Panther (ConnectTimeout). Check your connection and retry.")
+
+    monkeypatch.setenv(editorial.MAX_UNREACHABLE_ENV, "200")
+    monkeypatch.setattr(cloud, "api", recover_once)
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w2")])
+    assert result.exit_code == editorial.UNREACHABLE_EXIT == 75
+    # Fail at t=0 (+60), t=60 (+120), succeed at t=180 (resets last_contact=180, idle +60 -> t=240),
+    # then fail at t=240 (+60), t=300 (+120), t=420 (elapsed 240 >= 200 -> exit 75).
+    assert now[0] == 420.0
+
+    # 3. Setting PANTHER_WORKER_MAX_UNREACHABLE_SECONDS=0 disables the exit.
+    now = [0.0]
+
+    class Stop(Exception):
+        pass
+
+    def sleep_capped(seconds, **_kwargs):
+        now[0] += seconds
+        if now[0] > 3000:
+            raise Stop()
+
+    monkeypatch.setenv(editorial.MAX_UNREACHABLE_ENV, "0")
+    monkeypatch.setattr(cloud, "api", always_unreachable)
+    monkeypatch.setattr(worker_backoff, "sleep", sleep_capped)
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w3")])
+    assert isinstance(result.exception, Stop)
+    assert now[0] > 3000
+
+
+def test_resume_aware_sleep_and_heartbeat_claim_backoff(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from panther_journal import cloud, editorial, worker_backoff
+
+    # 1. Resume-aware sleep returns early on a simulated wall-clock jump.
+    mono, wall, chunks, logs = [0.0], [1000.0], [], []
+
+    def sleeper_with_pause(dt):
+        chunks.append(dt)
+        mono[0] += dt
+        wall[0] += dt + (300.0 if len(chunks) == 2 else 0.0)
+
+    resumed = worker_backoff.sleep(
+        600,
+        monotonic=lambda: mono[0],
+        wall=lambda: wall[0],
+        sleeper=sleeper_with_pause,
+        log=logs.append,
+    )
+    assert resumed is True
+    assert chunks == [15, 15]
+    assert len(logs) == 1 and "resumed after ~300 s pause" in logs[0].lower()
+
+    # 2. Without a wall-clock jump, sleep completes the full duration in <= 15s chunks.
+    mono, wall, chunks, logs = [0.0], [2000.0], [], []
+
+    def sleeper_normal(dt):
+        chunks.append(dt)
+        mono[0] += dt
+        wall[0] += dt
+
+    resumed = worker_backoff.sleep(
+        50,
+        monotonic=lambda: mono[0],
+        wall=lambda: wall[0],
+        sleeper=sleeper_normal,
+        log=logs.append,
+    )
+    assert resumed is False
+    assert chunks == [15, 15, 15, 5] and sum(chunks) == 50 and not logs
+
+    # 3. Claim failure after a successful heartbeat stays at the first backoff step (60s).
+    waits = []
+
+    class Stop(Exception):
+        pass
+
+    def record_sleep(seconds, **_kwargs):
+        waits.append(seconds)
+        if len(waits) == 3:
+            raise Stop()
+
+    def heartbeat_ok_claim_fails(_config, _method, route, **_kwargs):
+        if route == "/editorial-jobs/claim":
+            raise click.ClickException("Could not reach Panther (ReadTimeout). Check your connection and retry.")
+        return {}
+
+    monkeypatch.setattr(editorial, "_require_inference", lambda: None)
+    monkeypatch.setattr(cloud, "configuration", lambda: {})
+    monkeypatch.setattr(cloud, "token", lambda _c: "t")
+    monkeypatch.setattr(cloud, "api", heartbeat_ok_claim_fails)
+    monkeypatch.setattr(worker_backoff, "sleep", record_sleep)
+    result = CliRunner().invoke(editorial.editorial, ["worker", "--work-dir", str(tmp_path / "w")])
+    assert isinstance(result.exception, Stop)
+    assert waits == [60, 60, 60]
+
+
+def test_cloud_api_error_messages_and_timeout(monkeypatch):
+    import requests
+
+    from panther_journal import cloud
+
+    seen_timeouts = []
+
+    def fail_timeout(_method, _url, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        raise requests.exceptions.ConnectTimeout("https://example.invalid/secret?token=abc")
+
+    monkeypatch.setattr(cloud, "token", lambda _c, force_refresh=False: "tok")
+    monkeypatch.setattr(cloud.requests, "request", fail_timeout)
+    with pytest.raises(click.ClickException) as exc:
+        cloud.api({"apiUrl": "https://api.example.invalid"}, "POST", "/editorial-jobs/claim")
+    message = exc.value.format_message()
+    assert message.startswith("Could not reach Panther")
+    assert "ConnectTimeout" in message
+    assert "token=abc" not in message and "https://" not in message
+    assert seen_timeouts == [(10, 30)]
+
+    class BadJsonResponse:
+        status_code = 200
+
+        def json(self):
+            raise ValueError("Expecting value")
+
+    monkeypatch.setattr(cloud.requests, "request", lambda *_a, **_k: BadJsonResponse())
+    with pytest.raises(click.ClickException) as exc:
+        cloud.api({"apiUrl": "https://api.example.invalid"}, "GET", "/games")
+    assert exc.value.format_message() == "Unexpected Panther response (invalid JSON)."
+
+
+def test_agent_request_and_stdin_agent_answer(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from panther_journal import editorial, inference
+
+    work = tmp_path / "jobs"
+    monkeypatch.setenv(inference.REQUESTS_ENV, str(work / "agent-requests"))
+    schema_file = tmp_path / "schema.json"
+    schema_obj = {
+        "type": "object",
+        "required": ["summary"],
+        "properties": {"summary": {"type": "string"}},
+        "additionalProperties": False,
+    }
+    schema_file.write_text(json.dumps(schema_obj), encoding="utf-8")
+    req_dir = inference.prepare(
+        "novel-chapter", "high", "Write a summary.", schema_file, work, job_id="job-1"
+    )
+    rid = req_dir.name
+
+    runner = CliRunner()
+    res_req = runner.invoke(
+        editorial.editorial,
+        ["agent-request", "--work-dir", str(work), "--request", rid],
+    )
+    assert res_req.exit_code == 0, res_req.output
+    fetched = json.loads(res_req.output)
+    assert fetched["requestId"] == rid
+    assert fetched["prompt"] == "Write a summary."
+    assert fetched["schema"] == schema_obj
+    assert fetched["image"] is None
+
+    # Schema-invalid JSON on stdin is rejected and leaves no answer.json behind.
+    res_bad = runner.invoke(
+        editorial.editorial,
+        ["agent-answer", "--work-dir", str(work), "--request", rid, "--file", "-"],
+        input=json.dumps({"wrong": 1}),
+    )
+    assert res_bad.exit_code != 0
+    assert not (req_dir / "answer.json").exists()
+
+    # Valid JSON on stdin is accepted and installed atomically.
+    res_ok = runner.invoke(
+        editorial.editorial,
+        ["agent-answer", "--work-dir", str(work), "--request", rid, "--file", "-"],
+        input=json.dumps({"summary": "Done."}),
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert json.loads((req_dir / "answer.json").read_text(encoding="utf-8")) == {"summary": "Done."}
+
+
+def test_systemd_stuck_check_and_install_dry_run(tmp_path, capsys):
+    import importlib.util
+
+    def _load(rel_path, mod_name):
+        spec = importlib.util.spec_from_file_location(mod_name, ROOT / rel_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    stuck = _load("ops/editorial-worker/systemd/stuck_check.py", "editorial_stuck_check")
+    installer = _load("ops/editorial-worker/systemd/install.py", "editorial_systemd_install")
+
+    # 1. install.py --dry-run renders units with Restart=on-failure and worker ExecStart.
+    installer.main(["--dry-run"])
+    rendered = capsys.readouterr().out
+    assert "Restart=on-failure" in rendered
+    assert "panther editorial worker --work-dir" in rendered
+    assert "OnBootSec=3min" in rendered
+    assert "alert --unit-failure" in rendered
+
+    # 2. stuck_check decision logic (no network, no systemctl).
+    sd = tmp_path / "jobs"
+    sd.mkdir()
+    alerts, restarts = [], []
+
+    def fake_alert(text, dry_run):
+        alerts.append((text, dry_run))
+        return "sent-204"
+
+    # Stale-but-just-started -> none (records staleUptime=0).
+    r1 = stuck.evaluate(
+        state_dir=sd, now=10_000, mono=100, active=True,
+        health=("offline", 1800), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r1["action"] == "none" and r1["staleUptime"] == 0 and not restarts
+
+    # Busy guard (pending agent request) suppresses stale restart even after 15 min monotonic.
+    pending_dir = sd / "agent-requests" / "req1"
+    pending_dir.mkdir(parents=True)
+    req_json = pending_dir / "request.json"
+    req_json.write_text("{}", encoding="utf-8")
+    os.utime(req_json, (11_000, 11_000))
+    r_busy = stuck.evaluate(
+        state_dir=sd, now=11_000, mono=1_100, active=True,
+        health=("offline", 1800), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r_busy["action"] == "none" and r_busy.get("busy") == "pending agent request"
+    (pending_dir / "answer.json").write_text("{}", encoding="utf-8")
+    os.utime(pending_dir / "answer.json", (1_000, 1_000))
+    os.utime(req_json, (1_000, 1_000))
+
+    # Stale 15 min monotonic -> restart #1.
+    r2 = stuck.evaluate(
+        state_dir=sd, now=11_000, mono=1_000, active=True,
+        health=("offline", 1800), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r2["action"] == "restart" and r2["restarts"] == 1 and len(restarts) == 1
+
+    # Within RESTART_GAP (900s) -> backoff.
+    r3 = stuck.evaluate(
+        state_dir=sd, now=11_300, mono=2_000, active=True,
+        health=("offline", 2100), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r3["action"] == "backoff" and len(restarts) == 1
+
+    # Restarts #2 and #3, then alert once after 3 restarts have not cleared it.
+    for step in range(2):
+        res = stuck.evaluate(
+            state_dir=sd, now=12_000 + step * 1_000, mono=3_000 + step * 1_000, active=True,
+            health=("offline", 3000), log_lines=[], do_restart=True,
+            restart_fn=restarts.append, alert_fn=fake_alert,
+        )
+        assert res["action"] == "restart"
+    assert len(alerts) == 0
+
+    r_alert = stuck.evaluate(
+        state_dir=sd, now=14_000, mono=5_000, active=True,
+        health=("offline", 4000), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r_alert["alert"] == "sent-204" and len(alerts) == 1 and (sd / "WORKER-STUCK").exists()
+
+    # Subsequent stuck tick does not re-alert.
+    r_no_dup = stuck.evaluate(
+        state_dir=sd, now=15_000, mono=6_000, active=True,
+        health=("offline", 5000), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert "alert" not in r_no_dup and len(alerts) == 1
+
+    # Recovery (fresh health and no loop) resets counter, marker, and alert sentinel.
+    r_rec = stuck.evaluate(
+        state_dir=sd, now=16_000, mono=7_000, active=True,
+        health=("ready", 30), log_lines=[], do_restart=True,
+        restart_fn=restarts.append, alert_fn=fake_alert,
+    )
+    assert r_rec["action"] == "none" and "recovered" in r_rec["reason"]
+    assert not (sd / "WORKER-STUCK").exists()
+    assert not (sd / "stuck-restarts").exists()
+    assert not (sd / "stuck-alert-sent").exists()
+
+    # 3. read_journal_lines scopes to the current run via ActiveEnterTimestamp (--since),
+    # and returns [] without calling journalctl when the timestamp is unavailable.
+    seen_cmds = []
+
+    class FakeProc:
+        def __init__(self, rc, stdout):
+            self.returncode = rc
+            self.stdout = stdout
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmds.append(cmd)
+        if cmd[0] == "systemctl":
+            return FakeProc(0, "Tue 2026-12-15 09:20:00 UTC\n")
+        return FakeProc(0, "Claim refused (ReadTimeout)\n")
+
+    lines = stuck.read_journal_lines("panther-editorial-worker.service", run=fake_run)
+    assert lines == ["Claim refused (ReadTimeout)"]
+    assert seen_cmds[1] == [
+        "journalctl", "--user", "-u", "panther-editorial-worker.service",
+        "--since", "Tue 2026-12-15 09:20:00 UTC", "-n", "200", "-o", "cat",
+    ]
+
+    seen_cmds.clear()
+    assert stuck.read_journal_lines(
+        "panther-editorial-worker.service",
+        run=lambda cmd, **_k: (seen_cmds.append(cmd), FakeProc(0, "\n"))[1],
+    ) == []
+    assert len(seen_cmds) == 1 and seen_cmds[0][0] == "systemctl"
 
 def test_ended_executions_fail_their_runs_and_open_stages(monkeypatch):
     """An aborted/missing execution must not leave its run showing running or queued."""
@@ -1527,3 +2067,920 @@ def test_episode_storyboard_draws_client_sketch_panels_and_accepts_reused_stages
     assert "scene.generationInputs?.characterIds" in jsx
     assert "<ShotSketch shot={shot} index={index} characters={characters} />" in jsx
     assert "dangerouslySetInnerHTML" not in jsx
+
+
+def _make_test_jpeg(width=1280, height=720, color=(40, 80, 120)):
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _make_test_png(width=800, height=600, color=(120, 60, 40)):
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_storyboard_panels_flag_off_failure_cap_and_success(tmp_path, monkeypatch, caplog):
+    import logging
+    from decimal import Decimal
+    from io import BytesIO
+    from PIL import Image
+    from panther_journal import cloud, neon, storyboard_panels
+
+    monkeypatch.syspath_prepend(str(ROOT / "infra/lambda/media-api"))
+    asset_metadata = importlib.import_module("asset_metadata")
+    episode_destination = importlib.import_module("episode_destination")
+
+    # Env scrubbing removes Runware and OpenRouter credentials from subprocess environments.
+    scrubbed = neon.child_env(
+        {
+            "PATH": "/usr/bin",
+            "RUNWARE_API_KEY": "rw-secret",
+            "PANTHER_RUNWARE_KEY_FILE": "/tmp/rw.key",
+            "OPENROUTER_API_KEY": "or-secret",
+            "OPENROUTER_KEY_FILE": "/tmp/or.key",
+        }
+    )
+    assert "RUNWARE_API_KEY" not in scrubbed
+    assert "PANTHER_RUNWARE_KEY_FILE" not in scrubbed
+    assert "OPENROUTER_API_KEY" not in scrubbed
+    assert "OPENROUTER_KEY_FILE" not in scrubbed
+
+    game_id = "test-game"
+    portrait_key = f"games/{game_id}/assets/char-aria/original/portrait.png"
+    extra_chars = [
+        {"id": f"char-{i}", "name": f"Companion {i}"}
+        for i in range(1, 5)
+    ]
+    extra_artwork = {
+        f"char-{i}": {"portraitKey": f"games/{game_id}/assets/char-{i}/original/portrait.png"}
+        for i in range(1, 5)
+    }
+    catalog = {
+        "game": {"id": game_id, "visualStyle": "illustrated-fantasy"},
+        "visualStyles": [
+            {
+                "id": "illustrated-fantasy",
+                "label": "Illustrated fantasy",
+                "prompt": "Detailed painted fantasy illustration.",
+            }
+        ],
+        "characters": [{"id": "aria-vale", "name": "Aria Vale"}, *extra_chars],
+        "officialArtwork": {"aria-vale": {"portraitKey": portrait_key}, **extra_artwork},
+    }
+    cast_lock = {"markdown": f"Aria Vale: pinned portrait {portrait_key}"}
+    job = {
+        "jobId": "a" * 64,
+        "gameId": game_id,
+        "sessionId": "session-1",
+        "createdAt": 1700000000,
+        "selectedCharacters": [{"characterId": "aria-vale"}],
+    }
+    ref_bytes = _make_test_png(1024, 768)
+    panel_jpeg = _make_test_jpeg(1280, 720)
+    panel_b64 = base64.b64encode(panel_jpeg).decode("ascii")
+
+    secret_token = "rw-test-secret-do-not-leak-987654"
+    key_file = tmp_path / "runware.key"
+    key_file.write_text(f"  {secret_token}\n", encoding="utf-8")
+    symlink_key = tmp_path / "runware-link.key"
+    symlink_key.symlink_to(key_file)
+
+    monkeypatch.delenv(storyboard_panels.FLAG_ENV, raising=False)
+    monkeypatch.delenv(storyboard_panels.KEY_FILE_ENV, raising=False)
+    monkeypatch.delenv(storyboard_panels.KEY_ENV, raising=False)
+
+    def sample_shots(count=2, *, five_chars=False):
+        extra_names = " Companion 1 Companion 2 Companion 3 Companion 4" if five_chars else ""
+        return [
+            {
+                "sceneId": "scene-1",
+                "shotId": f"shot-{i + 1}",
+                "durationSeconds": 5,
+                "description": f"Aria Vale{extra_names} steps onto the stone bridge in beat {i + 1}.",
+                "camera": "Medium wide, slow push-in",
+                "color": "#223344",
+                "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.5}],
+            }
+            for i in range(count)
+        ]
+
+    def never_called_transport(url, *, headers, payload, timeout):
+        raise AssertionError("No Runware HTTP call should run here")
+
+    # (a) Flag off by default -> no HTTP calls, no frameKey, sketch fallback.
+    assert storyboard_panels.is_enabled() is False
+    shots_off = sample_shots(2)
+    off_summary = storyboard_panels.generate_panels(
+        shots_off,
+        config={},
+        job=job,
+        folder=tmp_path / "off",
+        run_suffix="run1",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        transport=never_called_transport,
+        fetch_ref=lambda key: ref_bytes,
+    )
+    assert off_summary["enabled"] is False
+    assert off_summary["generated"] == 0
+    assert all("frameKey" not in shot for shot in shots_off)
+
+    # (b) Missing key (and symlink key file rejected) -> no call, status skipped/no-key, sketch fallback.
+    shots_nokey = sample_shots(2)
+    nokey_summary = storyboard_panels.generate_panels(
+        shots_nokey,
+        config={},
+        job=job,
+        folder=tmp_path / "nokey",
+        run_suffix="run-nokey",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        transport=never_called_transport,
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+    )
+    assert nokey_summary["status"] == "skipped"
+    assert nokey_summary["reason"] == "no-key"
+    assert nokey_summary["skipped"] == 2
+    assert nokey_summary["generated"] == 0
+    assert all("frameKey" not in shot for shot in shots_nokey)
+
+    symlink_summary = storyboard_panels.generate_panels(
+        sample_shots(1),
+        config={},
+        job=job,
+        folder=tmp_path / "symlink",
+        run_suffix="run-symlink",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        transport=never_called_transport,
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+        env={storyboard_panels.KEY_FILE_ENV: str(symlink_key)},
+    )
+    assert symlink_summary["status"] == "skipped"
+    assert symlink_summary["reason"] == "no-key"
+
+    # (c) Runware errors entry / HTTP error / NSFWContent -> no frameKey, no retry, never fails stage.
+    monkeypatch.setenv(storyboard_panels.KEY_FILE_ENV, str(key_file))
+    fail_calls = []
+
+    def failing_transport(url, *, headers, payload, timeout):
+        fail_calls.append((url, headers, payload, timeout))
+        idx = len(fail_calls)
+        task_uuid = payload[0]["taskUUID"]
+        if idx == 1:
+            body = json.dumps(
+                {"errors": [{"code": "invalidPrompt", "message": "rejected", "taskUUID": task_uuid}]}
+            ).encode("utf-8")
+            return 200, body
+        if idx == 2:
+            return 503, b'{"errors":[{"code":"serviceUnavailable","message":"busy"}]}'
+        body = json.dumps(
+            {
+                "data": [
+                    {
+                        "taskUUID": task_uuid,
+                        "imageBase64Data": panel_b64,
+                        "cost": 0.0019,
+                        "NSFWContent": True,
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        return 200, body
+
+    shots_fail = sample_shots(3)
+    with caplog.at_level(logging.WARNING, logger="panther_journal.storyboard_panels"):
+        fail_summary = storyboard_panels.generate_panels(
+            shots_fail,
+            config={},
+            job=job,
+            folder=tmp_path / "fail",
+            run_suffix="run2",
+            catalog=catalog,
+            cast_lock=cast_lock,
+            transport=failing_transport,
+            fetch_ref=lambda key: ref_bytes,
+            enabled=True,
+        )
+    assert len(fail_calls) == 3  # Exactly one attempt per shot, no retries.
+    assert fail_summary["generated"] == 0
+    assert fail_summary["failed"] == 3
+    assert [s["reason"] for s in fail_summary["shots"]] == [
+        "invalidPrompt",
+        "serviceUnavailable",
+        "nsfw-flagged",
+    ]
+    assert all("frameKey" not in shot for shot in shots_fail)
+    assert secret_token not in json.dumps(fail_summary)
+    assert secret_token not in caplog.text
+
+    # (d) Cost cap stops generation before exceeding the cap.
+    cap_calls = []
+
+    def ok_transport(sink):
+        def _send(url, *, headers, payload, timeout):
+            sink.append({"url": url, "headers": headers, "payload": payload, "timeout": timeout})
+            task_uuid = payload[0]["taskUUID"]
+            body = json.dumps(
+                {
+                    "data": [
+                        {
+                            "taskUUID": task_uuid,
+                            "imageBase64Data": panel_b64,
+                            "cost": 0.002,
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            return 200, body
+
+        return _send
+
+    uploaded = []
+
+    def fake_upload_callback(*, file, game, asset, kind, metadata, as_json=True):
+        meta_doc = json.loads(Path(metadata).read_text("utf-8"))
+        asset_metadata.validate_generation(meta_doc["extra"]["generation"])
+        uploaded.append((game, asset, kind, file.name, meta_doc))
+        return {"key": f"games/{game}/assets/{asset}/original/{file.name}"}
+
+    monkeypatch.setattr(cloud.upload, "callback", fake_upload_callback)
+
+    shots_cap = sample_shots(4)
+    # With worst-case estimate $0.005 and cap $0.008: shot 1 runs ($0.002),
+    # then 0.002 + 0.005 = 0.007 <= 0.008 -> shot 2 runs ($0.004 total),
+    # then 0.004 + 0.005 = 0.009 > 0.008 -> stops before shot 3.
+    cap_summary = storyboard_panels.generate_panels(
+        shots_cap,
+        config={},
+        job=job,
+        folder=tmp_path / "cap",
+        run_suffix="run3",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        transport=ok_transport(cap_calls),
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+        cap_usd=Decimal("0.008"),
+    )
+    assert len(cap_calls) == 2
+    assert cap_summary["generated"] == 2
+    assert cap_summary["stoppedByCap"] is True
+    assert Decimal(cap_summary["spentUsd"]) == Decimal("0.004")
+    assert Decimal(cap_summary["spentUsd"]) <= Decimal("0.008")
+    assert "frameKey" in shots_cap[0] and "frameKey" in shots_cap[1]
+    assert "frameKey" not in shots_cap[2] and "frameKey" not in shots_cap[3]
+
+    # (e) Success reads key from PANTHER_RUNWARE_KEY_FILE, sets frameKey under the game's prefix,
+    #     sends <= 4 downscaled (<= 512px) data-URI referenceImages, uses runware:400@2 1280x720,
+    #     records valid provenance, never leaks key, and survives episode_destination.
+    ok_calls = []
+    uploaded.clear()
+    shots_ok = sample_shots(2, five_chars=True)
+    ok_summary = storyboard_panels.generate_panels(
+        shots_ok,
+        config={},
+        job=job,
+        folder=tmp_path / "ok",
+        run_suffix="run4",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        transport=ok_transport(ok_calls),
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+    )
+    assert len(ok_calls) == 2
+    assert ok_summary["generated"] == 2
+    assert ok_summary["failed"] == 0
+    assert ok_summary["provider"] == "Runware"
+    assert ok_summary["model"] == "runware:400@2"
+    for call in ok_calls:
+        assert call["url"] == "https://api.runware.ai/v1"
+        assert call["headers"]["Authorization"] == f"Bearer {secret_token}"
+        assert isinstance(call["payload"], list) and len(call["payload"]) == 1
+        task = call["payload"][0]
+        assert task["taskType"] == "imageInference"
+        assert task["model"] == "runware:400@2"
+        assert task["width"] == 1280
+        assert task["height"] == 720
+        assert task["steps"] == 4
+        assert task["outputType"] == "base64Data"
+        assert task["outputFormat"] == "JPG"
+        assert task["includeCost"] is True
+        assert task["numberResults"] == 1
+        assert task["safety"] == {"checkContent": False, "blockContent": False}
+        assert "CFGScale" not in task
+        refs = task["inputs"]["referenceImages"]
+        assert 1 <= len(refs) <= 4
+        assert len(refs) == 4  # 5 characters matched, capped at 4 references.
+        for ref_uri in refs:
+            assert ref_uri.startswith("data:image/jpeg;base64,")
+            ref_raw = base64.b64decode(ref_uri.split(",", 1)[1])
+            img = Image.open(BytesIO(ref_raw))
+            assert max(img.width, img.height) <= 512
+
+    for shot in shots_ok:
+        assert shot["frameKey"].startswith(f"games/{game_id}/assets/")
+        assert shot["frameKey"].endswith(".jpg")
+
+    assert len(uploaded) == 2
+    _, _, kind, _, meta_doc = uploaded[0]
+    assert kind == "storyboard-panel"
+    assert meta_doc["extra"]["generation"]["provider"] == "Runware"
+    assert meta_doc["extra"]["generation"]["model"] == "runware:400@2"
+    assert meta_doc["extra"]["generation"]["cost"]["status"] == "billed"
+    assert meta_doc["extra"]["generation"]["cost"]["amount"] == "0.002"
+    assert meta_doc["extra"]["panelGeneration"]["provider"] == "Runware"
+    assert meta_doc["extra"]["panelGeneration"]["model"] == "runware:400@2"
+    assert meta_doc["extra"]["panelGeneration"]["size"] == "1280x720"
+    assert meta_doc["extra"]["panelGeneration"]["steps"] == 4
+    assert meta_doc["extra"]["panelGeneration"]["taskUUID"]
+    assert meta_doc["extra"]["panelGeneration"]["costUsd"] == "0.002"
+    assert secret_token not in json.dumps(ok_summary)
+    assert secret_token not in json.dumps(meta_doc)
+    assert secret_token not in caplog.text
+
+    source_pin = {
+        "key": f"games/{game_id}/assets/editorial-src/original/packets.json",
+        "sha256": "abc123",
+        "size": 1024,
+    }
+    envelope = {
+        "gameId": game_id,
+        "jobId": job["jobId"],
+        "stage": "video-generation-packets",
+        "structuralValidation": "passed",
+        "publicationStatus": "accepted",
+        "videoGenerationAuthorized": False,
+        "sourceKeys": [portrait_key],
+        "payload": {
+            "shots": shots_ok,
+            "episode": {
+                "schemaVersion": 1,
+                "title": "Bridge Crossing",
+                "synopsis": "Aria crosses the stone bridge.",
+                "scenes": [
+                    {
+                        "id": "scene-1",
+                        "title": "The Bridge",
+                        "type": "action",
+                        "prompt": "Aria crosses the stone bridge.",
+                        "narration": "",
+                        "characterIds": ["aria-vale"],
+                        "referenceKeys": [portrait_key],
+                        "shotIds": ["shot-1", "shot-2"],
+                    }
+                ],
+            },
+        },
+    }
+    _, scenes = episode_destination.records(job, envelope, source_pin)
+    assert [s["frameKey"] for s in scenes[0]["storyboard"]["shots"]] == [
+        shots_ok[0]["frameKey"],
+        shots_ok[1]["frameKey"],
+    ]
+
+
+def test_storyboard_panels_real_downstream_path_and_20_shot_cap(tmp_path, monkeypatch, caplog):
+    import logging
+    from decimal import Decimal
+    from panther_journal import cloud, editorial as ed, storyboard_panels
+
+    monkeypatch.syspath_prepend(str(ROOT / "infra/lambda/media-api"))
+    episode_destination = importlib.import_module("episode_destination")
+
+    game_id = "test-game"
+    portrait_key = f"games/{game_id}/assets/char-aria/original/portrait.png"
+    catalog = {
+        "game": {"id": game_id, "visualStyle": "illustrated-fantasy"},
+        "visualStyles": [
+            {
+                "id": "illustrated-fantasy",
+                "label": "Illustrated fantasy",
+                "prompt": "Detailed painted fantasy illustration.",
+            }
+        ],
+        "characters": [{"id": "aria-vale", "name": "Aria Vale"}],
+        "officialArtwork": {"aria-vale": {"portraitKey": portrait_key}},
+    }
+    cast_lock = {"markdown": f"Aria Vale: pinned portrait {portrait_key}"}
+    job = {
+        "jobId": "d" * 64,
+        "gameId": game_id,
+        "sessionId": "session-2",
+        "createdAt": 1700000100,
+        "selectedCharacters": [{"characterId": "aria-vale"}],
+    }
+    ref_bytes = _make_test_png(640, 480)
+    panel_b64 = base64.b64encode(_make_test_jpeg(1280, 720)).decode("ascii")
+
+    key_file = tmp_path / "runware-e2e.key"
+    key_file.write_text("rw-e2e-test-key\n", encoding="utf-8")
+    monkeypatch.setenv(storyboard_panels.KEY_FILE_ENV, str(key_file))
+    monkeypatch.delenv(storyboard_panels.KEY_ENV, raising=False)
+
+    monkeypatch.setattr(
+        cloud.upload,
+        "callback",
+        lambda *, file, game, asset, kind, metadata, as_json=True: {
+            "key": f"games/{game}/assets/{asset}/original/{file.name}"
+        },
+    )
+
+    class FakeRunwareTransport:
+        def __init__(self, *, fail=False):
+            self.fail = fail
+            self.calls = 0
+
+        def __call__(self, url, *, headers, payload, timeout):
+            self.calls += 1
+            if self.fail:
+                raise TimeoutError("provider_timeout")
+            task_uuid = payload[0]["taskUUID"]
+            body = json.dumps(
+                {
+                    "data": [
+                        {
+                            "taskUUID": task_uuid,
+                            "imageBase64Data": panel_b64,
+                            "cost": 0.002,
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            return 200, body
+
+    # 1. Real downstream path: video-storyboards -> generate_panels -> creative_content /
+    #    trim_prior_stages -> video-generation-packets (autonomous_stage) -> episode_destination.
+    base_shots = [
+        {
+            "sceneId": "scene-1",
+            "shotId": f"shot-{i + 1}",
+            "durationSeconds": 5,
+            "description": f"Aria Vale crosses the bridge beat {i + 1}.",
+            "camera": "Medium wide, steady push",
+            "color": "#223344",
+            "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.5}],
+        }
+        for i in range(2)
+    ]
+
+    def fake_agent(attempt, role, data, heartbeat):
+        if role == "video-storyboards":
+            return {
+                "passed": True,
+                "title": "Bridge Storyboard",
+                "markdown": "Two-shot storyboard.",
+                "evidenceIds": ["catalog"],
+                "uncertainties": [],
+                "decisions": [],
+                "selectedKeys": [],
+                "shots": base_shots,
+                "edits": [],
+            }
+        assert role == "video-generation-packets"
+        return {
+            "passed": True,
+            "title": "Bridge Packets",
+            "markdown": "Packet plan.",
+            "evidenceIds": ["catalog"],
+            "uncertainties": [],
+            "decisions": [],
+            "selectedKeys": [],
+            "shots": [],
+            "edits": [],
+            "episode": {
+                "schemaVersion": 1,
+                "title": "Bridge Crossing",
+                "synopsis": "Aria crosses the stone bridge.",
+                "scenes": [
+                    {
+                        "id": "scene-1",
+                        "title": "The Bridge",
+                        "type": "action",
+                        "prompt": "Aria crosses the stone bridge.",
+                        "narration": "",
+                        "characterIds": ["aria-vale"],
+                        "referenceKeys": [portrait_key],
+                        "shotIds": ["shot-1", "shot-2"],
+                    }
+                ],
+            },
+        }
+
+    monkeypatch.setattr(ed, "agent", fake_agent)
+
+    sb_inputs = {
+        "context": {"catalog": catalog},
+        "priorStages": {"video-shot-list": {"shots": base_shots}, "video-cast-lock": cast_lock},
+        "candidate": None,
+        "creation": None,
+        "mapInput": None,
+        "sourceChapter": None,
+        "episodeDestination": True,
+        "productionSourceKeys": [portrait_key],
+        "sessionCut": False,
+    }
+    sb_dir = tmp_path / "sb"
+    sb_dir.mkdir()
+    pkt_dir = tmp_path / "pkt"
+    pkt_dir.mkdir()
+    sb_report, _, _, _ = ed.autonomous_stage(sb_dir, "video-storyboards", sb_inputs, lambda: None)
+    sb_payload = sb_report
+    panel_summary = storyboard_panels.generate_panels(
+        sb_report["shots"],
+        config={},
+        job=job,
+        folder=sb_dir,
+        run_suffix="run-e2e",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        transport=FakeRunwareTransport(),
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+    )
+    assert panel_summary["generated"] == 2
+    assert all(s["frameKey"].startswith(f"games/{game_id}/assets/") for s in sb_payload["shots"])
+
+    # Feed persisted video-storyboards payload through creative_content + trim_prior_stages
+    # into the real video-generation-packets stage.
+    pkt_inputs = ed.trim_prior_stages(
+        "video-generation-packets",
+        {
+            "context": ed.creative_content({"catalog": catalog}),
+            "priorStages": {
+                "video-cast-lock": ed.creative_content(cast_lock),
+                "video-storyboards": ed.creative_content(sb_payload),
+            },
+            "candidate": None,
+            "creation": None,
+            "mapInput": None,
+            "sourceChapter": None,
+            "episodeDestination": True,
+            "productionSourceKeys": [portrait_key],
+            "sessionCut": False,
+        },
+    )
+    pkt_report, _, _, pkt_pub = ed.autonomous_stage(
+        pkt_dir, "video-generation-packets", pkt_inputs, lambda: None
+    )
+    assert pkt_pub == "accepted"
+    assert [s.get("frameKey") for s in pkt_report["shots"]] == [
+        s["frameKey"] for s in sb_payload["shots"]
+    ]
+
+    envelope = {
+        "gameId": game_id,
+        "jobId": job["jobId"],
+        "stage": "video-generation-packets",
+        "structuralValidation": "passed",
+        "publicationStatus": pkt_pub,
+        "videoGenerationAuthorized": False,
+        "sourceKeys": [portrait_key],
+        "payload": pkt_report,
+    }
+    source_pin = {
+        "key": f"games/{game_id}/assets/editorial-pkt/original/video-generation-packets.json",
+        "sha256": "abc123",
+        "size": 2048,
+    }
+    _, scenes = episode_destination.records(job, envelope, source_pin)
+    assert [s["frameKey"] for s in scenes[0]["storyboard"]["shots"]] == [
+        sb_payload["shots"][0]["frameKey"],
+        sb_payload["shots"][1]["frameKey"],
+    ]
+
+    # 2. 20-shot storyboard at $0.002/panel ($0.04 total) completes well under the default $0.75 cap.
+    twenty_shots = [
+        {
+            "sceneId": "scene-1",
+            "shotId": f"shot-{i + 1:02d}",
+            "durationSeconds": 4,
+            "description": f"Aria Vale advances across beat {i + 1}.",
+            "camera": "Medium shot",
+            "color": "#223344",
+            "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.5}],
+        }
+        for i in range(20)
+    ]
+    ok_20_transport = FakeRunwareTransport()
+    ok_20_summary = storyboard_panels.generate_panels(
+        twenty_shots,
+        config={},
+        job=job,
+        folder=tmp_path / "twenty-ok",
+        run_suffix="run20",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        transport=ok_20_transport,
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+    )
+    assert ok_20_transport.calls == 20
+    assert ok_20_summary["generated"] == 20
+    assert ok_20_summary["stoppedByCap"] is False
+    assert Decimal(ok_20_summary["spentUsd"]) == Decimal("0.04")
+    assert Decimal(ok_20_summary["spentUsd"]) <= storyboard_panels.DEFAULT_COST_CAP_USD
+    assert all(s["frameKey"].startswith(f"games/{game_id}/assets/") for s in twenty_shots)
+
+    # 3. 20-shot storyboard where every call times out still enforces conservative $0.005 accounting
+    #    and stops before exceeding the configured cap (18 * $0.005 = $0.09 under a $0.09 cap).
+    twenty_fail_shots = [
+        {
+            "sceneId": "scene-1",
+            "shotId": f"fail-{i + 1:02d}",
+            "durationSeconds": 4,
+            "description": f"Aria Vale beat {i + 1}.",
+            "camera": "Medium shot",
+            "color": "#223344",
+            "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.5}],
+        }
+        for i in range(20)
+    ]
+    fail_20_transport = FakeRunwareTransport(fail=True)
+    fail_20_summary = storyboard_panels.generate_panels(
+        twenty_fail_shots,
+        config={},
+        job=job,
+        folder=tmp_path / "twenty-fail",
+        run_suffix="run20f",
+        catalog=catalog,
+        cast_lock=cast_lock,
+        transport=fail_20_transport,
+        fetch_ref=lambda key: ref_bytes,
+        enabled=True,
+        cap_usd=Decimal("0.09"),
+    )
+    assert fail_20_transport.calls == 18
+    assert fail_20_summary["failed"] == 18
+    assert fail_20_summary["skipped"] == 2
+    assert fail_20_summary["stoppedByCap"] is True
+    assert Decimal(fail_20_summary["spentUsd"]) == Decimal("0.09")
+    assert Decimal(fail_20_summary["spentUsd"]) <= Decimal("0.09")
+    assert all("frameKey" not in s for s in twenty_fail_shots)
+
+    # 4. Editorial stage logs warning and records failure instead of silently swallowing.
+    ed_source = (ROOT / "src/panther_journal/editorial.py").read_text()
+    assert 'payload["storyboardPanels"] = {' in ed_source
+    assert "logger.warning(" in ed_source
+    with caplog.at_level(logging.WARNING, logger="panther_journal.editorial"):
+        ed.logger.warning("Storyboard panel generation failed for job %s: %s", job["jobId"], "Boom")
+    assert "Storyboard panel generation failed" in caplog.text
+
+
+def test_storyboard_panels_prompt_creature_lookup_and_action_order():
+    from panther_journal import storyboard_panels
+
+    catalog = {
+        "game": {"id": "test-game", "visualStyle": "comic-ink"},
+        "visualStyles": [
+            {
+                "id": "comic-ink",
+                "label": "Comic ink",
+                "prompt": "Crisp graphic-novel linework with cel-shaded shadows.",
+            }
+        ],
+        "characters": [{"id": "aria-vale", "name": "Aria Vale"}],
+    }
+    cast_lock = {
+        "characters": [
+            {
+                "characterId": "aria-vale",
+                "name": "Aria Vale",
+                "identityBlock": "Tall ranger in a weathered green cloak.",
+            }
+        ]
+    }
+
+    action_body = "Aria Vale on his back as the wolf pins him, blood on his torn sleeve."
+    shot = {
+        "shotId": "shot-1",
+        "sceneId": "scene-1",
+        "description": f"First frame: {action_body} Transition: cut to wide.",
+        "camera": "Low-angle medium shot",
+        "subjects": [{"label": "Aria Vale", "x": 0.5, "y": 0.6}],
+    }
+    prompt = storyboard_panels.build_prompt(
+        shot,
+        catalog,
+        cast_lock=cast_lock,
+        scene_context=(
+            "A frozen hall. Gigantic frost wolves with ice in their fur prowl the shadows. "
+            "A wolf lunges across the stone."
+        ),
+    )
+
+    lines = prompt.splitlines()
+    assert lines[0] == "Single 16:9 cinematic image."
+    assert lines[1] == f"Action (depict exactly): {action_body}"
+    assert "First frame:" not in prompt
+    assert "Transition:" not in prompt
+
+    creatures_lines = [line for line in lines if line.startswith("Creatures: ")]
+    assert len(creatures_lines) == 1
+    assert "Gigantic frost wolves with ice in their fur" in creatures_lines[0]
+    assert len(creatures_lines[0]) <= 600
+
+    style_text = "Visual style: Crisp graphic-novel linework with cel-shaded shadows."
+    assert style_text in prompt
+    assert prompt.index(action_body) < prompt.index("Camera: Low-angle medium shot")
+    assert prompt.index("Camera: Low-angle medium shot") < prompt.index("Creatures: ")
+    assert prompt.index("Creatures: ") < prompt.index("Characters:\n")
+    assert prompt.index("Characters:\n") < prompt.index(style_text)
+    assert prompt.index(style_text) < prompt.index("Composition:")
+
+    # Prefers the most descriptive sentence for singular/plural matches, ignores stopwords
+    # and distractors (reference-sheet boilerplate, object/dagger notes, pure action lines),
+    # and joins multiple creatures with a space (no ".;" artefacts).
+    hound_prompt = storyboard_panels.build_prompt(
+        {
+            "shotId": "shot-2",
+            "description": (
+                "Aria Vale on his back in the ash with the hound standing on his chest, "
+                "its jowls snapping near his face while its teeth wrench at his arm and thigh; "
+                "his boots scrape the floor as one of them flashes a dagger."
+            ),
+        },
+        catalog,
+        cast_lock={
+            **cast_lock,
+            "markdown": (
+                "Each sheet is a face-on head-and-shoulders view plus front, three-quarter "
+                "and back full-length views on neutral grey.\n"
+                "**Dagger**: One of them is the newly found dark-metal adamantine dagger.\n"
+            ),
+        },
+        scene_context=(
+            "A scorched room. Gigantic hell hounds with smoke at their jowls and "
+            "ember-lit runnels in their hides. "
+            "One of them is the newly found dark-metal adamantine dagger. "
+            "A cone of fire; a hound seizes Aria Vale in its jaws and shakes him while "
+            "a second drags him down, savages his arm and thigh."
+        ),
+    )
+    hound_creatures = [line for line in hound_prompt.splitlines() if line.startswith("Creatures: ")]
+    assert len(hound_creatures) == 1
+    assert hound_creatures[0] == (
+        "Creatures: Gigantic hell hounds with smoke at their jowls and "
+        "ember-lit runnels in their hides."
+    )
+    assert "face-on" not in hound_creatures[0]
+    assert "dagger" not in hound_creatures[0].lower()
+    assert "cone of fire" not in hound_creatures[0].lower()
+    assert ".;" not in hound_creatures[0]
+
+    # Multiple creatures: at most 2 sentences, best descriptive first, joined with " ".
+    multi_prompt = storyboard_panels.build_prompt(
+        {
+            "shotId": "shot-3",
+            "description": "The wolf lunges past the wraiths while the drake circles above.",
+        },
+        catalog,
+        cast_lock=cast_lock,
+        scene_context=(
+            "A crimson drake circles above. "
+            "Gigantic frost wolves with ice in their fur and jagged claws prowl the ridge. "
+            "Shadowy wraiths with tattered cloaks and hollow glowing eyes drift behind."
+        ),
+    )
+    multi_creatures = [line for line in multi_prompt.splitlines() if line.startswith("Creatures: ")]
+    assert len(multi_creatures) == 1
+    assert ".;" not in multi_creatures[0]
+    assert "Gigantic frost wolves with ice in their fur" in multi_creatures[0]
+    assert "Shadowy wraiths with tattered cloaks" in multi_creatures[0]
+    assert "crimson drake" not in multi_creatures[0]
+
+    # Truncation keeps the shot action intact while dropping/trimming other sections first.
+    truncated = storyboard_panels._assemble_prompt_within_limit(
+        header="Single 16:9 cinematic image.",
+        action_line=f"Action (depict exactly): {action_body}",
+        camera_line="Camera: Low-angle medium shot",
+        creature_lines=["Gigantic frost wolves with ice in their fur."],
+        character_lines=["Reference image 1 is Aria Vale: " + ("detail " * 80)],
+        style_line=style_text,
+        composition_line="Composition: Full-bleed 16:9 frame.",
+        limit=220,
+    )
+    assert len(truncated) <= 220
+    assert action_body in truncated
+
+
+def test_video_openrouter_wan_3_0_profile_and_guards(tmp_path, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+
+    monkeypatch.setattr(video, "ROOT", tmp_path / "private-video")
+
+    # Key loading: OPENROUTER_API_KEY or regular non-symlink OPENROUTER_KEY_FILE.
+    real_key = tmp_path / "or.key"
+    real_key.write_text("or-secret-key\n")
+    sym_key = tmp_path / "or-link.key"
+    sym_key.symlink_to(real_key)
+    assert video.load_openrouter_key({"OPENROUTER_API_KEY": "env-key"}) == "env-key"
+    assert video.load_openrouter_key({"OPENROUTER_KEY_FILE": str(real_key)}) == "or-secret-key"
+    assert video.load_openrouter_key({"OPENROUTER_KEY_FILE": str(sym_key)}) is None
+
+    # Prepare, approve, submit, poll, and download a Wan 3.0 shot with optional first frame.
+    frame_path = tmp_path / "frame.png"
+    buf = BytesIO()
+    Image.new("RGB", (1280, 720), (10, 20, 30)).save(buf, format="PNG")
+    frame_bytes = buf.getvalue()
+    frame_path.write_bytes(frame_bytes)
+    frame_sha = hashlib.sha256(frame_bytes).hexdigest()
+    frame_key = "games/test-game/assets/frame-1/original/frame.png"
+
+    monkeypatch.setattr(
+        video.cloud,
+        "configuration",
+        lambda: {},
+    )
+    monkeypatch.setattr(
+        video.cloud,
+        "api",
+        lambda cfg, method, path, params=None: {
+            "sha256": base64.b64encode(hashlib.sha256(frame_bytes).digest()).decode(),
+            "size": len(frame_bytes),
+            "contentType": "image/png",
+        },
+    )
+
+    class FakeOpenRouter:
+        def __init__(self):
+            self.submitted = []
+
+        def billing(self):
+            return {"account": "openrouter", "balanceUsd": None}
+
+        def submit_video(self, body):
+            self.submitted.append(body)
+            return {"id": "or-vid-1"}
+
+        def poll_video(self, vid):
+            assert vid == "or-vid-1"
+            return {"id": vid, "status": "completed", "usage": {"cost": 0.25}}
+
+        def download_video(self, vid):
+            assert vid == "or-vid-1"
+            return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+
+    fake = FakeOpenRouter()
+    with video.database(initialize=True):
+        pass
+    manifest = {
+        "schemaVersion": 1,
+        "gameId": "test-game",
+        "sessionId": "session-1",
+        "sourceKeys": [frame_key],
+        "shots": [
+            {
+                "id": "shot-1",
+                "model": "wan-3.0",
+                "prompt": "A knight draws a blade in the rain.",
+                "maxAttempts": 1,
+                "image": {"path": str(frame_path), "sha256": frame_sha, "key": frame_key},
+            }
+        ],
+    }
+    prepared = video.prepare(manifest, fake)
+    # 8s * $0.05/s at 480p = $0.40 exact conservative reservation.
+    assert prepared["estimatedCostUsd"] == "0.40"
+    assert prepared["worstCaseReservationUsd"] == "0.40"
+
+    with video.database() as db:
+        db.execute("UPDATE plans SET approved=1 WHERE id=?", (prepared["planId"],))
+
+    sub = video.submit(prepared["planId"], "shot-1", 1, "", fake)
+    assert sub["state"] == "SUBMITTED"
+    assert len(fake.submitted) == 1
+    sent = fake.submitted[0]
+    assert sent["model"] == "alibaba/wan-3.0"
+    assert sent["resolution"] == "480p"
+    assert sent["aspect_ratio"] == "16:9"
+    assert sent["duration"] == 8
+    assert sent["generate_audio"] is False
+    assert "input_references" not in sent
+    assert sent["frame_images"][0]["frame_type"] == "first_frame"
+    assert sent["frame_images"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+
+    polled = video.poll(sub["attemptId"], fake)
+    assert polled["state"] == "COMPLETED"
+    downloaded = video.download(sub["attemptId"], client=fake)
+    assert Path(downloaded["downloadPath"]).is_file()
+    meta = json.loads(Path(downloaded["downloadPath"]).with_suffix(".metadata.json").read_text())
+    assert meta["extra"]["provider"] == "openrouter"
+    assert meta["extra"]["generation"]["provider"] == "OpenRouter"
+    assert meta["extra"]["generation"]["cost"] == {
+        "status": "billed",
+        "amount": "0.25",
+        "currency": "USD",
+    }

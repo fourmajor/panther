@@ -9,10 +9,13 @@ claimed job resets the wait. The longest wait stays under the pipeline watcher's
 import json
 import os
 from pathlib import Path
+import sys
 import time
 
 FIRST_WAIT = 60
 LONGEST_WAIT = 600
+SLEEP_CHUNK = 15
+PAUSE_DRIFT_SECONDS = 60
 STATE_FILE = "idle-backoff.json"
 
 
@@ -21,6 +24,40 @@ def idle_wait(idle_polls):
     if idle_polls <= 0:
         return 0
     return min(LONGEST_WAIT, FIRST_WAIT * 2 ** (idle_polls - 1))
+
+
+def sleep(
+    seconds,
+    *,
+    chunk=SLEEP_CHUNK,
+    pause_threshold=PAUSE_DRIFT_SECONDS,
+    monotonic=None,
+    wall=None,
+    sleeper=None,
+    log=None,
+):
+    """Sleep up to ``seconds`` in short chunks, returning early after a VM pause/host suspend."""
+    if seconds <= 0:
+        return False
+    monotonic = time.monotonic if monotonic is None else monotonic
+    wall = time.time if wall is None else wall
+    sleeper = time.sleep if sleeper is None else sleeper
+    start_mono = monotonic()
+    start_wall = wall()
+    deadline = start_mono + seconds
+    while True:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return False
+        sleeper(min(chunk, remaining))
+        drift = (wall() - start_wall) - (monotonic() - start_mono)
+        if drift >= pause_threshold:
+            message = f"Resumed after ~{int(round(drift))} s pause; polling now."
+            if log is not None:
+                log(message)
+            else:
+                print(message, file=sys.stderr, flush=True)
+            return True
 
 
 def _read(root):

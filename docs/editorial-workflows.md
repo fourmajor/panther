@@ -89,12 +89,14 @@ auto-submit preproduction packets, or replace subscription-backed planning with 
 ### Video model selection policy
 
 Session cuts follow plan 14, audio-first, per `docs/ai-video-process.md`.
-On-screen dialogue shots use Seedance 2.5 driven by the locked line audio; every other shot uses
-MiniMax H3 Max. A full session cut is 8–16 shots of 2–12 seconds and 60–90 seconds. One take per
-shot; a re-roll needs a named defect and a shot never exceeds 3 takes. Kling 3 Pro is a per-shot
+Both on-screen dialogue shots (audio-driven) and scene shots (`generate_audio: false`) use Wan 3.0
+(`alibaba/wan-3.0`, OpenRouter, 480p default, $0.05/s, min 2 s). MiniMax H3 Max, Seedance 2.5, and
+Nano Banana 2.1 were disqualified on 2026-12-15 because they softened or refused legal content. A
+full session cut is 8–16 shots of 2–12 seconds and 60–90 seconds. One take per shot; a re-roll needs
+a named defect and a shot never exceeds 3 takes. Kling 3 Pro is an explicit non-default per-shot
 override (`PANTHER_VIDEO_MODEL` can name one, and a shot `model` wins). Start frames and reference
-sheets come from an OpenRouter image model; a Blender render is allowed. `tools/ai-video` enforces
-the $9 session budget before every paid call.
+sheets come from Runware FLUX.2 [klein] 4B (`runware:400@4`); a Blender render is allowed.
+`tools/ai-video` enforces the $9 session budget before every paid call.
 Earlier comparison clips used other profiles; do not relabel them.
 
 This policy guides agents preparing executable video plans after preproduction. The existing
@@ -408,7 +410,14 @@ now takes an exclusive lock on `~/.local/state/panther/cli-refresh.lock` and rea
 again inside that lock before refreshing. Recovery from a token that was already invalidated is
 `panther login`. There is no API-key fallback for this worker. When its Panther sign-in is expired,
 missing, or refused, the long-running worker prints the error and exits non-zero (exit code 3) so a
-supervisor can sign in again and restart it. Transient network errors still back off and retry.
+supervisor can sign in again and restart it. Transient network errors back off and retry, logging
+the underlying exception class or auth error code (without tokens, headers, or URLs); if no
+successful Panther API round-trip (heartbeat or claim poll) occurs for
+`PANTHER_WORKER_MAX_UNREACHABLE_SECONDS` (default `900`; set to `0` to disable), the idle poll loop
+logs the elapsed time and exits with code `75` (`EX_TEMPFAIL`) so an external supervisor restarts it.
+In-progress stages are never interrupted by this check. Idle, claim-backoff, and config-retry waits
+sleep in short chunks (up to 15 s) and wake immediately to poll/heartbeat if wall-clock time jumps
+ahead of monotonic time by at least 60 s (for example after a VM pause/resume).
 
 Browser room transcription produces an unreviewed `BrowserTranscript`, with unassigned speakers
 and window-boundary timestamps. It can be selected explicitly for editorial creation. Preserve its raw evidence, capture
@@ -416,6 +425,7 @@ warnings and unassigned speaker identities; never invent player attribution. Lat
 identification belongs in a separate annotated version. See [browser recording](browser-recording.md).
 
 For an unattended trigger that replaces a periodic polling routine, see [editorial watch](../tools/editorial-watch/README.md).
+To run `panther editorial worker` as a Linux user systemd service on a home server with remote SSH request handoff, see [systemd editorial worker](../ops/editorial-worker/systemd/README.md).
 
 ## Browser creation requests (workflow 3)
 
@@ -488,8 +498,9 @@ private names or title guesses. This projection applies immediately across all e
 records without deleting or rewriting technical evidence; old jobs retain their pinned context.
 The source indexes themselves keep their existing version and complete-inventory requirement.
 
-Scene types guide planning with the standing per-shot model policy: action recommends Kling
-3 Pro, dialogue recommends Seedance 2.5, and other shots use MiniMax H3 Max.
+Scene types guide planning with the standing per-shot model policy: both dialogue (audio-driven)
+and scene shots default to Wan 3.0 (`alibaba/wan-3.0`, OpenRouter, 480p default, $0.05/s, min 2 s),
+with Kling 3 Pro available as an explicit non-default override.
 Travel/map scenes require actual map/location evidence and preserve unknown geography.
 These recommendations never authorize spending. Planning metadata preserves the exact
 `sceneRef` and episode/scene IDs, while its envelope preserves full scene/cast snapshots.

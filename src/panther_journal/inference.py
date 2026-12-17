@@ -186,6 +186,24 @@ def pending(root):
     return sorted(found, key=lambda item: item.get("createdAt") or 0)
 
 
+def read_request(root, rid):
+    """Read one request's metadata, prompt text, parsed schema, and optional image path."""
+    directory = Path(root) / rid
+    if not (directory / "request.json").is_file() or "/" in rid or rid.startswith("."):
+        raise ValueError(f"Unknown request {rid}")
+    record = _record(directory)
+    prompt_text = (directory / record["prompt"]).read_text(encoding="utf-8")
+    schema_obj = json.loads((directory / record["schema"]).read_text(encoding="utf-8"))
+    return {
+        **record,
+        "dir": str(directory),
+        "prompt": prompt_text,
+        "schema": schema_obj,
+        "answer": str(directory / record["answer"]),
+        "image": str(directory / record["image"]) if record.get("image") else None,
+    }
+
+
 def submit_answer(root, rid, source):
     """Validate a written answer against its request schema and install it atomically."""
     directory = Path(root) / rid
@@ -196,3 +214,22 @@ def submit_answer(root, rid, source):
     value = validate_answer(source, json.loads((directory / "schema.json").read_text()))
     _write(directory / "answer.json", json.dumps(value, ensure_ascii=False))
     return directory / "answer.json"
+
+
+def submit_answer_bytes(root, rid, raw):
+    """Validate answer JSON bytes (e.g. from stdin) via a private temp file and install atomically."""
+    directory = Path(root) / rid
+    if not (directory / "request.json").is_file() or "/" in rid or rid.startswith("."):
+        raise ValueError(f"Unknown request {rid}")
+    if _record(directory).get("status") == "answered":
+        raise ValueError(f"Request {rid} is already answered")
+    if len(raw) > ANSWER_LIMIT:
+        raise ValueError(f"answer.json is larger than {ANSWER_LIMIT} bytes")
+    tmp = directory / f".answer-stdin-{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+        return submit_answer(root, rid, tmp)
+    finally:
+        tmp.unlink(missing_ok=True)

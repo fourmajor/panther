@@ -10,7 +10,7 @@ STAGES = [s for branch in ("correction", "novel", "video") for s in PLAN[branch]
 
 BRIEFS = {
     "video-audio-script": "Write the audio script the whole cut is timed from: a numbered line table with lineId, speaker (a pinned character entity ID, or narrator), the exact words, delivery direction, target seconds and the source fact or chapter passage each line comes from. Mark each line as on-screen dialogue (lip-synced) or narration (voice-over). Spoken lines total 45–75 seconds for a 60–90 second cut. Cast each speaker with a designed synthetic voice (a named Gemini TTS voice plus style direction) and keep it for every line; never clone or imitate a real player, celebrity or other real person. Add a music cue sheet (sections, mood, tempo, where it ducks under speech). Trusted tools then synthesize, Whisper-align and master the mix at -14 LUFS; picture is cut to that locked audio, never the other way round.",
-    "video-cast-lock": "Lock the visible cast before any shot is planned. For each on-screen character give the pinned portrait keys, a reference-sheet request (face-on head and shoulders plus front, three-quarter and back full-length views on neutral grey, in the game's painted portrait style, never photoreal) and an identity block: one short paragraph of visible facts (age, build, face, hair, facial hair, skin, costume layers and colours, signature props, handedness) that is pasted verbatim into every prompt showing them. Lock recurring locations and hero props the same way. Describe only what the pinned portraits and sources support; list gaps as uncertainties instead of inventing them.",
+    "video-cast-lock": "Lock the visible cast before any shot is planned. For each on-screen character give the pinned portrait keys, a reference-sheet request (face-on head and shoulders plus front, three-quarter and back full-length views on neutral grey, in the game's visual style, generated with Runware FLUX.2 klein 4B) and an identity block: one short paragraph of visible facts (age, build, face, hair, facial hair, skin, costume layers and colours, signature props, handedness) that is pasted verbatim into every prompt showing them. Lock recurring locations and hero props the same way. Describe only what the pinned portraits and sources support; list gaps as uncertainties instead of inventing them.",
     "video-source-brief": "Preprocess optional transcript sources against the user's creative brief and pinned cast. Select only story-relevant events, dialogue, character actions, setting and explicit continuity facts; exclude table chatter, irrelevant rules discussions and audit/provenance documents. Return sourceFacts with exact sourceKey and source-local segmentIndex for each extracted fact plus explicit uncertainty; quote dialogue only when that source actually contains it. Keep factual evidence, creative direction and proposed inventions distinct. With no transcripts, sourceFacts MUST be empty: work from the creative brief and explicit character/background references, without fabricating a transcript, recording session or supposed dialogue evidence. Describe the coherent proposed scene, cast and factual gaps in markdown. Do not generate media or authorize spending.",
     "novel-options": "Develop three genuinely distinct narrative approaches within the brief (POV, opening, emphasis, structure), compare tradeoffs, and choose one against explicit craft criteria. Create an original voice/style bible and a fact-versus-invention ledger. Do not average options into generic prose or imitate a named living writer. This is creative exploration, not factual correction.",
     "novel-continuity": "Audit the revised chapter against the corrected transcript and pinned game evidence: names, character knowledge, geography, chronology, possessions, injuries, goals and consequential events. Check distinct character voices, POV drift, cliches, repetitive AI phrasing and overexplained themes. Produce a concrete continuity/style ledger and targeted copyedit instructions; don't erase deliberate creative choices merely for uniformity.",
@@ -27,7 +27,7 @@ BRIEFS = {
     "novel-proof": "Check the copyedited Markdown reading proof, including headings, paragraph breaks and dialogue punctuation. If revisionFeedback exists, revise the actual candidate chapter to address it. Return the COMPLETE final chapter alone in markdown, with proof notes and invention disclosures separately in decisions/uncertainties. This is a digital manuscript proof, not a claim of typeset print proofing.",
     "novel-chapter": "Independently quality-check the supplied candidate chapter (the latest revision, taking precedence over older priorStages) against the novel brief and continuity notes. The raw transcript is not in this prompt. Require compelling scene-level storytelling, coherent POV, resolved developmental issues, faithful consequential outcomes, and disclosed inventions. The title field becomes the published chapter title: use the story's concise literary title, never an audit, assessment, delivery or review label. Return pass/fail with actionable reasons; do not rewrite the chapter in this review. Rejection triggers an automatic actual manuscript revision and fresh audit, not a human approval request.",
     "video-shot-list": "Build the shot book on the locked audio script: ordered shots with stable shot IDs, scene ID and durationSeconds that together cover the line table in order. Begin every description with the lineIds it covers, its master-timeline start and end seconds and its kind (dialogue with the one visible speaker, or non-dialogue), then shot size, angle, lens intent, camera movement, one action per timed beat, lighting/color, continuity and source refs. Cut on line or music-section boundaries. Name visible characters by their cast-lock identity. Include normalized 0..1 subject positions for schematic storyboards.",
-    "video-storyboards": "These panels are the first-frame board: each panel describes the composed opening frame to generate from the painted reference sheets. Review shot-book coverage and specify storyboard panels using the SAME shot IDs and durations. Each panel must include sceneId, shotId, durationSeconds, description, camera, color, subjects [{label,x,y}]. Describe framing, action direction and transitions. Trusted code renders schematic SVG panels; these are blocking boards, not finished concept art.",
+    "video-storyboards": "These panels are the first-frame board: each panel describes the composed opening frame to generate with Runware FLUX.2 klein 4B from the character reference sheets. Review shot-book coverage and specify storyboard panels using the SAME shot IDs and durations. Each panel must include sceneId, shotId, durationSeconds, description, camera, color, subjects [{label,x,y}]. Describe framing, action direction and transitions. Trusted code renders schematic SVG panels; these are blocking boards, not finished concept art.",
     "video-preflight": "Independently review the whole preproduction package for story/scene/shot coverage, timing, visual consistency, sound/VFX dependencies, rights and practical feasibility. Distinguish planning completeness from production approval. Video generation MUST remain blocked pending human discussion of provider/model, budget, rights and final plan. No approval can be inferred from passing this review.",
 }
 
@@ -98,11 +98,11 @@ BRIEFS["video-source-brief"] += (
 BRIEFS["video-generation-packets"] += (
     " Include coherent structured scene and cast information from the pinned revisions in each packet."
     " Keep the same character identity, appearance selection and wardrobe across shots unless an explicit source supports a change."
-    " Route each shot by kind: an on-screen dialogue shot is Seedance 2.5 reference-to-video driven by its"
-    " locked line audio; every other shot is MiniMax H3 Max image-to-video at 768P with its own audio off."
+    " Route each shot by kind: an on-screen dialogue shot is Wan 3.0 at 480P driven by its"
+    " locked line audio; every other shot is Wan 3.0 at 480P with its own audio off."
     " Paste the cast-lock identity block of every visible character verbatim into the prompt and attach"
-    " the painted reference sheet; never use photoreal identity images."
-    " Start frames are generated by an OpenRouter image model from the reference sheets; a Blender render is allowed."
+    " the character reference sheet."
+    " Start frames and cast sheets are generated with Runware FLUX.2 klein 4B from the reference sheets; a Blender render is allowed."
     " Plan one take per shot. A re-roll is allowed only for a named defect (lip sync, identity,"
     " hands or anatomy, wrong action, artefact) and a shot never exceeds 3 takes."
     " Travel/map shots must cite actual map and location references, not invented geography."
@@ -173,7 +173,7 @@ for _stage in ('video-shot-list', 'video-storyboards', 'video-generation-packets
     BRIEFS[_stage] += (
         " The locked master mix sets the cut: a full session cut runs 60–90 seconds in 8 to 16 shots,"
         " each 2 to 12 seconds, and every shot is timed to the line table, never the other way round."
-        " Dialogue shots hold exactly one visible speaker's line on Seedance 2.5; other shots use H3 Max at 768P."
+        " Dialogue shots hold exactly one visible speaker's line on Wan 3.0 at 480P; other shots also use Wan 3.0 at 480P with native audio off."
         " One take per shot; up to two re-rolls only for a named defect, never more than 3 takes."
         " The whole session render, re-rolls included, stays within the $9 session budget."
         " Use timed beats within an item; avoid asking a take to perform several unclear simultaneous"
@@ -181,7 +181,7 @@ for _stage in ('video-shot-list', 'video-storyboards', 'video-generation-packets
         " visible cast, relative size and screen positions, one clear physical action per timed beat with a"
         " start and end, exact prop ownership, setting/time, consistent lighting/palette and mood."
         " Express emotion as observable gaze, posture or movement. Bind character appearance to the cast-lock"
-        " identity blocks and painted reference sheets, and apply the same game visual style across all items."
+        " identity blocks and Runware FLUX.2 klein reference sheets, and apply the same game visual style across all items."
         " Include relevant setting/story continuity, not the whole cast or unrelated plot. Separate narration"
         " from on-screen speech. Starting frames depict the composed shot, never a portrait contact sheet."
         " Specify acceptance checks for lip sync, visible cast, costume, hands, props, geography and source outcomes."
@@ -189,6 +189,6 @@ for _stage in ('video-shot-list', 'video-storyboards', 'video-generation-packets
 
 BRIEFS["video-preflight"] += (
     " Check the plan against the audio-first rules: every on-screen line has exactly one dialogue shot,"
-    " every visible character has a cast-lock identity block and painted reference sheet, the shot timings"
+    " every visible character has a cast-lock identity block and reference sheet, the shot timings"
     " match the line table, and a worst-case render (3 takes per shot) is reported against the $9 session budget."
 )

@@ -1,5 +1,7 @@
 # Local fal video comparison
 
+> **2026-12-15:** MiniMax H3 Max and Seedance (all variants) are disqualified and unselectable because they refused or softened legal content; Wan 3.0 (`alibaba/wan-3.0` via OpenRouter at 480p) is the default scene video model.
+
 > **2026-11-12:** the Veo profiles were removed (fal drops Veo on 2026-11-17). Veo passages below are
 > history only; the `veo-*` CLI models no longer exist. Session cuts follow `docs/ai-video-process.md`.
 

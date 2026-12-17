@@ -15,8 +15,8 @@ SESSION/
 
 ```sh
 python3 tools/ai-video/ai_video.py validate SESSION          # schema, routing, identity blocks, cost
-python3 tools/ai-video/ai_video.py sheet SESSION endrik      # painted reference sheet from the portraits
-python3 tools/ai-video/ai_video.py frame SESSION S03         # composed first frame
+python3 tools/ai-video/ai_video.py sheet SESSION endrik      # reference sheet from the portraits (Runware FLUX.2 klein 4B)
+python3 tools/ai-video/ai_video.py frame SESSION S03         # composed first frame (Runware FLUX.2 klein 4B)
 python3 tools/ai-video/ai_video.py take SESSION S03          # first take
 python3 tools/ai-video/ai_video.py review SESSION S03 1 --reject lip-sync
 python3 tools/ai-video/ai_video.py take SESSION S03 --defect lip-sync    # re-roll: named defect, max 3 takes
@@ -30,7 +30,7 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 ```json
 {
   "budgetUsd": 9.0, "fps": 24, "size": "1280x720", "output": "session.mp4",
-  "style": "the painted game-portrait style",
+  "style": "the game's visual style",
   "master": {"mix": "audio/mix.wav"},
   "cast": {"hero": {"identity": "One paragraph of visible facts...", "sheet": "cast/hero.png",
                     "portraits": ["refs/hero-portrait.png"]}},
@@ -44,26 +44,18 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 }
 ```
 
-- Shots are contiguous on the master timeline, 2–12 s each. `kind` sets the default model:
-  - `dialogue` and `scene` default to **Muse Video 2** (`muse-video-2`, Meta Model API, $0.08/s at 720p, native audio, first-frame or up to 4 cast reference sheets, and optional dialogue `audio_urls`). Input video references are blocked so the $0.16/s edit rate cannot trigger silently.
-  - Explicit per-shot `model` overrides:
-    - `seedance-2.5` (OpenRouter `bytedance/seedance-2.5`) for audio-locked lip-sync fallback on dialogue shots.
-    - `h3-max` (OpenRouter `minimax/hailuo-3-max`) for 480p ($0.05/s) or 768p ($0.08/s) scene shots.
-    - `wan-2.2-runpod` (**RunPod Serverless ComfyUI Wan 2.2 I2V**, Apache 2.0, **uncensored** — zero safety checker, ~$0.08–$0.12/shot on A100/H100 Serverless, $0 when idle).
+- Shots are contiguous on the master timeline, 2–12 s each. `kind` sets the default model, and a shot may explicitly set `model`:
+  - **`muse-video-2`** (default for `dialogue` and `scene`, Meta Model API `https://api.meta.ai/v1`, 720p, $0.08/s, min 4 s): native synchronized audio, first-frame `image_url` or up to 4 cast-sheet `image_urls`, plus optional `audio_urls` for dialogue shots. Never sends billable input video (`videoUrl`/`videoUrls` is refused because input video doubles billing to $0.16/s).
+  - **`wan-3.0`** (explicit override for `dialogue` or `scene`, OpenRouter `alibaba/wan-3.0`, 480p default at $0.05/s or 720p at $0.10/s, min 2 s): for dialogue shots sends `input_references` (`audio_url` plus up to 3 cast-sheet `image_url` references downscaled to `<=1024px`) and no `frame_images`; for scene shots sends optional `frame_images` (`generate_audio: false`).
+  - **`wan-2.2-runpod`** (explicit override for uncensored/gore `scene` shots, RunPod Serverless ComfyUI `wan-2.2-i2v`, Apache 2.0, zero safety checker, 720p/480p, 2–12 s, `4k+1` frames): runs on your RunPod Serverless endpoint (`RUNPOD_WAN_ENDPOINT_ID`) using `runpod_wan22_workflow.json` (or `SESSION/runpod-workflow.json`), settling to actual `(executionTime + delayTime) * RUNPOD_GPU_USD_PER_S`.
   - `still` is a slow push-in on the first frame and costs nothing beyond the image.
+  Disqualified models (`h3-max`, `seedance-2.5`) are refused as unknown models.
+- Cast sheets and first frames use Runware FLUX.2 [klein] 4B (`runware:400@4`, 1280x720 PNG,
+  worst-case ledger reservation $0.005/call).
 - A line's `start` is where its clip begins on the master (the speech start minus the clip's lead-in).
 - `validate` refuses a prompt that lacks the identity block of any listed cast member, and a dialogue
   shot whose speaker isn't visible.
-- Muse Video 2 and Seedance bill at least 4 s; H3 bills at least 5 s; RunPod Wan 2.2 bills active GPU seconds. The cut trims to the shot length.
-
-## Provider keys & RunPod Wan 2.2 setup
-
-- **Muse Video 2 (primary):** set `META_API_KEY` (or `META_KEY_FILE`; optional `META_API_BASE`, default `https://api.meta.ai/v1`).
-- **OpenRouter (cast sheets, frames, Seedance/H3 overrides):** set `OPENROUTER_API_KEY` (or `OPENROUTER_KEY_FILE`).
-- **RunPod Serverless Wan 2.2 (uncensored / gore cuts):**
-  1. Deploy a RunPod Serverless endpoint from a ComfyUI Wan 2.2 I2V worker template (e.g. `runpod-workers/worker-comfyui` with `wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors`, `umt5_xxl_fp8_e4m3fn_scaled.safetensors`, `wan_2.1_vae.safetensors`, and `ComfyUI-VideoHelperSuite`) on **A100 80GB** or **H100 80GB** with **0 active workers** (scales to $0 when idle).
-  2. Set `RUNPOD_API_KEY` (or `RUNPOD_KEY_FILE`) and `RUNPOD_WAN_ENDPOINT_ID` (optional `RUNPOD_GPU_USD_PER_S`, default `0.00076` for A100 80GB Serverless).
-  3. Set `"model": "wan-2.2-runpod"` on any gore/action shots (or override the workflow graph via `SESSION/runpod-workflow.json`).
+- Muse Video 2 bills at least 4 s; Wan 3.0 bills at least 2 s. The cut trims to the shot length.
 
 ## Guards
 
@@ -73,7 +65,11 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 - **Takes.** The first take needs no reason. A re-roll needs a named defect that review has recorded
   (`lip-sync`, `identity`, `hands-anatomy`, `wrong-action`, `artefact`, `continuity`, `camera`).
   Three takes is the hard maximum.
-- **Keys.** Keys are read only from env vars or key files and are never printed.
+- **Keys.** All key files must be regular, non-symlink files and are never printed:
+  - Meta Muse Video 2: `META_API_KEY` or `META_KEY_FILE` (optional `META_API_BASE`).
+  - RunPod Serverless Wan 2.2: `RUNPOD_API_KEY` or `RUNPOD_KEY_FILE`, plus `RUNPOD_WAN_ENDPOINT_ID` (optional `RUNPOD_GPU_USD_PER_S`, default `0.00076`).
+  - OpenRouter Wan 3.0: `OPENROUTER_API_KEY` or `OPENROUTER_KEY_FILE`.
+  - Runware cast sheets & first frames: `PANTHER_RUNWARE_KEY_FILE` (preferred) or `RUNWARE_API_KEY`.
 
 ## Sync
 

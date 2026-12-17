@@ -20,9 +20,9 @@ session's artifacts in S3, never in this repository.
 | 1 | Source brief | editorial `video-source-brief` | story-relevant facts with transcript citations |
 | 2 | Audio script | editorial `video-audio-script` | line table (lineId, speaker, exact words, delivery, dialogue or narration), voice cast, music cue sheet |
 | 3 | Audio lock | trusted tools | TTS clips, Whisper word timings, procedural score, master mix at -14 LUFS, `timing.json` |
-| 4 | Cast lock | editorial `video-cast-lock` + image model | painted reference sheet and identity block per visible character |
+| 4 | Cast lock | editorial `video-cast-lock` + Runware FLUX.2 [klein] 4B | reference sheet and identity block per visible character |
 | 5 | Shot book | editorial `video-shot-list` + `video-generation-packets` | shots on the master timeline, each with lineIds, kind, cast, prompt |
-| 6 | First frames and board | editorial `video-storyboards` + image model | one composed first frame per shot; `video-preflight` checks the package |
+| 6 | First frames and board | editorial `video-storyboards` + Runware FLUX.2 [klein] 4B | one composed first frame per shot; `video-preflight` checks the package |
 | 7 | Generate, sync, cut, review | `tools/ai-video` | takes, review notes, the cut with the master mix laid back |
 
 Stage 3 reuses `tools/procedural-video` (`voices`, `build-timing`, `score-engine`, `mix`). The audio is
@@ -31,17 +31,20 @@ the shot book; never stretch picture to cover it.
 
 ## Routing
 
-| Shot kind | Model | Why |
+| Shot / asset kind | Model | Why |
 |---|---|---|
-| Primary (scene & dialogue) | **Muse Video 2** (Meta Model API `muse-video-2`, `META_API_KEY`) | Arena #1 quality at \$0.08/s (720p, 4–30s), native audio, multi-image character sheets (`image_urls`), and dialogue audio references (`audio_urls`). Never sends billable video inputs (`\$0.16/s` trap avoided). |
-| Explicit dialogue override | Seedance 2.5 reference-to-video (OpenRouter `bytedance/seedance-2.5`) | Fallback audio-driven lip-sync model when needed (requires painted reference sheets). |
-| Explicit budget scene override | MiniMax H3 Max image-to-video (OpenRouter `minimax/hailuo-3-max`) | \$0.05/s (480p) – \$0.08/s (768p) image-to-video fallback. |
-| Uncensored / gore shots | **Wan 2.2 I2V** on **RunPod Serverless** (`wan-2.2-runpod`, `RUNPOD_API_KEY` + `RUNPOD_WAN_ENDPOINT_ID`) | Open-weights Apache 2.0 ComfyUI worker with zero safety checker (~\$0.08–\$0.12/shot on A100/H100 Serverless, \$0 when idle). |
+| Primary video (dialogue & scene shots) | Meta **Muse Video 2** (`muse-video-2`, Meta Model API, 720p, $0.08/s, min 4 s) | Top Arena Video quality at $0.08/s with native synchronized audio, first-frame or multi-image references (`image_url` / up to 4 `image_urls`), and optional `audio_urls` for dialogue. Refuses billable input video (`videoUrl`/`videoUrls` would add $0.08/s). Pre-flight moderation failures return HTTP 400 at $0 charge; outputs carry Meta's invisible Content Seal watermark. |
+| Budget / alternate audio-driven shots (`"model": "wan-3.0"`) | Alibaba **Wan 3.0** (OpenRouter `alibaba/wan-3.0`, 480p $0.05/s or 720p $0.10/s, min 2 s) | Dialogue sends `input_references` (`audio_url` plus up to 3 cast-sheet `image_url` references `<=1024px`, no `frame_images`); scene shots send `frame_images` (`generate_audio: false`). |
+| Uncensored / gore scene shots (`"model": "wan-2.2-runpod"`) | Open-weights **Wan 2.2 14B I2V** on **RunPod Serverless** (Apache 2.0, zero safety checker, ~$0.08–$0.14/shot, $0 idle) | Complete control with zero content refusal or softening on graphic combat/gore. Uses `tools/ai-video/runpod_wan22_workflow.json` (`4k+1` frames) and settles against actual RunPod GPU-seconds under the same session ledger. |
+| Cast reference sheets & first frames | Runware **FLUX.2 [klein] 4B** (`runware:400@4`, `1280x720`, PNG, ~$0.002/image) | Fast, low-cost, supports up to 4 reference images (`<=512px`), no refusals on legal content. |
 
-Seedance rejects photoreal human images as possible real people. Reference sheets and first frames
-therefore use the game's painted portrait style, and H3 shots use the same style so the cut matches.
-OpenRouter accepts only HTTPS audio URLs, so stage 7 presigns the line clip from the session bucket.
-Veo was removed on 2026-11-12. Wan 3.0 rushed the line, and Gemini Omni refused the realistic first frame.
+Owner policy: any model that refuses or softens legal content (gore, violence, realistic faces) is
+disqualified. Seedance 2.5, MiniMax H3 Max (all variants, fal or OpenRouter), and Google Nano Banana
+2.1 (`google/gemini-nano-banana-2.1`) were removed on 2026-12-15 because they softened or refused legal
+content. Because no default model rejects realistic faces anymore, the earlier painted-only /
+never-photoreal reference rule is retired. OpenRouter accepts only HTTPS audio URLs, so stage 7
+presigns the line clip from the session bucket. Veo was removed on 2026-11-12, and Gemini Omni
+refused the realistic first frame.
 
 ## Identity block
 
@@ -63,7 +66,35 @@ identity block of any visible cast member.
 `tools/ai-video` keeps a ledger per session. Before every paid call it reserves the estimate and refuses
 if `spent + reserved + estimate` would pass the cap. The default cap is $9.00, and only an explicit owner
 decision raises it. After the call the actual cost replaces the reservation; a failed job settles at $0
-when the provider reports no charge. The ledger lives with the session artifacts.
+when the provider reports no charge. Alibaba's output content check can still fail a take with
+`DataInspectionFailed` / `"Green net check rejected video (output)"`; such takes are recorded as
+`rejected` with the provider message verbatim and settle to the reported cost (or the reservation when
+cost is unknown), with no automatic retry or fallback to another model. The ledger lives with the session artifacts.
+
+## Storyboard panel images (gated off by default)
+
+During `video-storyboards`, the editorial worker can optionally draw a cheap JPEG panel for each shot
+instead of showing only the inline stick-figure SVG sketch. This is **disabled by default**; enable it on
+the editorial worker host with `PANTHER_STORYBOARD_PANEL_IMAGES=1` plus
+`PANTHER_RUNWARE_KEY_FILE=<path to key file on the editorial worker host>` (a regular, non-symlink file
+containing the Runware API key; `RUNWARE_API_KEY` is accepted as an env fallback when `PANTHER_RUNWARE_KEY_FILE`
+is unset). No AWS Lambda or CDK stack needs this key.
+
+- **Provider, model & settings**: Runware FLUX.2 [klein] 9B (`runware:400@2`) via `POST https://api.runware.ai/v1`
+  at `1280x720`, `steps=4`, `JPG` output, with safety checks explicitly off
+  (`"safety": {"checkContent": false, "blockContent": false}`), and up to 4 cast-lock reference images
+  downscaled to `<=512px` long side and sent as data URIs.
+- **Cost & cap** (as of 2026-12-15): ~$0.003 per panel (up to ~$0.00403; $0.00273 measured at `1280x720`,
+  4 steps with one reference), or ~$0.05–$0.06 for a typical 16–20 shot storyboard. Spending is hard-capped
+  at `$0.75` per storyboard by default
+  (`PANTHER_STORYBOARD_PANEL_CAP_USD`); before each call, if `spent + $0.005` (worst-case per-panel estimate)
+  would exceed the cap, generation stops and remaining shots stay without `frameKey`. Actual `cost` from the
+  Runware response is tracked when present, and uncertain outcomes (timeouts, 5xx) count the `$0.005`
+  worst-case estimate conservatively.
+- **Failure & fallback**: One attempt per panel, no paid retry and no fallback to any other model. Any
+  missing key, error, refusal, NSFW flag, missing reference, cap hit, or disabled flag leaves `frameKey`
+  unset so the episode page falls back to the inline stick-figure SVG sketch; the `video-storyboards` stage
+  never fails because of panel generation.
 
 ## Sync and cut
 

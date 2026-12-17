@@ -5,9 +5,11 @@ import copy
 import hashlib
 import html
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import sys
 import time
 import uuid
 
@@ -23,6 +25,8 @@ from panther_journal.editorial_contract import (
     apply_corrections,
     voice_profile_proposals,
 )
+
+logger = logging.getLogger(__name__)
 
 # The observed CLI turn/start transport rejects prompts above 1,048,576 characters.
 PROMPT_LIMIT = 1_000_000
@@ -2221,6 +2225,33 @@ def process(config, root, claim):
             payload["storyboardKey"] = upload(
                 config, board, job, "storyboard", "creative-reimagining", sources, suffix
             )
+            from panther_journal import storyboard_panels
+
+            if storyboard_panels.is_enabled():
+                try:
+                    payload["storyboardPanels"] = storyboard_panels.generate_panels(
+                        report["shots"],
+                        config=config,
+                        job=job,
+                        folder=folder,
+                        run_suffix=suffix,
+                        catalog=evidence.get("catalog"),
+                        cast_lock=prior.get("video-cast-lock"),
+                        source_brief=prior.get("video-source-brief"),
+                        shot_list=prior.get("video-shot-list"),
+                        storyboard_markdown=report.get("markdown"),
+                        heartbeat=heartbeat,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Storyboard panel generation failed for job %s: %s",
+                        job.get("jobId"),
+                        type(exc).__name__,
+                    )
+                    payload["storyboardPanels"] = {
+                        "status": "failed",
+                        "error": type(exc).__name__,
+                    }
             cursor = 0.0
             payload["animaticTimeline"] = []
             for shot in report["shots"]:
@@ -2363,6 +2394,9 @@ def _require_inference():
 
 
 AUTH_FAILURE_EXIT = 3
+UNREACHABLE_EXIT = 75
+MAX_UNREACHABLE_ENV = "PANTHER_WORKER_MAX_UNREACHABLE_SECONDS"
+DEFAULT_MAX_UNREACHABLE_SECONDS = 900
 _AUTH_FAILURE_MARKERS = (
     "panther login",
     "sign in",
@@ -2383,6 +2417,30 @@ def claim_backoff(failures):
     return min(900, 60 * 2 ** max(0, failures - 1))
 
 
+def _max_unreachable_seconds():
+    raw = os.environ.get(MAX_UNREACHABLE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MAX_UNREACHABLE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_MAX_UNREACHABLE_SECONDS
+    return max(0.0, value)
+
+
+def _check_unreachable(last_contact, max_unreachable):
+    if max_unreachable <= 0:
+        return
+    elapsed = time.monotonic() - last_contact
+    if elapsed >= max_unreachable:
+        click.echo(
+            f"Worker exiting: no successful Panther API contact for {int(elapsed)} s; "
+            "a supervisor should restart it.",
+            err=True,
+        )
+        raise SystemExit(UNREACHABLE_EXIT)
+
+
 @editorial.command("worker")
 @click.option("--work-dir", type=click.Path(path_type=Path), required=True)
 @click.option("--once", is_flag=True)
@@ -2401,10 +2459,13 @@ def worker(work_dir, once):
     os.environ.setdefault(inference.REQUESTS_ENV, str(root / "agent-requests"))
     refused = 0
     idle = 0
+    max_unreachable = _max_unreachable_seconds()
+    log_err = lambda message: click.echo(message, err=True)
     with lock(root, "worker.lock"):
         if once and not worker_backoff.due(root):
             # Idle backoff across one-shot timer ticks; any claimed stage resets it.
             return
+        last_contact = time.monotonic()
         while True:
             try:
                 config = cloud.configuration()
@@ -2415,14 +2476,19 @@ def worker(work_dir, once):
                     raise
                 if auth_failure(exc.format_message()):
                     raise SystemExit(AUTH_FAILURE_EXIT)
-                time.sleep(900)
+                _check_unreachable(last_contact, max_unreachable)
+                worker_backoff.sleep(900, log=log_err)
                 continue
+            heartbeat_ok = False
             try:
                 cloud.api(config, "POST", "/workflows/heartbeat", json={"worker": "editorial"})
             except click.ClickException as exc:
                 click.echo(str(exc), err=True)
                 if not once and auth_failure(exc.format_message()):
                     raise SystemExit(AUTH_FAILURE_EXIT)
+            else:
+                heartbeat_ok = True
+                last_contact = time.monotonic()
             try:
                 claim = cloud.api(
                     config, "POST", "/editorial-jobs/claim", json={"workflowVersion": PLAN["version"]}
@@ -2434,11 +2500,16 @@ def worker(work_dir, once):
                 if auth_failure(exc.format_message()):
                     click.echo(exc.format_message(), err=True)
                     raise SystemExit(AUTH_FAILURE_EXIT)
-                refused += 1
-                wait = claim_backoff(refused)
+                _check_unreachable(last_contact, max_unreachable)
+                if heartbeat_ok:
+                    wait = claim_backoff(1)
+                else:
+                    refused += 1
+                    wait = claim_backoff(refused)
                 click.echo(f"Claim refused ({exc.format_message()}); retrying in {wait}s.", err=True)
-                time.sleep(wait)
+                worker_backoff.sleep(wait, log=log_err)
                 continue
+            last_contact = time.monotonic()
             refused = 0
             if claim["task"]:
                 lease = {
@@ -2458,11 +2529,12 @@ def worker(work_dir, once):
                     _report_failure(config, lease, str(exc), deterministic=False)
                 except Exception as exc:
                     _report_failure(config, lease, f"{type(exc).__name__}: {exc}", deterministic=False)
+                last_contact = time.monotonic()
             if once:
                 worker_backoff.record(root, bool(claim["task"]))
                 return
             idle = 0 if claim["task"] else idle + 1
-            time.sleep(worker_backoff.idle_wait(idle) if idle else 5)
+            worker_backoff.sleep(worker_backoff.idle_wait(idle) if idle else 5, log=log_err)
 
 
 def _worker_running(root):
@@ -2502,17 +2574,36 @@ def agent_requests(work_dir):
     }, indent=2))
 
 
+@editorial.command("agent-request")
+@click.option("--work-dir", type=click.Path(path_type=Path), required=True)
+@click.option("--request", "request_id", required=True)
+def agent_request(work_dir, request_id):
+    """Print one pending editorial request as JSON, including prompt text, schema, and image path."""
+    from panther_journal import inference
+
+    root = work_dir.expanduser().resolve() / "agent-requests"
+    try:
+        payload = inference.read_request(root, request_id)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(payload, indent=2))
+
+
 @editorial.command("agent-answer")
 @click.option("--work-dir", type=click.Path(path_type=Path), required=True)
 @click.option("--request", "request_id", required=True)
-@click.option("--file", "source", type=click.Path(path_type=Path, exists=True), required=True)
+@click.option("--file", "source", required=True, help="Path to answer JSON, or '-' to read from stdin.")
 def agent_answer(work_dir, request_id, source):
     """Validate an answer against its request's schema.json and hand it to the waiting worker."""
     from panther_journal import inference
 
     root = work_dir.expanduser().resolve() / "agent-requests"
     try:
-        installed = inference.submit_answer(root, request_id, source)
+        if source == "-":
+            raw = sys.stdin.buffer.read(inference.ANSWER_LIMIT + 1)
+            installed = inference.submit_answer_bytes(root, request_id, raw)
+        else:
+            installed = inference.submit_answer(root, request_id, Path(source))
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps({"accepted": True, "answer": str(installed)}))

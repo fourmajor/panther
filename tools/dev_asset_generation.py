@@ -9,8 +9,8 @@ IMAGE_MODELS = ('gpt-image-2.6-flare', 'gpt-image-2')
 CURATED_FAL_IMAGES = (('fal-ai/flux-pro/v1.1', 'FLUX 1.1 Pro'),)
 CURATED_OPENAI_IMAGES = (('gpt-image-2.6-flare', 'GPT Image 2.6 Flare'), ('gpt-image-2', 'GPT Image 2'))
 IMAGE_TYPES = {'image', 'map', 'blueprint', 'location', 'portrait'}
-CURATED_VIDEO_MODELS = ('h3-max', 'kling-3-pro')
-VIDEO_MODELS = ('h3-max', 'kling-3-pro', 'h3-max-image', 'kling-3-pro-image')
+CURATED_VIDEO_MODELS = ('wan-3.0', 'kling-3-pro')
+VIDEO_MODELS = ('wan-3.0', 'kling-3-pro', 'kling-3-pro-image')
 
 
 def options(store, game):
@@ -33,7 +33,31 @@ def options(store, game):
     image_model = image_models[0]['id']
     types = [{'id': kind, 'name': kind.title(), 'available': live['images'], 'models': image_models, 'defaultModel': image_model, 'styles': styles, 'defaultStyle': settings['game'].get('visualStyle')} for kind in ('image', 'map', 'blueprint', 'location', 'portrait')]
     video_prices = (store.get('model-pricing', VIDEO_PRICE_ID) or {}).get('prices', {})
-    types.append({'id': 'video', 'name': 'Video', 'available': live['video'], 'models': [{'id': model, 'name': {'h3-max': 'MiniMax H3 Max', 'kling-3-pro': 'Kling 3 Pro'}[model], 'inputs': {'optionalInitialImage': True, 'duration': 8, 'aspectRatio': '16:9'}, 'provider': 'fal', 'providerBasePrice': video_prices.get(video.PROFILES[model]['endpoint']), 'providerImageBasePrice': video_prices.get(video.PROFILES[model + '-image']['endpoint']), 'priceEstimate': cost_estimates.fal(model, video.payload({'model': model, 'prompt': 'Price estimate only'}))} for model in CURATED_VIDEO_MODELS], 'defaultModel': CURATED_VIDEO_MODELS[0], 'styles': styles, 'defaultStyle': settings['game'].get('visualStyle')})
+    video_options = []
+    for model in CURATED_VIDEO_MODELS:
+        if model == 'wan-3.0':
+            video_options.append({
+                'id': model,
+                'name': 'Wan 3.0 (480p)',
+                'inputs': {'optionalInitialImage': True, 'duration': 8, 'aspectRatio': '16:9'},
+                'provider': 'OpenRouter',
+                'priceEstimate': cost_estimates.openrouter(
+                    model, video.payload({'model': model, 'prompt': 'Price estimate only'})
+                ),
+            })
+        else:
+            video_options.append({
+                'id': model,
+                'name': {'kling-3-pro': 'Kling 3 Pro'}[model],
+                'inputs': {'optionalInitialImage': True, 'duration': 8, 'aspectRatio': '16:9'},
+                'provider': 'fal',
+                'providerBasePrice': video_prices.get(video.PROFILES[model]['endpoint']),
+                'providerImageBasePrice': video_prices.get(video.PROFILES[model + '-image']['endpoint']),
+                'priceEstimate': cost_estimates.fal(
+                    model, video.payload({'model': model, 'prompt': 'Price estimate only'})
+                ),
+            })
+    types.append({'id': 'video', 'name': 'Video', 'available': live['video'], 'models': video_options, 'defaultModel': CURATED_VIDEO_MODELS[0], 'styles': styles, 'defaultStyle': settings['game'].get('visualStyle')})
     try:
         voices = store.narration_voices()['voices'] if live['narration'] else []
     except Exception:
@@ -80,7 +104,7 @@ def submit(store, body):
             raise ValueError('Choose an initialized character from this game')
     media = 'video' if kind == 'video' else 'audio' if kind == 'narration' else 'text' if kind == 'text' else 'image'
     if media == 'video':
-        default = 'h3-max'
+        default = 'wan-3.0'
     elif media == 'audio':
         default = 'eleven_v3'
     elif media == 'text':
@@ -90,6 +114,9 @@ def submit(store, body):
         if default in {'gpt-image-1', 'gpt-image-1.5', 'gpt-image-1-mini'}:
             default = 'gpt-image-2.6-flare'
     model = body.get('model', default)
+    from panther_journal import video
+    if media == 'video':
+        video.check_not_disqualified(model, use_click=False)
     from dev_fal_image_catalog import selected
     fal_contract = selected(store, model) if media == 'image' and isinstance(model, str) else None
     choices = VIDEO_MODELS if media == 'video' else tuple(dict.fromkeys((default, *IMAGE_MODELS))) if media == 'image' else (default,)
@@ -109,7 +136,7 @@ def submit(store, body):
         return store.asset_generation_view(existing)
     # A deliberately selected starting image pins this family's executable image endpoint.
     # Existing explicit variants and all historical immutable requests remain valid.
-    if media == 'video' and inputs.get('initialImageKey') and model in CURATED_VIDEO_MODELS:
+    if media == 'video' and inputs.get('initialImageKey') and model in CURATED_VIDEO_MODELS and (model + '-image') in VIDEO_MODELS:
         model += '-image'
     job = {**body, 'schemaVersion': 2, 'request': request, 'mediaType': media, 'model': model, 'visualStyle': style if media in {'video', 'image'} else None, 'jobId': identity, 'status': 'QUEUED', 'message': None, 'createdAt': int(time.time()), 'assetKey': None, 'generationAuthorized': True, 'inputRefs': [], 'sourceKeys': []}
     if fal_contract:
@@ -120,7 +147,7 @@ def submit(store, body):
         if inputs.get('duration', 8) != 8 or type(inputs.get('duration', 8)) is not int or inputs.get('aspectRatio', '16:9') != '16:9':
             raise ValueError('This video model supports eight seconds at 16:9')
         image = inputs.get('initialImageKey')
-        if model.endswith('-image') != bool(image):
+        if not video.PROFILES[model].get('optionalImage') and model.endswith('-image') != bool(image):
             raise ValueError('Choose an initial image for an image-to-video model only')
         if image:
             job['imagePin'] = pin(store, game, image)

@@ -130,3 +130,13 @@ def test_gpt_image_2_6_flare_usage_and_fallback_estimates():
     assert fallback['amount'] == '0.044'
     assert fallback['scope'] == 'image-output'
     assert fallback['rateAsOf'] == '2026-12-06'
+
+
+def test_openrouter_wan_3_0_estimate():
+    est = cost_estimates.openrouter('wan-3.0', {'duration': 8, 'resolution': '480p'})
+    assert est is not None
+    assert est['amount'] == '0.4'
+    assert est['currency'] == 'USD'
+    assert est['rateAsOf'] == '2026-12-15'
+    assert est['evidence']['inputs']['model'] == 'alibaba/wan-3.0'
+    assert est['evidence']['inputs']['usdPerSecond'] == '0.05'
