@@ -73,8 +73,8 @@ DIALOGUE_MODELS = {"muse-video-2", "wan-3.0"}
 STILL_ZOOM = 0.06  # a still shot pushes in 6% over its length
 MODELS = {
     "muse-video-2": {
-        "provider": "meta",
-        "id": "muse-video-2",
+        "provider": "openrouter",
+        "id": "meta/muse-video-2",
         "durations": range(4, 31),
         "usd_per_s": {"720p": 0.08},
         "default": "720p",
@@ -533,13 +533,12 @@ def wan_frame_count(seconds, fps=16):
 
 
 def muse_video_body(session, book, shot):
-    """Meta Model API payload for Muse Video 2 ($0.08/s output; never sends billable video inputs)."""
+    """OpenRouter payload for Meta Muse Video 2 ($0.08/s 720p; input_references only, never billable video inputs)."""
     if shot.get("videoUrl") or shot.get("videoUrls"):
         raise Refused(
-            f"{shot['id']}: Muse Video 2 bills input video at $0.08/s extra; use first-frame or reference images instead"
+            f"{shot['id']}: Muse Video 2 bills input video at $0.08/s extra; use reference images instead"
         )
     res = resolution(shot)
-    frame = Path(session) / "frames" / f"{shot['id']}.png"
     body = {
         "model": MODELS["muse-video-2"]["id"],
         "prompt": shot["prompt"],
@@ -548,22 +547,27 @@ def muse_video_body(session, book, shot):
         "aspect_ratio": "16:9",
         "generate_audio": True,
     }
-    if frame.exists() and not shot.get("useReferenceSheets"):
-        body["image_url"] = data_url(frame)
-    else:
-        sheets = [
-            data_url(Path(session) / book["cast"][c]["sheet"])
-            for c in shot.get("cast", [])
-            if book["cast"][c].get("sheet") and (Path(session) / book["cast"][c]["sheet"]).exists()
-        ][:4]
-        if sheets:
-            body["image_urls"] = sheets
+    refs = []
     if shot["kind"] == "dialogue":
         urls_path = Path(session) / "audio-urls.json"
         if urls_path.exists():
             urls = json.loads(urls_path.read_text())
             if shot["id"] in urls:
-                body["audio_urls"] = [urls[shot["id"]]]
+                refs.append({"type": "audio_url", "audio_url": {"url": urls[shot["id"]]}})
+    img_paths = []
+    frame = Path(session) / "frames" / f"{shot['id']}.png"
+    if frame.exists() and not shot.get("useReferenceSheets"):
+        img_paths.append(frame)
+    for cid in shot.get("cast", []):
+        sheet = book["cast"][cid].get("sheet")
+        if sheet:
+            sp = Path(session) / sheet
+            if sp.exists() and sp not in img_paths:
+                img_paths.append(sp)
+    for p in img_paths[:4]:
+        refs.append({"type": "image_url", "image_url": {"url": ref_data_url(p, max_long_side=1024)}})
+    if refs:
+        body["input_references"] = refs
     return body
 
 

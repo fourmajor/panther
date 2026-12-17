@@ -1017,10 +1017,12 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch)
     make_png(tmp_path / "frames/b.png", size=(1280, 720))
     (tmp_path / "audio-urls.json").write_text(json.dumps({"a": "https://example.invalid/a.wav"}))
 
-    # Muse Video 2 default payload: attaches audio_urls on dialogue, refuses billable videoUrl.
+    # Muse Video 2 default OpenRouter payload: uses input_references (audio_url + image_url), never frame_images or videoUrl.
     muse_body = ai.video_body(tmp_path, book, book["shots"][0])
-    assert muse_body["model"] == "muse-video-2" and muse_body["resolution"] == "720p"
-    assert muse_body["audio_urls"] == ["https://example.invalid/a.wav"]
+    assert muse_body["model"] == "meta/muse-video-2" and muse_body["resolution"] == "720p"
+    assert "frame_images" not in muse_body
+    assert muse_body["input_references"][0] == {"type": "audio_url", "audio_url": {"url": "https://example.invalid/a.wav"}}
+    assert any(r["type"] == "image_url" for r in muse_body["input_references"])
     with pytest.raises(ai.Refused, match="input video"):
         ai.video_body(tmp_path, book, {**book["shots"][1], "videoUrl": "https://example.invalid/in.mp4"})
 
