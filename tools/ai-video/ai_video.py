@@ -1025,6 +1025,8 @@ def cut(session, book, out=None):
         "yuv420p",
         "-c:a",
         "aac",
+        "-ar",
+        "48000",
         "-b:a",
         "192k",
         "-shortest",
