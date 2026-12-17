@@ -19,11 +19,16 @@ const server = http.createServer((req, res) => {
 });
 (async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r)); const port = server.address().port;
-  const { browser, page, allowOrigin } = await launchPage();
+  const scale = Math.max(0.25, Math.min(1, Number(arg('--scale') || process.env.RENDER_SCALE || 1) || 1));
+  const webglBackend = args.includes('--gpu') ? 'gpu' : (process.env.WEBGL_BACKEND || 'swiftshader');
+  const { browser, page, allowOrigin } = await launchPage({
+    webglBackend,
+    viewport: { width: Math.round(1920 * scale), height: Math.round(1080 * scale), deviceScaleFactor: 1 },
+  });
   allowOrigin(`http://127.0.0.1:${port}`);
   const errs = []; page.on('console', m => { const t = m.text(); if (m.type() === 'error' || /THREE|WebGL|shader|^\[build\]/i.test(t)) { if (errs.length < 30) console.log('[page]', t.slice(0, 600)); errs.push(t); } }); page.on('pageerror', e => { console.log('[pageerror]', e.message, (e.stack || '').split('\n').slice(0, 4).join(' | ')); process.exit(1); });
   const sessionParam = SES.dir.startsWith(root + path.sep) ? SES.rel : '__session';
-  await page.goto(`http://127.0.0.1:${port}/scene/index.html?session=${encodeURIComponent(sessionParam)}${arg('--closeups') ? '&mode=closeups' : ''}`, { waitUntil: 'load' });
+  await page.goto(`http://127.0.0.1:${port}/scene/index.html?session=${encodeURIComponent(sessionParam)}${scale < 0.99 ? `&scale=${scale}` : ''}${arg('--closeups') ? '&mode=closeups' : ''}`, { waitUntil: 'load' });
   await page.waitForFunction('window.READY===true', { timeout: 300000 });
   const info = await page.evaluate(() => ({ dur: window.DURATION, frames: window.FRAMES, fps: window.TIMING.fps, output: window.TIMING.output, gl: (() => { const g = document.createElement('canvas').getContext('webgl2'); const e = g.getExtension('WEBGL_debug_renderer_info'); return e ? g.getParameter(e.UNMASKED_RENDERER_WEBGL) : 'n/a'; })() }));
   console.log(`ready: ${info.dur.toFixed(2)}s, ${info.frames} frames, GL: ${info.gl}`);

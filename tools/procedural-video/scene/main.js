@@ -6,15 +6,16 @@ import { clamp, sstep, ease } from './util.js';
 import { makeSpeech } from './lipsync.js';
 import { loadStyle, applyStyle } from './style.js';
 
-const W = 1920, H = 1080;
+const QS = new URLSearchParams(location.search), MODE = QS.get('mode') || 'film';   // mode=closeups builds only the session's close-up studio
+const SCALE = clamp(Number(QS.get('scale')) || 1, 0.25, 1);
+const W = Math.round(1920 * SCALE), H = Math.round(1080 * SCALE);
 const TM = await (await fetch('../out/timing.json')).json();
 const ENV = await fetch('../out/envelopes.json').then(r => r.ok ? r.json() : null).catch(() => null), speech = makeSpeech(TM, ENV);
 const canvas = document.getElementById('c');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(1); renderer.setSize(W, H, false); renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap; renderer.toneMapping = THREE.NoToneMapping;
-const post = new Post(renderer, W, H);
-const SESSION = new URLSearchParams(location.search).get('session') || TM.session;
-const QS = new URLSearchParams(location.search), MODE = QS.get('mode') || 'film';   // mode=closeups builds only the session's close-up studio
+const post = new Post(renderer, W, H, { draft: SCALE < 0.99 });
+const SESSION = QS.get('session') || TM.session;
 const STYLE = await loadStyle({ session: SESSION });
 if (STYLE) applyStyle(STYLE);
 const SMOD = await import(`../${SESSION}/scene/index.js`), sets = MODE === 'closeups' ? {} : await SMOD.buildSets(renderer, STYLE);

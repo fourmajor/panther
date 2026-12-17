@@ -34,6 +34,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 API = "https://openrouter.ai/api/v1"
+META_API_DEFAULT = "https://api.meta.ai/v1"
+RUNPOD_API_DEFAULT = "https://api.runpod.ai/v2"
+RUNPOD_DEFAULT_GPU_USD_PER_S = 0.00076  # RunPod Serverless A100 80GB (~$2.74/hr)
+RUNPOD_EST_GPU_S_PER_VIDEO_S = 18.0
+RUNPOD_EST_COLD_START_S = 15.0
 DEFAULT_CAP_USD = 9.00
 MAX_TAKES = 3
 DEFECTS = {
@@ -47,20 +52,37 @@ DEFECTS = {
 }
 IMAGE_MODEL = "google/gemini-nano-banana-2.1"
 IMAGE_EST_USD = 0.05
-ROUTES = {"dialogue": "seedance-2.5", "scene": "h3-max", "still": None}
+ROUTES = {"dialogue": "muse-video-2", "scene": "muse-video-2", "still": None}
+DIALOGUE_MODELS = {"muse-video-2", "seedance-2.5"}
 STILL_ZOOM = 0.06  # a still shot pushes in 6% over its length
 MODELS = {
+    "muse-video-2": {
+        "provider": "meta",
+        "id": "muse-video-2",
+        "durations": range(4, 31),
+        "usd_per_s": {"720p": 0.08},
+        "default": "720p",
+    },
     "seedance-2.5": {
+        "provider": "openrouter",
         "id": "bytedance/seedance-2.5",
         "durations": range(4, 31),
         "sizes": {"480p": "854x480", "720p": "1280x720"},
         "default": "480p",
     },
     "h3-max": {
+        "provider": "openrouter",
         "id": "minimax/hailuo-3-max",
         "durations": range(5, 16),
         "usd_per_s": {"480p": 0.05, "768p": 0.08},
         "default": "768p",
+    },
+    "wan-2.2-runpod": {
+        "provider": "runpod",
+        "id": "wan-2.2-i2v",
+        "durations": range(2, 13),
+        "sizes": {"480p": "832x480", "720p": "1280x720"},
+        "default": "720p",
     },
 }
 SEEDANCE_USD_PER_TOKEN = 0.0000107
@@ -92,8 +114,10 @@ def route(shot):
     model = shot.get("model") or ROUTES[shot["kind"]]
     if model not in MODELS:
         raise Refused(f"{shot['id']}: unknown model {model}")
-    if shot["kind"] == "dialogue" and model != "seedance-2.5":
-        raise Refused(f"{shot['id']}: dialogue shots use Seedance 2.5 (audio-driven lip sync)")
+    if shot["kind"] == "dialogue" and model not in DIALOGUE_MODELS:
+        raise Refused(
+            f"{shot['id']}: dialogue shots require an audio-capable model ({', '.join(sorted(DIALOGUE_MODELS))})"
+        )
     return model
 
 
@@ -109,6 +133,16 @@ def resolution(shot):
     return shot.get("resolution") or (MODELS[route(shot)]["default"] if route(shot) else None)
 
 
+def runpod_gpu_rate():
+    raw = os.environ.get("RUNPOD_GPU_USD_PER_S", "").strip()
+    if not raw:
+        return RUNPOD_DEFAULT_GPU_USD_PER_S
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        raise Refused("RUNPOD_GPU_USD_PER_S must be a positive number")
+    return val
+
+
 def estimate(shot):
     """Conservative USD estimate for one take."""
     if route(shot) is None:
@@ -117,6 +151,11 @@ def estimate(shot):
     if model == "seedance-2.5":
         w, h = (int(v) for v in MODELS[model]["sizes"][res].split("x"))
         return round(w * h * 24 * seconds / 1024 * SEEDANCE_USD_PER_TOKEN * 1.02, 4)
+    if model == "wan-2.2-runpod":
+        # Conservative RunPod Serverless GPU time estimate (compute + cold-start headroom, 25% margin).
+        res_mult = 1.0 if res == "720p" else 0.55
+        gpu_s = (seconds * RUNPOD_EST_GPU_S_PER_VIDEO_S * res_mult) + RUNPOD_EST_COLD_START_S
+        return round(gpu_s * runpod_gpu_rate() * 1.25, 4)
     return round(MODELS[model]["usd_per_s"][res] * seconds, 4)
 
 
@@ -280,28 +319,65 @@ def check_take(state, shot_id, defect):
 # ---------- OpenRouter ----------
 
 
-def api_key():
-    key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    if not key and os.environ.get("OPENROUTER_KEY_FILE"):
-        key = Path(os.environ["OPENROUTER_KEY_FILE"]).read_text().strip()
+def _secret_env(var, file_var, label):
+    key = os.environ.get(var, "").strip()
+    if not key and os.environ.get(file_var):
+        key = Path(os.environ[file_var]).read_text().strip()
     if not key:
-        raise Refused("Set OPENROUTER_API_KEY or OPENROUTER_KEY_FILE")
+        raise Refused(f"Set {var} or {file_var} ({label})")
     return key
 
 
-def call(method, path, body=None, raw=False):
+def api_key():
+    return _secret_env("OPENROUTER_API_KEY", "OPENROUTER_KEY_FILE", "OpenRouter")
+
+
+def meta_api_key():
+    return _secret_env("META_API_KEY", "META_KEY_FILE", "Meta Model API (Muse Video 2)")
+
+
+def runpod_api_key():
+    return _secret_env("RUNPOD_API_KEY", "RUNPOD_KEY_FILE", "RunPod Serverless")
+
+
+def runpod_endpoint_id():
+    ep = os.environ.get("RUNPOD_WAN_ENDPOINT_ID", "").strip()
+    if not ep:
+        raise Refused("Set RUNPOD_WAN_ENDPOINT_ID to your RunPod Serverless Wan 2.2 endpoint ID")
+    return ep
+
+
+def _http_call(base_url, token, method, path, body=None, raw=False, label="API"):
+    url = path if path.startswith("https://") else base_url.rstrip("/") + path
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(
-        API + path,
+        url,
         method=method,
-        data=json.dumps(body).encode() if body else None,
-        headers={"Authorization": "Bearer " + api_key(), "Content-Type": "application/json"},
+        data=json.dumps(body).encode() if body is not None else None,
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=300) as r:
             data = r.read()
     except urllib.error.HTTPError as e:
-        raise Refused(f"OpenRouter {e.code}: {e.read()[:400].decode(errors='replace')}") from None
+        raise Refused(f"{label} {e.code}: {e.read()[:400].decode(errors='replace')}") from None
     return data if raw else json.loads(data)
+
+
+def call(method, path, body=None, raw=False):
+    return _http_call(API, api_key(), method, path, body=body, raw=raw, label="OpenRouter")
+
+
+def meta_call(method, path, body=None, raw=False):
+    base = os.environ.get("META_API_BASE", META_API_DEFAULT).strip() or META_API_DEFAULT
+    return _http_call(base, meta_api_key(), method, path, body=body, raw=raw, label="Meta API")
+
+
+def runpod_call(method, path, body=None, raw=False):
+    base = os.environ.get("RUNPOD_API_BASE", RUNPOD_API_DEFAULT).strip() or RUNPOD_API_DEFAULT
+    return _http_call(base, runpod_api_key(), method, path, body=body, raw=raw, label="RunPod")
 
 
 def data_url(path):
@@ -355,8 +431,98 @@ def window(session, book, shot):
     return out
 
 
+def wan_frame_count(seconds, fps=16):
+    """Wan 2.2 VAE requires 4k+1 frames (e.g., 81 frames for 5s @ 16fps)."""
+    raw = max(17, min(129, int(round(seconds * fps)) + 1))
+    return ((raw - 1 + 3) // 4) * 4 + 1
+
+
+def muse_video_body(session, book, shot):
+    """Meta Model API payload for Muse Video 2 ($0.08/s output; never sends billable video inputs)."""
+    if shot.get("videoUrl") or shot.get("videoUrls"):
+        raise Refused(
+            f"{shot['id']}: Muse Video 2 bills input video at $0.08/s extra; use first-frame or reference images instead"
+        )
+    res = resolution(shot)
+    frame = Path(session) / "frames" / f"{shot['id']}.png"
+    body = {
+        "model": MODELS["muse-video-2"]["id"],
+        "prompt": shot["prompt"],
+        "duration": billed_seconds(shot),
+        "resolution": res,
+        "aspect_ratio": "16:9",
+        "generate_audio": True,
+    }
+    if frame.exists() and not shot.get("useReferenceSheets"):
+        body["image_url"] = data_url(frame)
+    else:
+        sheets = [
+            data_url(Path(session) / book["cast"][c]["sheet"])
+            for c in shot.get("cast", [])
+            if book["cast"][c].get("sheet") and (Path(session) / book["cast"][c]["sheet"]).exists()
+        ][:4]
+        if sheets:
+            body["image_urls"] = sheets
+    if shot["kind"] == "dialogue":
+        urls_path = Path(session) / "audio-urls.json"
+        if urls_path.exists():
+            urls = json.loads(urls_path.read_text())
+            if shot["id"] in urls:
+                body["audio_urls"] = [urls[shot["id"]]]
+    return body
+
+
+def runpod_wan_body(session, book, shot, seed=None):
+    """RunPod Serverless ComfyUI payload for uncensored open-weights Wan 2.2 I2V (Apache 2.0)."""
+    res = resolution(shot)
+    w, h = (int(v) for v in MODELS["wan-2.2-runpod"]["sizes"][res].split("x"))
+    frames = wan_frame_count(billed_seconds(shot))
+    wf_path = Path(session) / "runpod-workflow.json"
+    if not wf_path.exists():
+        wf_path = Path(__file__).with_name("runpod_wan22_workflow.json")
+    raw_wf = wf_path.read_text()
+    neg = shot.get(
+        "negativePrompt",
+        "blurry, watermark, text overlay, deformed anatomy, static frame, low quality, plastic skin",
+    )
+    actual_seed = int(seed if seed is not None else (int(time.time() * 1000) & 0x7FFFFFFF))
+    wf = json.loads(raw_wf)
+    replacements = {
+        "__PROMPT__": shot["prompt"],
+        "__NEGATIVE_PROMPT__": neg,
+        "__WIDTH__": w,
+        "__HEIGHT__": h,
+        "__FRAMES__": frames,
+        "__SEED__": actual_seed,
+    }
+
+    def subst(node):
+        if isinstance(node, dict):
+            return {k: subst(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [subst(v) for v in node]
+        if isinstance(node, str) and node in replacements:
+            return replacements[node]
+        return node
+
+    payload = {"input": {"workflow": subst(wf)}}
+    frame = Path(session) / "frames" / f"{shot['id']}.png"
+    if frame.exists():
+        payload["input"]["images"] = [
+            {
+                "name": "start_frame.png",
+                "image": base64.b64encode(frame.read_bytes()).decode(),
+            }
+        ]
+    return payload
+
+
 def video_body(session, book, shot):
     model, res = route(shot), resolution(shot)
+    if model == "muse-video-2":
+        return muse_video_body(session, book, shot)
+    if model == "wan-2.2-runpod":
+        return runpod_wan_body(session, book, shot)
     frame = Path(session) / "frames" / f"{shot['id']}.png"
     body = {
         "model": MODELS[model]["id"],
@@ -391,10 +557,70 @@ def video_body(session, book, shot):
     return body
 
 
+def _download_bytes(url, token=None):
+    headers = {"Authorization": "Bearer " + token} if token else {}
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=300) as r:
+        return r.read()
+
+
+def _run_meta_take(body, poll, out):
+    job = meta_call("POST", "/videos", body)
+    job_id = job.get("id") or job.get("task_id")
+    if not job_id:
+        raise Refused("Meta API returned no video job id")
+    status = job
+    while status.get("status") not in {"completed", "succeeded", "failed", "cancelled", "expired"}:
+        time.sleep(poll)
+        status = meta_call("GET", f"/videos/{job_id}")
+    done = status.get("status") in {"completed", "succeeded"}
+    if done:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        video_url = status.get("video_url") or (status.get("output") or {}).get("url")
+        if video_url:
+            out.write_bytes(_download_bytes(video_url))
+        else:
+            out.write_bytes(meta_call("GET", f"/videos/{job_id}/content", raw=True))
+    cost = (status.get("usage") or {}).get("cost")
+    return job_id, ("completed" if done else status.get("status", "failed")), cost
+
+
+def _run_runpod_take(body, poll, out):
+    ep = runpod_endpoint_id()
+    job = runpod_call("POST", f"/{ep}/run", body)
+    job_id = job.get("id")
+    if not job_id:
+        raise Refused("RunPod returned no job id")
+    status = job
+    while status.get("status") not in {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"}:
+        time.sleep(poll)
+        status = runpod_call("GET", f"/{ep}/status/{job_id}")
+    done = status.get("status") == "COMPLETED"
+    exec_ms = float(status.get("executionTime") or 0)
+    delay_ms = float(status.get("delayTime") or 0)
+    cost = round(((exec_ms + delay_ms) / 1000.0) * runpod_gpu_rate(), 4) if done else 0.0
+    if done:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        payload = status.get("output") or {}
+        if isinstance(payload, dict) and payload.get("video_url"):
+            out.write_bytes(_download_bytes(payload["video_url"]))
+        elif isinstance(payload, dict) and payload.get("video_base64"):
+            out.write_bytes(base64.b64decode(payload["video_base64"]))
+        elif isinstance(payload, dict) and isinstance(payload.get("images"), list) and payload["images"]:
+            first = payload["images"][0]
+            raw = first.get("data") if isinstance(first, dict) else first
+            out.write_bytes(base64.b64decode(raw.split(",", 1)[-1]))
+        else:
+            raise Refused("RunPod job completed without video_url or video_base64 output")
+    return job_id, ("completed" if done else status.get("status", "failed").lower()), cost
+
+
 def run_take(session, book, shot_id, defect=None, poll=15):
     shot = next(s for s in book["shots"] if s["id"] == shot_id)
     if shot["kind"] == "still":
         raise Refused(f"{shot_id}: a still shot is rendered from its first frame; no take")
+    model = route(shot)
+    provider = MODELS[model]["provider"]
     body = video_body(session, book, shot)
     ledger = Ledger(session, book.get("budgetUsd", DEFAULT_CAP_USD))
     with locked(session):
@@ -402,7 +628,7 @@ def run_take(session, book, shot_id, defect=None, poll=15):
         check_take(state, shot_id, defect)
         n = len(state.get(shot_id, [])) + 1
         state.setdefault(shot_id, []).append(
-            {"take": n, "status": "submitting", "defectFixed": defect}
+            {"take": n, "status": "submitting", "model": model, "provider": provider, "defectFixed": defect}
         )
         takes_file(session).write_text(json.dumps(state, indent=1))
 
@@ -413,33 +639,59 @@ def run_take(session, book, shot_id, defect=None, poll=15):
             takes_file(session).write_text(json.dumps(fresh, indent=1))
 
     try:
-        entry = ledger.reserve(f"take {shot_id}#{n}", estimate(shot))
+        entry = ledger.reserve(f"take {shot_id}#{n} ({model})", estimate(shot))
     except Refused:
-        finish({"take": n, "status": "refused-budget", "defectFixed": defect})
+        finish({"take": n, "status": "refused-budget", "model": model, "provider": provider, "defectFixed": defect})
         raise
-    try:
-        job = call("POST", "/videos", body)
-    except Refused as error:
-        ledger.settle(entry, 0.0, status="rejected")
-        finish({"take": n, "status": "rejected", "error": str(error)[:300], "defectFixed": defect})
-        raise
-    while True:
-        time.sleep(poll)
-        status = call("GET", f"/videos/{job['id']}")
-        if status.get("status") in {"completed", "failed", "cancelled", "expired"}:
-            break
-    cost = (status.get("usage") or {}).get("cost")
     out = Path(session) / "takes" / shot_id / f"take-{n}.mp4"
-    record = {"take": n, "job": job["id"], "status": status["status"], "defectFixed": defect}
-    if status["status"] == "completed":
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(call("GET", f"/videos/{job['id']}/content?index=0", raw=True))
+    try:
+        if provider == "meta":
+            job_id, final_status, cost = _run_meta_take(body, poll, out)
+        elif provider == "runpod":
+            job_id, final_status, cost = _run_runpod_take(body, poll, out)
+        else:
+            job = call("POST", "/videos", body)
+            job_id = job["id"]
+            while True:
+                time.sleep(poll)
+                status = call("GET", f"/videos/{job_id}")
+                if status.get("status") in {"completed", "failed", "cancelled", "expired"}:
+                    break
+            final_status = status["status"]
+            cost = (status.get("usage") or {}).get("cost")
+            if final_status == "completed":
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(call("GET", f"/videos/{job_id}/content?index=0", raw=True))
+    except Refused as error:
+        ledger.settle(entry, 0.0, status="rejected", model=model, provider=provider)
+        finish(
+            {
+                "take": n,
+                "status": "rejected",
+                "model": model,
+                "provider": provider,
+                "error": str(error)[:300],
+                "defectFixed": defect,
+            }
+        )
+        raise
+    record = {
+        "take": n,
+        "job": job_id,
+        "model": model,
+        "provider": provider,
+        "status": final_status,
+        "defectFixed": defect,
+    }
+    if final_status == "completed":
         record["path"] = str(out.relative_to(session))
     ledger.settle(
         entry,
-        cost if cost is not None else (entry["estUsd"] if status["status"] == "completed" else 0.0),
-        job=job["id"],
-        status=status["status"],
+        cost if cost is not None else (entry["estUsd"] if final_status == "completed" else 0.0),
+        job=job_id,
+        model=model,
+        provider=provider,
+        status=final_status,
     )
     finish(record)
     return record

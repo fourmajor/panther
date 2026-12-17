@@ -44,16 +44,26 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 }
 ```
 
-- Shots are contiguous on the master timeline, 2–12 s each. `kind` sets the model:
-  - `dialogue` uses Seedance 2.5, driven by the shot's audio window, with up to three cast sheets as
-    references. A dialogue shot holds one visible speaker's consecutive lines.
-  - `scene` uses H3 Max.
+- Shots are contiguous on the master timeline, 2–12 s each. `kind` sets the default model:
+  - `dialogue` and `scene` default to **Muse Video 2** (`muse-video-2`, Meta Model API, $0.08/s at 720p, native audio, first-frame or up to 4 cast reference sheets, and optional dialogue `audio_urls`). Input video references are blocked so the $0.16/s edit rate cannot trigger silently.
+  - Explicit per-shot `model` overrides:
+    - `seedance-2.5` (OpenRouter `bytedance/seedance-2.5`) for audio-locked lip-sync fallback on dialogue shots.
+    - `h3-max` (OpenRouter `minimax/hailuo-3-max`) for 480p ($0.05/s) or 768p ($0.08/s) scene shots.
+    - `wan-2.2-runpod` (**RunPod Serverless ComfyUI Wan 2.2 I2V**, Apache 2.0, **uncensored** — zero safety checker, ~$0.08–$0.12/shot on A100/H100 Serverless, $0 when idle).
   - `still` is a slow push-in on the first frame and costs nothing beyond the image.
-  A `model` override is allowed for scene shots only.
 - A line's `start` is where its clip begins on the master (the speech start minus the clip's lead-in).
 - `validate` refuses a prompt that lacks the identity block of any listed cast member, and a dialogue
   shot whose speaker isn't visible.
-- H3 bills at least 5 s and Seedance at least 4 s. The cut trims to the shot length.
+- Muse Video 2 and Seedance bill at least 4 s; H3 bills at least 5 s; RunPod Wan 2.2 bills active GPU seconds. The cut trims to the shot length.
+
+## Provider keys & RunPod Wan 2.2 setup
+
+- **Muse Video 2 (primary):** set `META_API_KEY` (or `META_KEY_FILE`; optional `META_API_BASE`, default `https://api.meta.ai/v1`).
+- **OpenRouter (cast sheets, frames, Seedance/H3 overrides):** set `OPENROUTER_API_KEY` (or `OPENROUTER_KEY_FILE`).
+- **RunPod Serverless Wan 2.2 (uncensored / gore cuts):**
+  1. Deploy a RunPod Serverless endpoint from a ComfyUI Wan 2.2 I2V worker template (e.g. `runpod-workers/worker-comfyui` with `wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors`, `umt5_xxl_fp8_e4m3fn_scaled.safetensors`, `wan_2.1_vae.safetensors`, and `ComfyUI-VideoHelperSuite`) on **A100 80GB** or **H100 80GB** with **0 active workers** (scales to $0 when idle).
+  2. Set `RUNPOD_API_KEY` (or `RUNPOD_KEY_FILE`) and `RUNPOD_WAN_ENDPOINT_ID` (optional `RUNPOD_GPU_USD_PER_S`, default `0.00076` for A100 80GB Serverless).
+  3. Set `"model": "wan-2.2-runpod"` on any gore/action shots (or override the workflow graph via `SESSION/runpod-workflow.json`).
 
 ## Guards
 
@@ -63,7 +73,7 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 - **Takes.** The first take needs no reason. A re-roll needs a named defect that review has recorded
   (`lip-sync`, `identity`, `hands-anatomy`, `wrong-action`, `artefact`, `continuity`, `camera`).
   Three takes is the hard maximum.
-- **Key.** The OpenRouter key comes from `OPENROUTER_API_KEY` or `OPENROUTER_KEY_FILE` and is never printed.
+- **Keys.** Keys are read only from env vars or key files and are never printed.
 
 ## Sync
 

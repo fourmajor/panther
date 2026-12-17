@@ -33,8 +33,10 @@ the shot book; never stretch picture to cover it.
 
 | Shot kind | Model | Why |
 |---|---|---|
-| On-screen dialogue (one visible speaker, one line) | Seedance 2.5 reference-to-video (OpenRouter `bytedance/seedance-2.5`) | The only model in the bake-off that lip-syncs to supplied audio. The line clip goes in as an audio reference, with about 0.6 s of lead-in silence. |
-| Everything else | MiniMax H3 Max image-to-video (OpenRouter `minimax/hailuo-3-max`) | Strong holds and camera moves, cheaper per second, no speech needed |
+| Primary (scene & dialogue) | **Muse Video 2** (Meta Model API `muse-video-2`, `META_API_KEY`) | Arena #1 quality at \$0.08/s (720p, 4–30s), native audio, multi-image character sheets (`image_urls`), and dialogue audio references (`audio_urls`). Never sends billable video inputs (`\$0.16/s` trap avoided). |
+| Explicit dialogue override | Seedance 2.5 reference-to-video (OpenRouter `bytedance/seedance-2.5`) | Fallback audio-driven lip-sync model when needed (requires painted reference sheets). |
+| Explicit budget scene override | MiniMax H3 Max image-to-video (OpenRouter `minimax/hailuo-3-max`) | \$0.05/s (480p) – \$0.08/s (768p) image-to-video fallback. |
+| Uncensored / gore shots | **Wan 2.2 I2V** on **RunPod Serverless** (`wan-2.2-runpod`, `RUNPOD_API_KEY` + `RUNPOD_WAN_ENDPOINT_ID`) | Open-weights Apache 2.0 ComfyUI worker with zero safety checker (~\$0.08–\$0.12/shot on A100/H100 Serverless, \$0 when idle). |
 
 Seedance rejects photoreal human images as possible real people. Reference sheets and first frames
 therefore use the game's painted portrait style, and H3 shots use the same style so the cut matches.

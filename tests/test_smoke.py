@@ -980,12 +980,29 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path):
         ],
     }
     assert ai.validate(book)
-    assert ai.route(book["shots"][0]) == "seedance-2.5" and ai.route(book["shots"][1]) == "h3-max"
-    assert ai.billed_seconds(book["shots"][1]) == 5  # H3 bills at least 5 s; the cut trims
-    assert 0.50 < ai.estimate(book["shots"][0]) < 0.54 and ai.estimate(book["shots"][1]) == 0.4
+    assert ai.route(book["shots"][0]) == "muse-video-2" and ai.route(book["shots"][1]) == "muse-video-2"
+    assert ai.billed_seconds(book["shots"][1]) == 4  # Muse Video 2 bills at least 4 s; the cut trims
+    assert ai.estimate(book["shots"][0]) == 0.4 and ai.estimate(book["shots"][1]) == 0.32
+    # Explicit overrides keep Seedance 2.5, MiniMax H3 Max, and uncensored RunPod Wan 2.2 available
+    seedance = {**book["shots"][0], "model": "seedance-2.5"}
+    h3 = {**book["shots"][1], "model": "h3-max"}
+    wan = {**book["shots"][1], "model": "wan-2.2-runpod", "duration": 5}
+    assert ai.route(seedance) == "seedance-2.5" and 0.50 < ai.estimate(seedance) < 0.54
+    assert ai.route(h3) == "h3-max" and ai.billed_seconds(h3) == 5 and ai.estimate(h3) == 0.4
+    assert ai.route(wan) == "wan-2.2-runpod" and ai.wan_frame_count(5) == 81 and 0.05 < ai.estimate(wan) < 0.20
+    (tmp_path / "audio-urls.json").write_text(json.dumps({"a": "https://example.invalid/a.wav"}))
+    muse_body = ai.video_body(tmp_path, book, book["shots"][0])
+    assert muse_body["model"] == "muse-video-2" and muse_body["audio_urls"] == ["https://example.invalid/a.wav"]
+    with pytest.raises(ai.Refused, match="input video"):
+        ai.video_body(tmp_path, book, {**book["shots"][1], "videoUrl": "https://example.invalid/in.mp4"})
+    wan_body = ai.video_body(tmp_path, book, wan)
+    wf_nodes = wan_body["input"]["workflow"]
+    assert wf_nodes["5"]["inputs"]["text"] == wan["prompt"]
+    assert wf_nodes["7"]["inputs"]["length"] == 81 and wf_nodes["7"]["inputs"]["width"] == 1280
     for broken, message in (
         ({**book["shots"][1], "prompt": "He turns."}, "identity block"),
-        ({**book["shots"][0], "model": "h3-max"}, "Seedance"),
+        ({**book["shots"][0], "model": "h3-max"}, "audio-capable"),
+        ({**book["shots"][0], "model": "wan-2.2-runpod"}, "audio-capable"),
         ({**book["shots"][1], "start": 6}, "previous shot ends"),
         ({**book["shots"][1], "duration": 13}, "2-12"),
     ):

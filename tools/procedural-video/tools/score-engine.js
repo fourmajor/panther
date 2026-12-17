@@ -60,8 +60,62 @@ function wash(dur, vel = 0.4, o = {}) { const len = Math.floor(dur * SR), out = 
   for (let m = 0; m < 46; m++) { const fm = lo * Math.pow(hi / lo, rng()), p = rng() * TAU, a = 0.3 + rng(); for (let i = 0; i < len; i++) out[i] += a * Math.sin(TAU * fm * i / SR + p + 0.8 * Math.sin(TAU * fm * 0.503 * i / SR)); }
   const nz = new Float32Array(len); for (let i = 0; i < len; i++) nz[i] = rng() * 2 - 1; hp(nz, o.hpf ?? 1500);
   for (let i = 0; i < len; i++) { const u = i / len, e = u < peak ? Math.pow(u / peak, o.rise ?? 2) : Math.exp(-(u - peak) / (1 - peak) * 4); out[i] = (out[i] * 0.03 + nz[i] * (o.noise ?? 0.25)) * e * vel; } return out; }
+// ---------- procedural Foley / SFX (pure Node synthesis, no samples) ----------
+function sfxFire(dur, vel = 0.5, o = {}) {
+  const len = Math.floor(dur * SR), out = new Float32Array(len), rumble = new Float32Array(len), crack = new Float32Array(len);
+  for (let i = 0; i < len; i++) { const n = rng() * 2 - 1; rumble[i] = n; crack[i] = rng() < (o.crackle ?? 0.0022) ? (rng() * 2 - 1) * 4.5 : n * 0.14; }
+  lp(rumble, o.low ?? 240, 3); hp(crack, 1800);
+  const e = env(len, o.att ?? 0.25, o.rel ?? 0.45);
+  for (let i = 0; i < len; i++) { const t = i / SR, surge = 0.72 + 0.28 * Math.sin(TAU * 1.7 * t) * Math.sin(TAU * 0.43 * t); out[i] = (rumble[i] * 2.1 + crack[i] * 0.42) * e[i] * surge * vel; }
+  return out;
+}
+function sfxSteel(vel = 0.7, o = {}) {
+  const len = Math.floor((o.dur ?? 1.4) * SR), out = new Float32Array(len);
+  const modes = [1640, 2390, 3180, 4610, 6120, 8240];
+  for (let m = 0; m < modes.length; m++) { const fm = modes[m] * (o.pitch ?? 1) * (0.97 + 0.06 * rng()), dec = (0.55 / (1 + m * 0.5)) * (o.ring ?? 1), p = rng() * TAU;
+    for (let i = 0; i < len; i++) { const t = i / SR; out[i] += Math.sin(TAU * fm * t + p) * Math.exp(-t / dec) / (1 + m * 0.45); } }
+  for (let i = 0; i < Math.min(len, SR * 0.08); i++) { const t = i / SR; out[i] += (rng() * 2 - 1) * 1.4 * Math.exp(-t / 0.018); }
+  for (let i = 0; i < len; i++) out[i] *= vel * 0.35 * Math.min(1, i / 16);
+  return out;
+}
+function sfxGrowl(dur, vel = 0.65, o = {}) {
+  const len = Math.floor(dur * SR), out = new Float32Array(len), base = o.freq ?? 68;
+  const nz = new Float32Array(len); for (let i = 0; i < len; i++) nz[i] = rng() * 2 - 1;
+  const rasp = new Float32Array(len); bpf(nz, 420, 2.2, rasp, 0.9); bpf(nz, 980, 3.0, rasp, 0.5);
+  let ph = 0, sub = 0; const e = env(len, o.att ?? 0.14, o.rel ?? 0.35);
+  for (let i = 0; i < len; i++) { const t = i / SR, sweep = base * (1.15 - 0.32 * (t / dur)) * (1 + 0.14 * Math.sin(TAU * 23 * t));
+    ph += TAU * sweep / SR; sub += TAU * (sweep * 0.5) / SR;
+    const body = Math.tanh((Math.sin(ph) + 0.75 * Math.sin(2 * ph) + 0.65 * Math.sin(sub)) * 1.9);
+    out[i] = (body * 0.55 + rasp[i] * 0.75) * e[i] * vel; }
+  return out;
+}
+function sfxWhisper(dur, vel = 0.4, o = {}) {
+  const len = Math.floor(dur * SR), nz = new Float32Array(len), out = new Float32Array(len);
+  for (let i = 0; i < len; i++) nz[i] = rng() * 2 - 1;
+  bpf(nz, 1150, 4.5, out, 0.65); bpf(nz, 2450, 5.5, out, 0.55); bpf(nz, 4100, 6.0, out, 0.35);
+  const e = env(len, o.att ?? 0.4, o.rel ?? 0.6);
+  for (let i = 0; i < len; i++) { const t = i / SR, syl = 0.55 + 0.45 * Math.sin(TAU * 3.1 * t) * Math.sin(TAU * 0.7 * t); out[i] *= e[i] * syl * vel * 1.6; }
+  return out;
+}
+function sfxImpact(vel = 0.85, o = {}) {
+  const len = Math.floor((o.dur ?? 1.8) * SR), out = new Float32Array(len);
+  let ph = 0, y = 0;
+  for (let i = 0; i < len; i++) { const t = i / SR; ph += TAU * (28 + 85 * Math.exp(-t / 0.06)) / SR;
+    y += 0.12 * ((rng() * 2 - 1) - y);
+    out[i] = (Math.sin(ph) * Math.exp(-t / 0.65) * 1.1 + y * 3.2 * Math.exp(-t / 0.09)) * vel * 0.75 * Math.min(1, i / 20); }
+  return out;
+}
+function sfxHeartbeat(vel = 0.7) {
+  const len = Math.floor(0.9 * SR), out = new Float32Array(len);
+  for (const [offset, amp, f0] of [[0, 1.0, 52], [0.22, 0.68, 44]]) {
+    const start = Math.floor(offset * SR); let ph = 0;
+    for (let i = 0; i < Math.floor(0.28 * SR) && start + i < len; i++) { const t = i / SR; ph += TAU * (f0 * (1 + 0.4 * Math.exp(-t / 0.03))) / SR;
+      out[start + i] += Math.sin(ph) * Math.exp(-t / 0.075) * amp * vel * 0.9 * Math.min(1, i / 30); }
+  }
+  return out;
+}
 // ---------- sequencing helpers ----------
-const SEC = { vn1: [-0.45, 0.34], vn2: [-0.2, 0.34], va: [0.15, 0.32], vc: [0.4, 0.3], cb: [0.5, 0.26], hn: [-0.28, 0.4], tb: [0.32, 0.36], tp: [0.12, 0.36], ww: [-0.06, 0.34], ww2: [0.1, 0.34], tm: [-0.1, 0.38], ch: [0, 0.5], pc: [-0.3, 0.45], hp: [-0.35, 0.3] };
+const SEC = { vn1: [-0.45, 0.34], vn2: [-0.2, 0.34], va: [0.15, 0.32], vc: [0.4, 0.3], cb: [0.5, 0.26], hn: [-0.28, 0.4], tb: [0.32, 0.36], tp: [0.12, 0.36], ww: [-0.06, 0.34], ww2: [0.1, 0.34], tm: [-0.1, 0.38], ch: [0, 0.5], pc: [-0.3, 0.45], hp: [-0.35, 0.3], sfx: [0, 0.28] };
 const P = (sec, buf, t, g = 1) => put(buf, t, g, SEC[sec][0], SEC[sec][1]);
 // seq: notes = [[name|null, beats, vel?]...]; fn(note, durSeconds, vel) -> buffer
 function seq(sec, t, beat, notes, fn, vel = 0.5, legato = 1) { for (const [nm, b, v] of notes) { if (nm) P(sec, fn(nm, b * beat * legato, v ?? vel), t); t += b * beat; } return t; }
@@ -69,7 +123,7 @@ const chord = (sec, t, names, dur, vel, fn) => names.forEach(nm => P(sec, fn(nm,
 const S = Object.fromEntries(TM.shots.map(s => [s.name, s])), Bt = Object.fromEntries(TM.beats.map(b => [b.name, b.t])), Ln = Object.fromEntries(TM.lines.map(l => [l.id, l]));
 const hit = (t, v = 1) => { P('tm', bdrum(0.9 * v), t); P('tm', timp('D2', 0.9 * v), t); };
 // ---------- composition ----------
-const api = { S, Bt, Ln, TM, TOTAL, SR, P, put, seq, chord, hit, midi, hz, rng, SEC, strings, pluck, brass, wind, timp, bdrum, choir, bell, celesta, wash };
+const api = { S, Bt, Ln, TM, TOTAL, SR, P, put, seq, chord, hit, midi, hz, rng, SEC, strings, pluck, brass, wind, timp, bdrum, choir, bell, celesta, wash, sfxFire, sfxSteel, sfxGrowl, sfxWhisper, sfxImpact, sfxHeartbeat };
 const scoreFile = path.join(SES.dir, 'score.js');
 if (fs.existsSync(scoreFile)) require(scoreFile)(api);
 else { // fallback when a session has no score.js: a pedal per shot, a hit on every cut and a bell on every beat
