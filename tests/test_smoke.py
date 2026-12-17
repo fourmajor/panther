@@ -999,10 +999,17 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch)
         ],
     }
     assert ai.validate(book)
-    assert ai.route(book["shots"][0]) == "wan-3.0" and ai.route(book["shots"][1]) == "wan-3.0"
-    assert ai.route({**book["shots"][1], "model": "wan-3.0"}) == "wan-3.0"
-    assert ai.billed_seconds(book["shots"][1]) == 3  # Wan 3.0 bills integer 2..30 s
-    assert ai.estimate(book["shots"][0]) == 0.25 and ai.estimate(book["shots"][1]) == 0.15
+    assert ai.route(book["shots"][0]) == "muse-video-2" and ai.route(book["shots"][1]) == "muse-video-2"
+    assert ai.billed_seconds(book["shots"][1]) == 4  # Muse Video 2 bills at least 4 s; the cut trims
+    assert ai.estimate(book["shots"][0]) == 0.4 and ai.estimate(book["shots"][1]) == 0.32
+
+    wan_dlg = {**book["shots"][0], "model": "wan-3.0"}
+    wan_scene = {**book["shots"][1], "model": "wan-3.0"}
+    wan_runpod = {**book["shots"][1], "model": "wan-2.2-runpod", "duration": 5}
+    assert ai.route(wan_dlg) == "wan-3.0" and ai.route(wan_scene) == "wan-3.0"
+    assert ai.billed_seconds(wan_scene) == 3  # Wan 3.0 bills integer 2..30 s
+    assert ai.estimate(wan_dlg) == 0.25 and ai.estimate(wan_scene) == 0.15
+    assert ai.route(wan_runpod) == "wan-2.2-runpod" and ai.wan_frame_count(5) == 81 and 0.05 < ai.estimate(wan_runpod) < 0.20
 
     # Create cast sheets (oversized to verify <=1024px downscale) and first frames.
     make_png(tmp_path / "cast/hero.png", size=(1600, 900))
@@ -1010,8 +1017,22 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch)
     make_png(tmp_path / "frames/b.png", size=(1280, 720))
     (tmp_path / "audio-urls.json").write_text(json.dumps({"a": "https://example.invalid/a.wav"}))
 
-    # Dialogue shot: input_references has audio_url + cast sheet image_url (<=1024px) and NO frame_images.
-    dlg_body = ai.video_body(tmp_path, book, book["shots"][0])
+    # Muse Video 2 default payload: attaches audio_urls on dialogue, refuses billable videoUrl.
+    muse_body = ai.video_body(tmp_path, book, book["shots"][0])
+    assert muse_body["model"] == "muse-video-2" and muse_body["resolution"] == "720p"
+    assert muse_body["audio_urls"] == ["https://example.invalid/a.wav"]
+    with pytest.raises(ai.Refused, match="input video"):
+        ai.video_body(tmp_path, book, {**book["shots"][1], "videoUrl": "https://example.invalid/in.mp4"})
+
+    # RunPod Wan 2.2 uncensored payload: substitutes prompt, resolution, 4k+1 frames, and start image.
+    rp_body = ai.video_body(tmp_path, book, wan_runpod)
+    wf_nodes = rp_body["input"]["workflow"]
+    assert wf_nodes["5"]["inputs"]["text"] == wan_runpod["prompt"]
+    assert wf_nodes["7"]["inputs"]["length"] == 81 and wf_nodes["7"]["inputs"]["width"] == 1280
+    assert rp_body["input"]["images"][0]["name"] == "start_frame.png"
+
+    # Wan 3.0 Dialogue shot: input_references has audio_url + cast sheet image_url (<=1024px) and NO frame_images.
+    dlg_body = ai.video_body(tmp_path, book, wan_dlg)
     assert dlg_body["model"] == "alibaba/wan-3.0" and dlg_body["resolution"] == "480p"
     assert dlg_body["aspect_ratio"] == "16:9" and dlg_body["generate_audio"] is True
     assert "frame_images" not in dlg_body
@@ -1031,13 +1052,13 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch)
         cid = f"c{idx}"
         extra_cast[cid] = {"identity": ident, "sheet": f"cast/{cid}.png"}
         make_png(tmp_path / f"cast/{cid}.png", size=(1400, 800))
-    four_cast_shot = {**book["shots"][0], "cast": ["hero", "c2", "c3", "c4"]}
+    four_cast_shot = {**wan_dlg, "cast": ["hero", "c2", "c3", "c4"]}
     four_body = ai.video_body(tmp_path, {**book, "cast": extra_cast}, four_cast_shot)
     assert "frame_images" not in four_body
     assert len(four_body["input_references"]) == 4
 
     # Scene shot: keeps frame_images (first_frame) and NO input_references, generate_audio=False.
-    scene_wan = ai.video_body(tmp_path, book, book["shots"][1])
+    scene_wan = ai.video_body(tmp_path, book, wan_scene)
     assert scene_wan["model"] == "alibaba/wan-3.0" and scene_wan["resolution"] == "480p"
     assert scene_wan["generate_audio"] is False and "input_references" not in scene_wan
     assert len(scene_wan["frame_images"]) == 1
@@ -1045,6 +1066,7 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch)
 
     for broken, message in (
         ({**book["shots"][1], "prompt": "He turns."}, "identity block"),
+        ({**book["shots"][0], "model": "wan-2.2-runpod"}, "audio-capable"),
         ({**book["shots"][0], "model": "h3-max"}, "unknown model"),
         ({**book["shots"][1], "model": "h3-max"}, "unknown model"),
         ({**book["shots"][0], "model": "seedance-2.5"}, "unknown model"),
@@ -1057,8 +1079,9 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch)
         with pytest.raises(ai.Refused, match=message):
             ai.validate(bad)
 
-    # Content-check rejection (Green net / DataInspectionFailed): recorded as rejected verbatim,
+    # Content-check rejection (Green net / DataInspectionFailed) on Wan 3.0: recorded as rejected verbatim,
     # settles to reported cost (or reservation when unknown), no retry/fallback.
+    wan_book = {**book, "shots": [wan_dlg, wan_scene]}
     rej_dir = tmp_path / "rej-session"
     rej_dir.mkdir()
     make_png(rej_dir / "frames/b.png", size=(1280, 720))
@@ -1077,7 +1100,7 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch)
         raise AssertionError(f"Unexpected call {method} {path}")
 
     monkeypatch.setattr(ai, "call", fake_call_billed)
-    rec = ai.run_take(rej_dir, book, "b", poll=0)
+    rec = ai.run_take(rej_dir, wan_book, "b", poll=0)
     assert len(posted) == 1
     assert rec["status"] == "rejected"
     assert rec["error"] == "Green net check rejected video (output)"
@@ -1095,7 +1118,7 @@ def test_ai_video_runner_guards_budget_identity_and_takes(tmp_path, monkeypatch)
         raise AssertionError(f"Unexpected call {method} {path}")
 
     monkeypatch.setattr(ai, "call", fake_call_unknown_cost)
-    rec2 = ai.run_take(rej_unknown_dir, book, "b", poll=0)
+    rec2 = ai.run_take(rej_unknown_dir, wan_book, "b", poll=0)
     assert rec2["status"] == "rejected"
     assert rec2["error"] == "DataInspectionFailed"
     # Unknown cost on rejected output keeps the reservation ($0.15 for 3s at 480p).

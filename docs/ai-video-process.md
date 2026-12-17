@@ -33,9 +33,10 @@ the shot book; never stretch picture to cover it.
 
 | Shot / asset kind | Model | Why |
 |---|---|---|
-| On-screen dialogue (one visible speaker, one line) | Alibaba Wan 3.0 (OpenRouter `alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s) | Lip-syncs to supplied audio without refusing realistic faces. Sends `input_references` (`audio_url` plus up to 3 cast-sheet `image_url` references downscaled to `<=1024px`) and no `frame_images` (Alibaba rejects combining both). |
-| Scene shots (everything else) | Alibaba Wan 3.0 (OpenRouter `alibaba/wan-3.0`, 480p default, $0.05/s, min 2 s, `generate_audio: false`) | Same 480p rate with optional first frame via `frame_images` and no `input_references`. |
-| Cast reference sheets & first frames | Runware FLUX.2 [klein] 4B (`runware:400@4`, `1280x720`, PNG, ~$0.002/image) | Fast, low-cost, supports up to 4 reference images (`<=512px`), no refusals on legal content. |
+| Primary video (dialogue & scene shots) | Meta **Muse Video 2** (`muse-video-2`, Meta Model API, 720p, $0.08/s, min 4 s) | Top Arena Video quality at $0.08/s with native synchronized audio, first-frame or multi-image references (`image_url` / up to 4 `image_urls`), and optional `audio_urls` for dialogue. Refuses billable input video (`videoUrl`/`videoUrls` would add $0.08/s). Pre-flight moderation failures return HTTP 400 at $0 charge; outputs carry Meta's invisible Content Seal watermark. |
+| Budget / alternate audio-driven shots (`"model": "wan-3.0"`) | Alibaba **Wan 3.0** (OpenRouter `alibaba/wan-3.0`, 480p $0.05/s or 720p $0.10/s, min 2 s) | Dialogue sends `input_references` (`audio_url` plus up to 3 cast-sheet `image_url` references `<=1024px`, no `frame_images`); scene shots send `frame_images` (`generate_audio: false`). |
+| Uncensored / gore scene shots (`"model": "wan-2.2-runpod"`) | Open-weights **Wan 2.2 14B I2V** on **RunPod Serverless** (Apache 2.0, zero safety checker, ~$0.08–$0.14/shot, $0 idle) | Complete control with zero content refusal or softening on graphic combat/gore. Uses `tools/ai-video/runpod_wan22_workflow.json` (`4k+1` frames) and settles against actual RunPod GPU-seconds under the same session ledger. |
+| Cast reference sheets & first frames | Runware **FLUX.2 [klein] 4B** (`runware:400@4`, `1280x720`, PNG, ~$0.002/image) | Fast, low-cost, supports up to 4 reference images (`<=512px`), no refusals on legal content. |
 
 Owner policy: any model that refuses or softens legal content (gore, violence, realistic faces) is
 disqualified. Seedance 2.5, MiniMax H3 Max (all variants, fal or OpenRouter), and Google Nano Banana

@@ -42,18 +42,25 @@ function formatBlockedTarget(rawUrl) {
   }
 }
 
-function defaultChromeArgs() {
+function defaultChromeArgs(options = {}) {
+  const backend = (options.webglBackend || process.env.WEBGL_BACKEND || 'swiftshader').toLowerCase();
+  const glArgs = backend === 'gpu'
+    ? ['--use-gl=angle', '--enable-gpu', '--ignore-gpu-blocklist']
+    : [
+        // Software WebGL (ANGLE + SwiftShader): deterministic fallback for hosts without a GPU or display.
+        '--use-gl=angle',
+        '--use-angle=swiftshader',
+        '--enable-unsafe-swiftshader',
+        '--enable-gpu',
+        '--ignore-gpu-blocklist',
+      ];
+  const vp = options.viewport || { width: 1920, height: 1080 };
   return [
-    // Software WebGL (ANGLE + SwiftShader): the worker host has no GPU or display.
-    '--use-gl=angle',
-    '--use-angle=swiftshader',
-    '--enable-unsafe-swiftshader',
-    '--enable-gpu',
-    '--ignore-gpu-blocklist',
+    ...glArgs,
     '--enable-webgl',
     '--hide-scrollbars',
     '--force-device-scale-factor=1',
-    '--window-size=1920,1080',
+    `--window-size=${vp.width},${vp.height}`,
     '--disable-background-timer-throttling',
     '--force-color-profile=srgb',
   ];
@@ -70,12 +77,12 @@ async function launchPage(options = {}) {
   };
   for (const origin of options.allowedOrigins || []) allowOrigin(origin);
 
+  const viewport = options.viewport || { width: 1920, height: 1080, deviceScaleFactor: 1 };
   const browser = await puppeteer.launch({
     headless: options.headless ?? true,
-    args: defaultChromeArgs(),
+    args: defaultChromeArgs({ ...options, viewport }),
   });
   const page = await browser.newPage();
-  const viewport = options.viewport || { width: 1920, height: 1080, deviceScaleFactor: 1 };
   await page.setViewport(viewport);
   await page.setRequestInterception(true);
   page.on('request', req => {

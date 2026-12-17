@@ -44,13 +44,10 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 }
 ```
 
-- Shots are contiguous on the master timeline, 2–12 s each. `kind` sets the model:
-  - `dialogue` uses Wan 3.0 (`alibaba/wan-3.0`, audio-driven, 480p default, $0.05/s, min 2 s),
-    sending `input_references` (the shot's `audio_url` plus up to 3 cast-sheet `image_url`
-    references downscaled to `<=1024px`) and no `frame_images` (Alibaba rejects sending both).
-    A dialogue shot holds one visible speaker's consecutive lines.
-  - `scene` uses Wan 3.0 (`alibaba/wan-3.0`, 480p default, $0.05/s, min 2 s, `generate_audio: false`)
-    with optional `frame_images` (first frame) and no `input_references`.
+- Shots are contiguous on the master timeline, 2–12 s each. `kind` sets the default model, and a shot may explicitly set `model`:
+  - **`muse-video-2`** (default for `dialogue` and `scene`, Meta Model API `https://api.meta.ai/v1`, 720p, $0.08/s, min 4 s): native synchronized audio, first-frame `image_url` or up to 4 cast-sheet `image_urls`, plus optional `audio_urls` for dialogue shots. Never sends billable input video (`videoUrl`/`videoUrls` is refused because input video doubles billing to $0.16/s).
+  - **`wan-3.0`** (explicit override for `dialogue` or `scene`, OpenRouter `alibaba/wan-3.0`, 480p default at $0.05/s or 720p at $0.10/s, min 2 s): for dialogue shots sends `input_references` (`audio_url` plus up to 3 cast-sheet `image_url` references downscaled to `<=1024px`) and no `frame_images`; for scene shots sends optional `frame_images` (`generate_audio: false`).
+  - **`wan-2.2-runpod`** (explicit override for uncensored/gore `scene` shots, RunPod Serverless ComfyUI `wan-2.2-i2v`, Apache 2.0, zero safety checker, 720p/480p, 2–12 s, `4k+1` frames): runs on your RunPod Serverless endpoint (`RUNPOD_WAN_ENDPOINT_ID`) using `runpod_wan22_workflow.json` (or `SESSION/runpod-workflow.json`), settling to actual `(executionTime + delayTime) * RUNPOD_GPU_USD_PER_S`.
   - `still` is a slow push-in on the first frame and costs nothing beyond the image.
   Disqualified models (`h3-max`, `seedance-2.5`) are refused as unknown models.
 - Cast sheets and first frames use Runware FLUX.2 [klein] 4B (`runware:400@4`, 1280x720 PNG,
@@ -58,7 +55,7 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 - A line's `start` is where its clip begins on the master (the speech start minus the clip's lead-in).
 - `validate` refuses a prompt that lacks the identity block of any listed cast member, and a dialogue
   shot whose speaker isn't visible.
-- Wan 3.0 bills at least 2 s. The cut trims to the shot length.
+- Muse Video 2 bills at least 4 s; Wan 3.0 bills at least 2 s. The cut trims to the shot length.
 
 ## Guards
 
@@ -68,10 +65,11 @@ python3 tools/ai-video/ai_video.py ledger SESSION
 - **Takes.** The first take needs no reason. A re-roll needs a named defect that review has recorded
   (`lip-sync`, `identity`, `hands-anatomy`, `wrong-action`, `artefact`, `continuity`, `camera`).
   Three takes is the hard maximum.
-- **Keys.** The OpenRouter key for video takes comes from `OPENROUTER_API_KEY` or `OPENROUTER_KEY_FILE`
-  (regular, non-symlink file). The Runware key for cast sheets and first frames comes from
-  `PANTHER_RUNWARE_KEY_FILE` (preferred, regular non-symlink file) or `RUNWARE_API_KEY`. Keys are
-  never printed.
+- **Keys.** All key files must be regular, non-symlink files and are never printed:
+  - Meta Muse Video 2: `META_API_KEY` or `META_KEY_FILE` (optional `META_API_BASE`).
+  - RunPod Serverless Wan 2.2: `RUNPOD_API_KEY` or `RUNPOD_KEY_FILE`, plus `RUNPOD_WAN_ENDPOINT_ID` (optional `RUNPOD_GPU_USD_PER_S`, default `0.00076`).
+  - OpenRouter Wan 3.0: `OPENROUTER_API_KEY` or `OPENROUTER_KEY_FILE`.
+  - Runware cast sheets & first frames: `PANTHER_RUNWARE_KEY_FILE` (preferred) or `RUNWARE_API_KEY`.
 
 ## Sync
 
