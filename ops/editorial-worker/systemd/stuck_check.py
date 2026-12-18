@@ -162,6 +162,8 @@ def _read_int(path, default=0):
 def send_alert(text, dry_run=False, webhook_file=None):
     if dry_run:
         return "dry-run"
+    forward_to_penelope(["--discord-json", "-", "--source", "kiwi", "--check", "panther-editorial-stuck"],
+                        json.dumps({"content": text}))
     raw_path = webhook_file if webhook_file is not None else os.environ.get("PANTHER_DISCORD_WEBHOOK_FILE", "")
     raw_path = str(raw_path).strip()
     if not raw_path:
@@ -375,5 +377,27 @@ def main(argv=None):
     print(json.dumps(result))
 
 
+# --- Penelope all-alerts copy (additive, best-effort; never affects Discord/Valkyrie delivery) ---
+PENELOPE_FORWARD_HELPER = "/usr/local/lib/penelope-alerts/penelope_alert_forward.py"
+
+
+def forward_to_penelope(args_list, stdin_text=None) -> None:
+    """Run the shared forward helper. Never raises; the helper itself always exits 0."""
+    try:
+        if not os.path.exists(PENELOPE_FORWARD_HELPER):
+            return
+        subprocess.run(
+            [sys.executable, PENELOPE_FORWARD_HELPER, *args_list],
+            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     main()
+

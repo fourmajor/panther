@@ -367,6 +367,8 @@ def make_wake_sender(url: str, secret: str, now_fn: NowFn = time.time) -> SendWa
 
 def make_discord_sender(url: str) -> SendDiscordFn:
     def _send(content: str) -> int:
+        forward_to_penelope(["--discord-json", "-", "--source", "kiwi", "--check", "panther-editorial-watch"],
+                            json.dumps({"content": content}))
         body = json.dumps({"content": content}, separators=(",", ":")).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -851,5 +853,27 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+# --- Penelope all-alerts copy (additive, best-effort; never affects Discord/Valkyrie delivery) ---
+PENELOPE_FORWARD_HELPER = "/usr/local/lib/penelope-alerts/penelope_alert_forward.py"
+
+
+def forward_to_penelope(args_list, stdin_text=None) -> None:
+    """Run the shared forward helper. Never raises; the helper itself always exits 0."""
+    try:
+        if not os.path.exists(PENELOPE_FORWARD_HELPER):
+            return
+        subprocess.run(
+            [sys.executable, PENELOPE_FORWARD_HELPER, *args_list],
+            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
+
