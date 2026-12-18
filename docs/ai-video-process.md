@@ -96,16 +96,34 @@ is unset). No AWS Lambda or CDK stack needs this key.
   unset so the episode page falls back to the inline stick-figure SVG sketch; the `video-storyboards` stage
   never fails because of panel generation.
 
-## Sync and cut
+## Sync, Foley, cut, and delivery
 
-- For each dialogue take, measure the offset between the take's own audio and the line clip by
-  envelope cross-correlation, then trim so the mouth lands on the master line.
+- For each dialogue take, align the take's own audio to the locked line clip (`tools/ai-video/sync.py`,
+  per-phrase log-mel subsequence DTW) so mouth timing lands on the master words.
 - Drop each take's first 2 frames, which often hold a blend from the reference.
-- Concatenate the chosen takes on the master timeline.
-- Lay the master mix back at -14 LUFS. The model's own audio is never used in the final mix.
+- Optional Foley pass (`python3 tools/ai-video/ai_video.py foley SESSION`): extracts verified non-silent
+  ambient/SFX stems strictly from accepted non-dialogue (`kind: "scene"`) takes into `audio/foley.wav`
+  (dialogue takes are skipped so native model speech never reaches the soundtrack), then re-run
+  `tools/procedural-video/tools/mix.js` so voices, score (`9 dB` duck), and Foley (`4.5 dB` duck) are
+  mastered together at `-14 LUFS` / `-1.2 dBTP`.
+- Concatenate the chosen takes on the master timeline (`cut`) and lay the master mix back at `-14 LUFS`
+  with explicit `-ar 48000` AAC output.
+- Package deliverables through `python3 tools/ai-video/ai_video.py deliver SESSION` (verifies `ffprobe`
+  specs, builds `out/contact-sheet.png`, and encodes `<10 MB` Discord copy) and upload via `panther upload`.
 - Prompt every video model to output voice only, with no music or score. The locked master mix
-  is the only soundtrack in the cut; a take's own audio is used only to measure lip-sync, then
+  is the only soundtrack in the cut; dialogue takes' native audio is used only to measure lip-sync, then
   discarded.
+
+## Procedural video track
+
+Pure-code procedural films reuse the same stage 3 audio lock (`voices`, `build-timing`, `score-engine`,
+`mix`) and run through the repository's procedural engines rather than one-off scripts:
+- **Apple Silicon hardware path tracing (`tools/procedural-video/metal/`):** Dual-BVH Metal path tracer
+  with 5-pass À-Trous AOV denoiser, mandatory `--keyframes` visual QC gate, UI-friendly 28-row GPU tiling
+  with 40 ms yields, and checkpointed 12 s segments (`render_session.sh`).
+- **Cross-platform / Kiwi CPU SDF (`tools/procedural-video/native/`):** Zero-dependency C++20 raymarcher
+  fitting inside Kiwi's worker memory cap.
+- **WebGL2 (`tools/procedural-video/scene/`):** Three.js procedural recap framework.
 
 ## Review
 

@@ -10,7 +10,9 @@ Commands (run from anywhere; SESSION is the session folder):
   frame SESSION SHOT_ID             composed first frame from the cast sheets (Runware FLUX.2 klein 4B)
   take SESSION SHOT_ID [--defect D] one paid take (a re-roll needs a named defect; max 3 takes)
   review SESSION SHOT_ID TAKE (--accept | --reject DEFECT) [--offset S]
+  foley SESSION                     extract non-dialogue ambient/SFX stems from accepted scene takes -> audio/foley.wav
   cut SESSION                       chosen takes on the master timeline + the master mix at -14 LUFS
+  deliver SESSION                   verify cut specs, build 16-panel contact sheet + <10 MB Discord copy
   ledger SESSION                    spend so far against the cap
 
 The OpenRouter key comes from OPENROUTER_API_KEY (or OPENROUTER_KEY_FILE pointing at a regular,
@@ -837,8 +839,15 @@ def review(session, shot_id, take, accept=False, reject=None, offset=None):
 # ---------- sync and cut ----------
 
 
+def _ffmpeg_thread_args():
+    threads = os.environ.get("FFMPEG_THREADS", "").strip()
+    if threads.isdigit() and int(threads) > 0:
+        return ["-threads", threads, "-filter_threads", threads]
+    return []
+
+
 def ff(*args):
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", *args], check=True)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", *_ffmpeg_thread_args(), *args], check=True)
 
 
 def probe_fps(path):
@@ -1038,13 +1047,192 @@ def cut(session, book, out=None):
     return out
 
 
+def foley(session, book, out=None):
+    """Extract verified non-dialogue SFX/ambience stems from accepted scene takes -> audio/foley.wav.
+
+    Dialogue takes are skipped so native video-model speech never leaks into the locked TTS mix.
+    """
+    import wave
+    import numpy as np
+
+    session = Path(session)
+    state = take_state(session)
+    fps = book.get("fps", 24)
+    sr = 48000
+    total_dur = max((s["start"] + s["duration"] for s in book["shots"]), default=0.0)
+    total_n = int(round(total_dur * sr))
+    bus = np.zeros((total_n, 2), dtype=np.float32)
+    work = session / "cut"
+    work.mkdir(exist_ok=True)
+    report = []
+
+    for shot in book["shots"]:
+        if shot.get("kind") != "scene" or shot.get("skipFoley"):
+            continue
+        chosen = next((t for t in state.get(shot["id"], []) if t.get("accepted")), None)
+        if not chosen:
+            continue
+        src = session / chosen["path"]
+        if not src.exists():
+            continue
+        skip_s = DROP_FRAMES / float(fps)
+        dur = float(shot["duration"])
+        raw = subprocess.run(
+            [
+                "ffmpeg",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{skip_s:.4f}",
+                "-t",
+                f"{dur:.4f}",
+                "-i",
+                str(src),
+                "-vn",
+                "-ar",
+                str(sr),
+                "-ac",
+                "2",
+                "-f",
+                "f32le",
+                "-",
+            ],
+            capture_output=True,
+        )
+        if raw.returncode != 0 or not raw.stdout:
+            report.append({"shot": shot["id"], "status": "no-audio"})
+            continue
+        pcm = np.frombuffer(raw.stdout, dtype=np.float32)
+        if pcm.size < 2:
+            report.append({"shot": shot["id"], "status": "empty"})
+            continue
+        pcm = pcm[: (pcm.size // 2) * 2].reshape(-1, 2).copy()
+        rms = float(np.sqrt(np.mean(pcm * pcm)))
+        if rms < 1e-4:
+            report.append({"shot": shot["id"], "status": "silent", "rms": rms})
+            continue
+        target_rms = float(shot.get("foleyRms", 0.065))
+        gain = min(2.5, target_rms / rms) * float(shot.get("foleyGain", 1.0))
+        pcm *= gain
+        fade = min(int(0.08 * sr), pcm.shape[0] // 2)
+        if fade > 0:
+            ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, None]
+            pcm[:fade] *= ramp
+            pcm[-fade:] *= ramp[::-1]
+        s0 = int(round(float(shot["start"]) * sr))
+        s1 = min(total_n, s0 + pcm.shape[0])
+        if s1 > s0:
+            bus[s0:s1] += pcm[: s1 - s0]
+            report.append({"shot": shot["id"], "take": chosen["take"], "status": "included", "rms": round(rms, 5), "gain": round(gain, 3)})
+
+    out_path = Path(out or session / "audio" / "foley.wav")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    clipped = np.clip(bus, -0.98, 0.98)
+    pcm16 = (clipped * 32767.0).astype("<i2")
+    with wave.open(str(out_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm16.tobytes())
+    (work / "foley-report.json").write_text(json.dumps({"output": str(out_path), "stems": report}, indent=1))
+    return out_path
+
+
+def deliver(session, book, cut_path=None):
+    """Verify cut specs, extract a 16-panel QC contact sheet, and build a <10 MB Discord MP4."""
+    session = Path(session)
+    mp4 = Path(cut_path or session / "out" / book.get("output", "session.mp4"))
+    if not mp4.exists():
+        raise Refused(f"Missing cut file: {mp4}. Run `cut` first.")
+    probe_raw = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration,size:stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels",
+            "-of",
+            "json",
+            str(mp4),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    info = json.loads(probe_raw)
+    streams = info.get("streams", [])
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not v_stream or not a_stream:
+        raise Refused(f"Cut missing video or audio stream: {mp4}")
+    if str(a_stream.get("sample_rate")) != "48000":
+        raise Refused(f"Expected 48000 Hz audio, got {a_stream.get('sample_rate')}")
+
+    dur = float(info["format"]["duration"])
+    shots_dir = session / "out" / "delivery_shots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(16):
+        ts = dur * (i + 0.5) / 16.0
+        ff("-ss", f"{ts:.2f}", "-i", str(mp4), "-frames:v", "1", "-vf", "scale=480:270", str(shots_dir / f"s{i + 1:02d}.png"))
+    sheet = session / "out" / "contact-sheet.png"
+    ff(
+        "-i",
+        str(shots_dir / "s%02d.png"),
+        "-filter_complex",
+        "tile=4x4:padding=4:margin=4:color=0x0b0c10",
+        "-frames:v",
+        "1",
+        str(sheet),
+    )
+
+    discord = mp4.with_name(f"{mp4.stem}-discord.mp4")
+    # Budget ~9.5 MB (76 Mbits) across full duration minus 128 kbps AAC audio
+    vb_kbps = max(250, min(1400, int((76_000_000.0 / max(1.0, dur) - 128_000.0) / 1000.0)))
+    ff(
+        "-i",
+        str(mp4),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-b:v",
+        f"{vb_kbps}k",
+        "-maxrate",
+        f"{vb_kbps + 180}k",
+        "-bufsize",
+        f"{vb_kbps * 2}k",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-ar",
+        "48000",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(discord),
+    )
+    report = {
+        "cut": str(mp4),
+        "discord": str(discord),
+        "discordBytes": discord.stat().st_size,
+        "contactSheet": str(sheet),
+        "duration": round(dur, 3),
+        "video": {k: v_stream.get(k) for k in ("codec_name", "width", "height", "r_frame_rate")},
+        "audio": {k: a_stream.get(k) for k in ("codec_name", "sample_rate", "channels")},
+    }
+    (session / "out" / "delivery-report.json").write_text(json.dumps(report, indent=1))
+    return report
+
+
 # ---------- CLI ----------
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("validate", "cut", "ledger"):
+    for name in ("validate", "foley", "cut", "deliver", "ledger"):
         sub.add_parser(name).add_argument("session")
     for name, args in (
         ("sheet", ("cast_id",)),
@@ -1112,8 +1300,12 @@ def main(argv=None):
             print(json.dumps(run_take(session, book, a.shot_id, a.defect)))
         elif a.cmd == "review":
             print(json.dumps(review(session, a.shot_id, a.take, a.accept, a.reject, a.nudge)))
+        elif a.cmd == "foley":
+            print(foley(session, book))
         elif a.cmd == "cut":
             print(cut(session, book))
+        elif a.cmd == "deliver":
+            print(json.dumps(deliver(session, book), indent=1))
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)
         return 2
