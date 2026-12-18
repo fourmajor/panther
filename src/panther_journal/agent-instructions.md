@@ -13,7 +13,11 @@ Film preparation follows `docs/ai-film-production.md` and `docs/ai-video-process
 continuity bible as review context, not provider prose repeated across shots. Use only the
 cast/props/effects actually visible in this shot and preserve its approved action without clipping.
 Use model-specific prompt structure appropriate to Meta Muse Video 2 (primary), Wan 3.0 (budget
-alternate), or RunPod Wan 2.2 (uncensored/gore alternate).
+alternate), or RunPod Wan 2.2 (uncensored/gore alternate). Keep Muse Video 2's native synchronized
+audio by default (`ai_video.py cut`) — passing gender-verified TTS reference clips via `audio_url`
+for voice lock, dropping `DROP_FRAMES = 2` from both video and audio together, ducking the
+procedural orchestral score underneath, and overlaying off-screen narration at `-14 LUFS` / `48 kHz`.
+Use `--dub-audio` only for models without native audio or explicit shot overrides.
 Inspect source takes before continuing a batch after a systemic defect. Failed preparation
 does not emit an executable manifest; failed visual QC blocks ordinary movie publication.
 `--allow-working-draft` is an explicit diagnostic publication choice, not final delivery or

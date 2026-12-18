@@ -250,7 +250,7 @@ cmd_verify() {
   local hdr body
   hdr=$(mktemp)
   body=$(mktemp)
-  trap 'rm -f "$hdr" "$body"' RETURN
+  trap 'rm -f "${hdr:-}" "${body:-}"' RETURN
   curl -sS -D "$hdr" -o /dev/null --max-time 30 -I "$url" || die "HEAD failed"
   python3 -c '
 import sys
@@ -294,7 +294,7 @@ resolve_site() {
   local resources
   resources=$(aws_cmd cloudformation describe-stack-resources --stack-name "$STACK" --output json)
   eval "$(python3 -c '
-import json,sys
+import json, subprocess, sys
 data=json.load(sys.stdin)
 bucket=dist=None
 for r in data["StackResources"]:
@@ -303,6 +303,13 @@ for r in data["StackResources"]:
         bucket=pid
     elif typ=="AWS::CloudFront::Distribution" and "Distribution" in lid:
         dist=pid
+if dist and not bucket:
+    cfg=json.loads(subprocess.check_output(["aws","cloudfront","get-distribution-config","--id",dist,"--output","json"], text=True))
+    for o in cfg["DistributionConfig"]["Origins"]["Items"]:
+        d=o.get("DomainName","")
+        if ".s3." in d and "sitebucket" in d.lower():
+            bucket=d.split(".s3.")[0]
+            break
 if not bucket or not dist:
     raise SystemExit("could not resolve SiteBucket and Distribution from "+sys.argv[1])
 # Export names only; do not print them here.
@@ -367,7 +374,34 @@ cmd_publish() {
     asset=${asset:-$slug}
     echo "uploading catalog video and preview (share token will be saved, not printed)"
     video_key=$(panther upload "$mp4" --game "$game" --asset "$asset" --kind video --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])')
-    preview_key=$(panther upload "$poster" --game "$game" --asset "${asset}-preview" --kind video-preview --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])')
+    local video_version_id preview_meta
+    video_version_id=$(panther info "$video_key" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("versionId",""))')
+    preview_meta="$out_dir/${slug}-preview-meta.json"
+    python3 - "$title" "$video_key" "$video_version_id" "$poster_time" "$preview_meta" <<'PY'
+import json, sys
+title, vkey, vid, ptime, out = sys.argv[1:6]
+extra = {
+    "sampledAtSeconds": float(ptime),
+    "generation": {
+        "schemaVersion": 1,
+        "method": "procedural",
+        "execution": "local",
+        "inference": "not-applicable",
+        "tool": "tools/publish-video.sh poster (ffmpeg)",
+        "cost": {"status": "not-applicable"},
+    },
+}
+if vid:
+    extra["sourceVersionId"] = vid
+meta = {
+    "title": f"{title} — preview",
+    "category": "creative-reimagining",
+    "sourceKeys": [vkey],
+    "extra": extra,
+}
+open(out, "w").write(json.dumps(meta, indent=2))
+PY
+    preview_key=$(panther upload "$poster" --game "$game" --asset "${asset}-preview" --kind video-preview --metadata "$preview_meta" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])')
     share_file="$out_dir/share.json"
     umask 077
     panther share create "$video_key" --preview-key "$preview_key" --confirm-public > "$share_file"

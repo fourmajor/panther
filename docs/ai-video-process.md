@@ -96,23 +96,26 @@ is unset). No AWS Lambda or CDK stack needs this key.
   unset so the episode page falls back to the inline stick-figure SVG sketch; the `video-storyboards` stage
   never fails because of panel generation.
 
-## Sync, Foley, cut, and delivery
+## Sync, native audio, cut, and delivery
 
-- For each dialogue take, align the take's own audio to the locked line clip (`tools/ai-video/sync.py`,
-  per-phrase log-mel subsequence DTW) so mouth timing lands on the master words.
-- Drop each take's first 2 frames, which often hold a blend from the reference.
-- Optional Foley pass (`python3 tools/ai-video/ai_video.py foley SESSION`): extracts verified non-silent
-  ambient/SFX stems strictly from accepted non-dialogue (`kind: "scene"`) takes into `audio/foley.wav`
-  (dialogue takes are skipped so native model speech never reaches the soundtrack), then re-run
-  `tools/procedural-video/tools/mix.js` so voices, score (`9 dB` duck), and Foley (`4.5 dB` duck) are
-  mastered together at `-14 LUFS` / `-1.2 dBTP`.
-- Concatenate the chosen takes on the master timeline (`cut`) and lay the master mix back at `-14 LUFS`
-  with explicit `-ar 48000` AAC output.
+- **Native synchronized audio is the default (`ai_video.py cut`):** For Meta Muse Video 2 (and other
+  joint audio-video models), pass each character's gender-verified Gemini TTS reference clip via
+  `audio_url` so voices stay consistent across shots, then **keep the take's native synchronized
+  speech and environmental Foley** (dropping `DROP_FRAMES = 2` from both video and audio together
+  so lip-sync stays frame-locked at 0 ms offset, with 35 ms cross-fades at shot boundaries).
+- Off-screen narration lines (`mode: "narration"`) and shots from silent models (`still`,
+  `wan-2.2-runpod`) overlay their locked TTS lines cleanly onto the same 48 kHz bus.
+- The continuous orchestral score (`audio/score.wav` or `master.score`) is sidechain-ducked
+  underneath native speech + narration (`-8.5 dB`), then mastered to `-14 LUFS` / `-1.5 dBTP` with
+  explicit `-ar 48000` AAC output.
+- Legacy DTW dubbing (`ai_video.py cut --dub-audio` or `"audioMode": "dub"` / per-shot
+  `"useNativeAudio": false`) remains available when a model lacks synchronized audio or a shot needs
+  a dubbed voice override, and `ai_video.py foley` + `mix.js` remains available for dubbed mixes.
+- Prompt video models for voice + natural scene sound with **no music or score** so the continuous
+  orchestral score sits cleanly underneath.
 - Package deliverables through `python3 tools/ai-video/ai_video.py deliver SESSION` (verifies `ffprobe`
-  specs, builds `out/contact-sheet.png`, and encodes `<10 MB` Discord copy) and upload via `panther upload`.
-- Prompt every video model to output voice only, with no music or score. The locked master mix
-  is the only soundtrack in the cut; dialogue takes' native audio is used only to measure lip-sync, then
-  discarded.
+  specs, builds `out/contact-sheet.png`, and encodes `<10 MB` Discord copy) and publish via
+  `tools/publish-video.sh`.
 
 ## Procedural video track
 

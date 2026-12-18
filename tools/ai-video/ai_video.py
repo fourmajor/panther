@@ -11,7 +11,7 @@ Commands (run from anywhere; SESSION is the session folder):
   take SESSION SHOT_ID [--defect D] one paid take (a re-roll needs a named defect; max 3 takes)
   review SESSION SHOT_ID TAKE (--accept | --reject DEFECT) [--offset S]
   foley SESSION                     extract non-dialogue ambient/SFX stems from accepted scene takes -> audio/foley.wav
-  cut SESSION                       chosen takes on the master timeline + the master mix at -14 LUFS
+  cut SESSION [--dub-audio]         chosen takes on the master timeline (native audio + ducked score by default; --dub-audio for legacy DTW dub)
   deliver SESSION                   verify cut specs, build 16-panel contact sheet + <10 MB Discord copy
   ledger SESSION                    spend so far against the cap
 
@@ -847,7 +847,7 @@ def _ffmpeg_thread_args():
 
 
 def ff(*args):
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", *_ffmpeg_thread_args(), *args], check=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", *_ffmpeg_thread_args(), *args], check=True)
 
 
 def probe_fps(path):
@@ -934,20 +934,74 @@ def sync_take(session, book, shot, take):
     return knots, cost
 
 
-def cut(session, book, out=None):
+def _extract_audio_f32(path, start_s, dur_s, sr=48000):
+    """Extract stereo float32 PCM from a media file; returns None if no audio stream exists."""
+    import numpy as np
+
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error"]
+    if start_s > 0:
+        cmd += ["-ss", f"{start_s:.4f}"]
+    if dur_s is not None:
+        cmd += ["-t", f"{dur_s:.4f}"]
+    cmd += ["-i", str(path), "-vn", "-ar", str(sr), "-ac", "2", "-f", "f32le", "-"]
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode != 0 or not res.stdout:
+        return None
+    pcm = np.frombuffer(res.stdout, dtype=np.float32)
+    if pcm.size < 2:
+        return None
+    return pcm[: (pcm.size // 2) * 2].reshape(-1, 2).copy()
+
+
+def _write_wav_f32(path, bus, sr=48000):
+    import wave
+    import numpy as np
+
+    clipped = np.clip(bus, -0.98, 0.98)
+    pcm16 = (clipped * 32767.0).astype("<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm16.tobytes())
+
+
+def _sidechain_duck(bed, key_bus, sr=48000, duck_db=8.5):
+    """Smoothly duck a stereo bed (e.g. score) underneath speech/dialogue in key_bus."""
+    import numpy as np
+
+    n = bed.shape[0]
+    mono = 0.5 * (np.abs(key_bus[:n, 0]) + np.abs(key_bus[:n, 1]))
+    win = max(1, int(0.04 * sr))
+    kernel = np.ones(win, dtype=np.float32) / float(win)
+    env = np.convolve(mono, kernel, mode="same")
+    # Hold / smooth envelope so gaps between words stay steady
+    hold = max(1, int(0.30 * sr))
+    sm = np.convolve(env, np.ones(hold, dtype=np.float32) / float(hold), mode="same")
+    amt = np.clip((sm - 0.010) / 0.045, 0.0, 1.0)
+    gain = np.power(10.0, (-duck_db * amt) / 20.0).astype(np.float32)
+    return bed * gain[:, None]
+
+
+def cut(session, book, out=None, dub_audio=False):
+    import numpy as np
+
     session = Path(session)
     state = take_state(session)
     work = session / "cut"
     work.mkdir(exist_ok=True)
     fps = book.get("fps", 24)
     w, h = (int(v) for v in book.get("size", "1280x720").split("x"))
+    use_native_default = not dub_audio and book.get("audioMode", "native") != "dub"
     picture = work / "picture.mp4"
     enc = subprocess.Popen(
         [
             "ffmpeg",
+            "-nostdin",
             "-loglevel",
             "error",
             "-y",
+            *_ffmpeg_thread_args(),
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -970,46 +1024,131 @@ def cut(session, book, out=None):
         ],
         stdin=subprocess.PIPE,
     )
+    sr = 48000
+    total_dur = sum(float(s["duration"]) for s in book["shots"])
+    total_n = int(round(total_dur * sr))
+    native_bus = np.zeros((total_n, 2), dtype=np.float32)
+    native_dialogue_lines = set()
+    has_any_native = False
     report = []
+    cur_t = 0.0
+
     for shot in book["shots"]:
+        dur = float(shot["duration"])
+        s0 = int(round(cur_t * sr))
+        seg_n = max(1, int(round(dur * sr)))
         if shot["kind"] == "still":
             frame = session / "frames" / f"{shot['id']}.png"
             if not frame.exists():
                 enc.kill()
                 raise Refused(f"{shot['id']}: no first frame for the still")
-            count = round(shot["duration"] * fps)
+            count = round(dur * fps)
             for img in still_frames(frame, w, h, count, shot.get("zoom", STILL_ZOOM)):
                 enc.stdin.write(img)
             report.append({"shot": shot["id"], "still": True})
+            cur_t += dur
             continue
         chosen = next((t for t in state.get(shot["id"], []) if t.get("accepted")), None)
         if not chosen:
             enc.kill()
             raise Refused(f"{shot['id']}: no accepted take")
+        take_path = session / chosen["path"]
+        shot_native = use_native_default and shot.get("useNativeAudio", True)
+        native_pcm = None
+        if shot_native:
+            skip_s = DROP_FRAMES / float(fps)
+            native_pcm = _extract_audio_f32(take_path, skip_s, dur, sr=sr)
+            if native_pcm is not None and float(np.sqrt(np.mean(native_pcm * native_pcm))) < 1e-5:
+                native_pcm = None
+
         knots = None
-        if shot["kind"] == "dialogue":
+        if shot["kind"] == "dialogue" and native_pcm is None:
             knots = chosen.get("map") or sync_take(session, book, shot, chosen)[0]
             knots = [[a, b + chosen.get("nudge", 0.0)] for a, b in knots]
-        frames = decode(session / chosen["path"], w, h)
-        native = probe_fps(session / chosen["path"])
+
+        frames = decode(take_path, w, h)
+        native_fps = probe_fps(take_path)
         times = clip_times(shot, knots, fps)
-        idx = [min(max(int(round(t * native)), DROP_FRAMES), len(frames) - 1) for t in times]
+        idx = [min(max(int(round(t * native_fps)), DROP_FRAMES), len(frames) - 1) for t in times]
         for i in idx:
             enc.stdin.write(frames[i].tobytes())
+
+        if native_pcm is not None:
+            has_any_native = True
+            if shot["kind"] == "dialogue":
+                native_dialogue_lines.update(shot_lines(shot))
+            pcm = native_pcm[:seg_n].copy()
+            # Normalize shot loudness gently to consistent speech/scene presence + 35ms edge fades
+            rms = float(np.sqrt(np.mean(pcm * pcm)))
+            target_rms = float(shot.get("nativeRms", 0.14 if shot["kind"] == "dialogue" else 0.09))
+            if rms > 1e-4:
+                pcm *= min(2.2, target_rms / rms) * float(shot.get("nativeGain", 1.0))
+            fade = min(int(0.035 * sr), pcm.shape[0] // 2)
+            if fade > 0:
+                ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, None]
+                pcm[:fade] *= ramp
+                pcm[-fade:] *= ramp[::-1]
+            s1 = min(total_n, s0 + pcm.shape[0])
+            if s1 > s0:
+                native_bus[s0:s1] += pcm[: s1 - s0]
+
         report.append(
             {
                 "shot": shot["id"],
                 "take": chosen["take"],
                 "firstFrame": idx[0],
                 "lastFrame": idx[-1],
-                "syncCost": chosen.get("syncCost"),
+                "audio": "native" if native_pcm is not None else "dub",
+                "syncCost": None if native_pcm is not None else chosen.get("syncCost"),
             }
         )
         del frames
+        cur_t += dur
+
     enc.stdin.close()
     if enc.wait():
         raise Refused("Picture encode failed")
     takes_file(session).write_text(json.dumps(state, indent=1))
+
+    if use_native_default and has_any_native:
+        # Overlay any off-screen narration or non-native lines at their exact master start offsets
+        narr_bus = np.zeros((total_n, 2), dtype=np.float32)
+        for lid, lspec in book.get("lines", {}).items():
+            if lid in native_dialogue_lines:
+                continue
+            lp = session / lspec["audio"]
+            if not lp.exists():
+                continue
+            lpcm = _extract_audio_f32(lp, 0.0, None, sr=sr)
+            if lpcm is None:
+                continue
+            rms = float(np.sqrt(np.mean(lpcm * lpcm)))
+            if rms > 1e-5:
+                lpcm *= 0.14 / rms
+            ls0 = int(round(float(lspec["start"]) * sr))
+            ls1 = min(total_n, ls0 + lpcm.shape[0])
+            if ls1 > ls0 and ls0 >= 0:
+                narr_bus[ls0:ls1] += lpcm[: ls1 - ls0]
+
+        speech_key = native_bus + narr_bus
+        mix_bus = speech_key.copy()
+
+        # Blend optional orchestral score bed ducked cleanly underneath native audio + narration
+        score_rel = book.get("master", {}).get("score")
+        score_path = (session / score_rel) if score_rel else (session / "audio" / "score.wav")
+        if score_path.exists():
+            spcm = _extract_audio_f32(score_path, 0.0, total_dur, sr=sr)
+            if spcm is not None:
+                n_s = min(total_n, spcm.shape[0])
+                score_gain = float(book.get("master", {}).get("scoreGain", 0.38))
+                ducked = _sidechain_duck(spcm[:n_s] * score_gain, speech_key[:n_s], sr=sr, duck_db=8.5)
+                mix_bus[:n_s] += ducked
+
+        audio_input = work / "native_master_mix.wav"
+        _write_wav_f32(audio_input, mix_bus, sr=sr)
+    else:
+        audio_input = session / book["master"]["mix"]
+
     out = Path(out or session / "out" / book.get("output", "session.mp4"))
     out.parent.mkdir(parents=True, exist_ok=True)
     vf = book.get("overlayFilter", "null")
@@ -1017,7 +1156,7 @@ def cut(session, book, out=None):
         "-i",
         str(picture),
         "-i",
-        str(session / book["master"]["mix"]),
+        str(audio_input),
         "-filter_complex",
         f"[0:v]{vf}[v];[1:a]loudnorm=I=-14:TP=-1.5:LRA=11[a]",
         "-map",
@@ -1233,7 +1372,10 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("validate", "foley", "cut", "deliver", "ledger"):
-        sub.add_parser(name).add_argument("session")
+        parser = sub.add_parser(name)
+        parser.add_argument("session")
+        if name == "cut":
+            parser.add_argument("--dub-audio", action="store_true", help="Discard native take audio and DTW-dub to master mix")
     for name, args in (
         ("sheet", ("cast_id",)),
         ("frame", ("shot_id",)),
@@ -1303,7 +1445,7 @@ def main(argv=None):
         elif a.cmd == "foley":
             print(foley(session, book))
         elif a.cmd == "cut":
-            print(cut(session, book))
+            print(cut(session, book, dub_audio=a.dub_audio))
         elif a.cmd == "deliver":
             print(json.dumps(deliver(session, book), indent=1))
     except Refused as error:
