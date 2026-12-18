@@ -83,7 +83,10 @@ STRIP_EXACT = {
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_PROJECT",
     "OPENROUTER_API_KEY",
+    "OPENROUTER_KEY_FILE",
     "OPENAI_API_KEY",
+    "RUNWARE_API_KEY",
+    "PANTHER_RUNWARE_KEY_FILE",
     "ANTHROPIC_API_KEY",
     "XAI_API_KEY",
     "PANTHER_WEBHOOK_CREDENTIAL_FILE",
@@ -798,7 +801,7 @@ def render_shot(session, shot_name):
     f1 = min(total_frames, max(f0 + 1, int(round(float(shot["end"]) * fps))))
     out_rel = f"check/{shot_name}.mp4"
     _run_node(
-        ["tools/capture.js", "--from", str(f0), "--to", str(f1), "--out", out_rel],
+        ["tools/capture.js", "--scale", "0.5", "--from", str(f0), "--to", str(f1), "--out", out_rel],
         session,
         timeout=1800,
         label=f"capture shot {shot_name}",
