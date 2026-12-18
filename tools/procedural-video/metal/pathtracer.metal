@@ -75,7 +75,7 @@ inline void buildONB(float3 n, thread float3& t, thread float3& b) {
     b = cross(n, t);
 }
 
-// ---------------- Procedural Heraldic Scarwall Banner ----------------
+// ---------------- Procedural Heraldic Eagle Banner ----------------
 inline float3 sampleBanner(float2 uv, thread float& rough, thread float& metal) {
     float weave = 0.90f + 0.10f * sin(uv.x * 320.0f) * sin(uv.y * 420.0f);
     float grime = fbm3(float3(uv * 5.5f, 1.7f), 3);
@@ -739,13 +739,13 @@ kernel void kernel_post(
     float lum = dot(col, float3(0.2126f, 0.7152f, 0.0722f));
     float mood = P.fogTintMood.w;
     if (mood < 0.5f) {
-        // Cool Scarwall moonlit shadows + amber fire highlights
+        // Cool moonlit shadows + amber fire highlights
         col = mix(col * float3(0.86f, 0.94f, 1.12f), col * float3(1.06f, 1.00f, 0.93f), smoothstep(0.12f, 0.72f, lum));
     } else if (mood < 1.5f) {
-        // Hounds combat: punchy scorched charcoal shadows + blazing fire/frost contrast
+        // Combat: punchy scorched charcoal shadows + blazing fire/frost contrast
         col = mix(col * float3(0.92f, 0.90f, 0.98f), col * float3(1.08f, 1.01f, 0.95f), smoothstep(0.15f, 0.75f, lum));
     } else if (mood < 2.5f) {
-        // Dead Lady bedroom: romantic candlelit plum-indigo shadows + warm ivory/gold highlights
+        // Candlelit chamber: plum-indigo shadows + warm ivory/gold highlights
         col = mix(col * float3(0.94f, 0.88f, 1.06f), col * float3(1.07f, 0.98f, 0.90f), smoothstep(0.12f, 0.72f, lum));
     } else if (mood < 3.5f) {
         // Umbral Dragon: deep violet-cobalt shadows + electric cyan/amethyst highlights
