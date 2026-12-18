@@ -218,10 +218,15 @@ Panther is a hobby project. Rapid development beats almost everything else.
   credentials, and rendered media outside Git.
 
 - Video production model policy (plan 14, audio-first): follow `docs/ai-video-process.md`.
-  The locked master mix (TTS lines, Whisper timing, score, optional Foley stem via `ai_video.py foley`
-  + `mix.js`, -14 LUFS, 48 kHz) sets the cut; picture is cut to it. Primary video routing uses Meta
-  Muse Video 2 (`meta/muse-video-2`, OpenRouter, 720p, $0.08/s, min 4 s) for both dialogue and scene
-  shots; Alibaba Wan 3.0 (`alibaba/wan-3.0`, OpenRouter, 480p default $0.05/s or 720p $0.10/s, min 2 s)
+  Use **native synchronized audio by default** (`ai_video.py cut`) for joint audio-video models
+  like Meta Muse Video 2 (`meta/muse-video-2`, OpenRouter, 720p, $0.08/s, min 4 s): still synthesize
+  and lock distinct character TTS clips first (with gender/voice verified per character!) and pass
+  on-screen dialogue windows via `audio_url` for voice lock, then keep Muse's frame-accurate native
+  speech + environmental Foley (dropping `DROP_FRAMES = 2` from both video and audio together),
+  duck the continuous procedural orchestral score underneath, overlay any off-screen narration
+  lines, and master at `-14 LUFS` / `48 kHz` AAC. Use `--dub-audio` (legacy DTW dubbing to
+  `master.mix`) only for models without native synchronized audio or explicit per-shot overrides.
+  Alibaba Wan 3.0 (`alibaba/wan-3.0`, OpenRouter, 480p default $0.05/s or 720p $0.10/s, min 2 s)
   is the budget alternate, and RunPod Serverless Wan 2.2 (`wan-2.2-runpod`, Apache 2.0, zero safety
   checker) is the uncensored/gore alternate. Any model that refuses or softens legal content is
   disqualified (Seedance 2.5, MiniMax H3 Max, and Nano Banana 2.1 were removed on 2026-12-15). Every
@@ -233,13 +238,14 @@ Panther is a hobby project. Rapid development beats almost everything else.
   (`runware:400@4`); a Blender render is allowed. Veo profiles are removed. The plan stores its
   estimated cost. Follow `docs/fal-video-comparison.md#production-model-selection`. This is not
   automatic routing or spending approval. Do not silently upgrade/fallback models or rewrite
-  historical comparison provenance. Prompt video models for voice only, with no music; the locked
-  master mix is the soundtrack. Pure-code procedural films use `tools/procedural-video/metal/`
-  (Apple Silicon dual-BVH Metal path tracer, mandatory `--keyframes` QC gate, UI-friendly tiled GPU
-  pacing and `taskpolicy -b` + 2-thread `ffmpeg`), `tools/procedural-video/native/` (Kiwi/CPU SDF),
-  or `tools/procedural-video/scene/`. Run pipeline work on Kiwi under a memory cap (14 GiB household
-  server); use a Mac only for capabilities only it has (such as Metal raytracing). To publish a
-  Discord-inlineable file, follow `docs/session-video-sharing.md`.
+  historical comparison provenance. Prompt video models for voice + natural scene sound with no
+  music or score so the continuous orchestral score mixes cleanly underneath. Pure-code procedural
+  films use `tools/procedural-video/metal/` (Apple Silicon dual-BVH Metal path tracer, mandatory
+  `--keyframes` QC gate, UI-friendly tiled GPU pacing and `taskpolicy -b` + 2-thread `ffmpeg`),
+  `tools/procedural-video/native/` (Kiwi/CPU SDF), or `tools/procedural-video/scene/`. Run pipeline
+  work on Kiwi under a memory cap (14 GiB household server); use a Mac only for capabilities only it
+  has (such as Metal raytracing). To publish a Discord-inlineable file, follow
+  `docs/session-video-sharing.md`.
 
 - Novel link previews are separate read-time projections, never manuscript edits. Support hover,
   keyboard focus and touch; keep navigation usable when a preview fails. Use descriptions or clearly
