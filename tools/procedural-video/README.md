@@ -25,10 +25,10 @@ Requirements: Node 20+, `npm install` (three, puppeteer), ffmpeg/ffprobe on the 
 | Voices (optional) | `tools/voices.js` -> `tools/voice/tts_gemini.py`, `tools/voice/align_whisper.py` | Gemini 3.8 Flash TTS (`google/gemini-3.8-flash-tts`, overridable with `TTS_MODEL`) via OpenRouter, one WAV per line using the session's `voices.json` cast; Whisper word timestamps -> `voices/alignment.json`. The key is read from `OPENROUTER_API_KEY` only; without it the step is skipped. Nothing else in the pipeline touches the network. |
 | Timing | `tools/build-timing.js` | Audio-first clock: line lengths from the real clips, speech in/out and per-word times from Whisper, mapped back onto the canonical `lines.json` text. Re-flows shot boundaries and beats into `out/timing.json`. |
 | Score | `tools/score-engine.js` + `<session>/score.js` | Procedural symphony: the engine provides instruments, sequencing and a hall reverb; the session supplies the composition, keyed to shot/beat/line names. |
-| Mix | `tools/mix.js` | Dialogue placement, sidechain ducking of the score (9 dB, look-ahead, smooth), master to -14 LUFS integrated with a true-peak limiter at -1.2 dBTP. |
-| Picture | `tools/capture.js` + `scene/` + `<session>/scene/` | Puppeteer drives headless Chrome on the GPU, steps `t = i/fps`, calls `window.renderFrame(t)` and streams frames straight into ffmpeg, muxing `out/mix.wav`. |
+| Mix | `tools/mix.js` | Dialogue placement, optional Foley stem mixing (`out/foley.wav` or `audio/foley.wav`, ducked `4.5 dB` under speech), sidechain ducking of the score (`9 dB`, look-ahead, smooth), master to `-14 LUFS` integrated with a true-peak limiter at `-1.2 dBTP`. |
+| Picture | `tools/capture.js` + `scene/` (WebGL2), `native/` (C++20 CPU SDF), or `metal/` (C++20 + Apple Metal dual-BVH hardware path tracer) | Renders frames directly into `ffmpeg` and muxes `out/mix.wav`. For Apple Silicon photorealistic procedural films, use `tools/procedural-video/metal/render_session.sh` (see `metal/README.md`). |
 
-Env knobs: `DUCK_DB`, `TARGET_LUFS`, `CEILING_DBTP` (mix); `TTS_MODEL`, `STT_MODEL` (voices).
+Env knobs: `DUCK_DB`, `FOLEY_WAV`, `FOLEY_GAIN`, `FOLEY_DUCK_DB`, `TARGET_LUFS`, `CEILING_DBTP` (mix); `TTS_MODEL`, `STT_MODEL` (voices).
 
 ## Framework
 

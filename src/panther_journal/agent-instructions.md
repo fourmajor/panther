@@ -1,9 +1,19 @@
 # Panther agent instructions
 
-Film preparation follows `docs/ai-film-production.md`. Keep the continuity bible as review
-context, not provider prose repeated across shots. Use only the cast/props/effects actually
-visible in this shot and preserve its approved action without clipping. Use model-specific
-prompt structure appropriate to Wan 3.0 or an explicit Kling override.
+**Workflow-first rule (no one-off production work):** Never do procedural video, AI video, audio
+mixing, Foley extraction, delivery packaging, or asset uploads via ad-hoc one-off scripts outside
+the repository's reusable workflows (`tools/ai-video/`, `tools/procedural-video/`,
+`tools/procedural-video/metal/`, `tools/procedural-video/native/`, and `panther` CLI). If a session
+needs a new engine, shader, mixer, or workflow step, add or extend the generic reusable tool in
+Panther's Git repository first, then execute the session through that workflow — keeping only
+private game content, session scene files, transcripts, credentials, and rendered outputs outside
+Git.
+
+Film preparation follows `docs/ai-film-production.md` and `docs/ai-video-process.md`. Keep the
+continuity bible as review context, not provider prose repeated across shots. Use only the
+cast/props/effects actually visible in this shot and preserve its approved action without clipping.
+Use model-specific prompt structure appropriate to Meta Muse Video 2 (primary), Wan 3.0 (budget
+alternate), or RunPod Wan 2.2 (uncensored/gore alternate).
 Inspect source takes before continuing a batch after a systemic defect. Failed preparation
 does not emit an executable manifest; failed visual QC blocks ordinary movie publication.
 `--allow-working-draft` is an explicit diagnostic publication choice, not final delivery or

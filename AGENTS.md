@@ -207,23 +207,39 @@ Panther is a hobby project. Rapid development beats almost everything else.
   Routine defects yield explicit working drafts, never invented repairs or implicit paid retries.
   Frame-sampled visual checks and technical sound checks must disclose their coverage limits.
 
+- **Workflow-first rule (no one-off production work):** Never perform procedural video, AI video,
+  audio mixing, Foley, packaging, or upload work as ad-hoc one-off scripts outside the repository's
+  reusable workflows. All generic engines, shaders, renderers, audio/Foley mixers, delivery
+  packagers, and workflow drivers must live in Git (under `tools/ai-video/`,
+  `tools/procedural-video/`, `tools/procedural-video/metal/`, `tools/procedural-video/native/`,
+  or `src/panther_journal/`) and be invoked through those workflows. If a session requires a new
+  capability, build or extend the reusable workflow in the repository first, then run the session
+  through it — keeping only private game data, campaign-specific scene definitions, transcripts,
+  credentials, and rendered media outside Git.
+
 - Video production model policy (plan 14, audio-first): follow `docs/ai-video-process.md`.
-  The locked master mix (TTS lines, Whisper timing, score, -14 LUFS) sets the cut; picture is cut
-  to it. Both on-screen dialogue shots (audio-driven) and scene shots (`generate_audio: false`,
-  optional first frame via `frame_images`) use Wan 3.0 (`alibaba/wan-3.0`, OpenRouter, 480p
-  default, $0.05/s, min 2 s). Any model that refuses or softens legal content is disqualified
-  (Seedance 2.5, MiniMax H3 Max, and Nano Banana 2.1 were removed on 2026-12-15). Every prompt
-  carries the cast-lock identity block of each visible character. A full session cut is 8–16 shots
-  of 2–12 seconds, 60–90 seconds total. One take per shot; a re-roll needs a named defect and a
-  shot never exceeds 3 takes. `tools/ai-video` enforces the $9 session budget before every paid
-  call. Start frames and reference sheets come from Runware FLUX.2 [klein] 4B (`runware:400@4`);
-  a Blender render is allowed. Veo profiles are removed. The plan stores its estimated cost. Follow
-  `docs/fal-video-comparison.md#production-model-selection`. This is not automatic routing or
-  spending approval. Do not silently upgrade/fallback models or rewrite historical comparison provenance.
-  Prompt video models for voice only, with no music; the locked master mix is the soundtrack.
-  Run pipeline work on Kiwi under a memory cap (14 GiB household server); use a Mac only for
-  capabilities only it has. To publish a Discord-inlineable file, follow
-  `docs/session-video-sharing.md`.
+  The locked master mix (TTS lines, Whisper timing, score, optional Foley stem via `ai_video.py foley`
+  + `mix.js`, -14 LUFS, 48 kHz) sets the cut; picture is cut to it. Primary video routing uses Meta
+  Muse Video 2 (`meta/muse-video-2`, OpenRouter, 720p, $0.08/s, min 4 s) for both dialogue and scene
+  shots; Alibaba Wan 3.0 (`alibaba/wan-3.0`, OpenRouter, 480p default $0.05/s or 720p $0.10/s, min 2 s)
+  is the budget alternate, and RunPod Serverless Wan 2.2 (`wan-2.2-runpod`, Apache 2.0, zero safety
+  checker) is the uncensored/gore alternate. Any model that refuses or softens legal content is
+  disqualified (Seedance 2.5, MiniMax H3 Max, and Nano Banana 2.1 were removed on 2026-12-15). Every
+  prompt carries the cast-lock identity block of each visible character. A full session cut is 8–16
+  shots of 2–12 seconds, 60–90 seconds total. One take per shot; a re-roll needs a named defect and a
+  shot never exceeds 3 takes. `tools/ai-video` enforces the $9 session budget before every paid call
+  and handles cut (`-ar 48000`) and delivery packaging (`deliver`: `ffprobe` check, 16-panel contact
+  sheet, `<10 MB` Discord copy). Start frames and reference sheets come from Runware FLUX.2 [klein] 4B
+  (`runware:400@4`); a Blender render is allowed. Veo profiles are removed. The plan stores its
+  estimated cost. Follow `docs/fal-video-comparison.md#production-model-selection`. This is not
+  automatic routing or spending approval. Do not silently upgrade/fallback models or rewrite
+  historical comparison provenance. Prompt video models for voice only, with no music; the locked
+  master mix is the soundtrack. Pure-code procedural films use `tools/procedural-video/metal/`
+  (Apple Silicon dual-BVH Metal path tracer, mandatory `--keyframes` QC gate, UI-friendly tiled GPU
+  pacing and `taskpolicy -b` + 2-thread `ffmpeg`), `tools/procedural-video/native/` (Kiwi/CPU SDF),
+  or `tools/procedural-video/scene/`. Run pipeline work on Kiwi under a memory cap (14 GiB household
+  server); use a Mac only for capabilities only it has (such as Metal raytracing). To publish a
+  Discord-inlineable file, follow `docs/session-video-sharing.md`.
 
 - Novel link previews are separate read-time projections, never manuscript edits. Support hover,
   keyboard focus and touch; keep navigation usable when a preview fails. Use descriptions or clearly
