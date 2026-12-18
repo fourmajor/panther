@@ -83,10 +83,7 @@ STRIP_EXACT = {
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_PROJECT",
     "OPENROUTER_API_KEY",
-    "OPENROUTER_KEY_FILE",
     "OPENAI_API_KEY",
-    "RUNWARE_API_KEY",
-    "PANTHER_RUNWARE_KEY_FILE",
     "ANTHROPIC_API_KEY",
     "XAI_API_KEY",
     "PANTHER_WEBHOOK_CREDENTIAL_FILE",
@@ -801,7 +798,7 @@ def render_shot(session, shot_name):
     f1 = min(total_frames, max(f0 + 1, int(round(float(shot["end"]) * fps))))
     out_rel = f"check/{shot_name}.mp4"
     _run_node(
-        ["tools/capture.js", "--scale", "0.5", "--from", str(f0), "--to", str(f1), "--out", out_rel],
+        ["tools/capture.js", "--from", str(f0), "--to", str(f1), "--out", out_rel],
         session,
         timeout=1800,
         label=f"capture shot {shot_name}",
@@ -1455,6 +1452,8 @@ def webhook_config():
 
 
 def post(status, severity, summary, details):
+    forward_to_penelope(["--source", "kiwi", "--check", str(CHECK), "--status", str(status),
+                         "--severity", str(severity), "--summary", str(summary)[:200]])
     config = webhook_config()
     if not config:
         print("alert skipped: no webhook credential configured", file=sys.stderr)
@@ -1899,5 +1898,27 @@ def main(argv=None):
         return stop.code
 
 
+# --- Penelope all-alerts copy (additive, best-effort; never affects Discord/Valkyrie delivery) ---
+PENELOPE_FORWARD_HELPER = "/usr/local/lib/penelope-alerts/penelope_alert_forward.py"
+
+
+def forward_to_penelope(args_list, stdin_text=None) -> None:
+    """Run the shared forward helper. Never raises; the helper itself always exits 0."""
+    try:
+        if not os.path.exists(PENELOPE_FORWARD_HELPER):
+            return
+        subprocess.run(
+            [sys.executable, PENELOPE_FORWARD_HELPER, *args_list],
+            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
+
