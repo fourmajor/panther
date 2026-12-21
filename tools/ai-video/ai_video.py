@@ -825,10 +825,12 @@ def review(session, shot_id, take, accept=False, reject=None, offset=None):
     if reject:
         if reject not in DEFECTS:
             raise Refused(f"Unknown defect {reject}")
+        t.pop("accepted", None)
         t["rejected"] = reject
     if accept:
         for other in state[shot_id]:
             other.pop("accepted", None)
+        t.pop("rejected", None)
         t["accepted"] = True
     if offset is not None:
         t["nudge"] = offset
