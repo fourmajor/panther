@@ -22,7 +22,7 @@ python3 tools/ai-video/ai_video.py review SESSION S03 1 --reject lip-sync
 python3 tools/ai-video/ai_video.py take SESSION S03 --defect lip-sync    # re-roll: named defect, max 3 takes
 python3 tools/ai-video/ai_video.py review SESSION S03 2 --accept [--nudge 0.04]
 python3 tools/ai-video/ai_video.py foley SESSION             # optional: extract verified scene-take SFX -> audio/foley.wav
-python3 tools/ai-video/ai_video.py cut SESSION               # picture on the master timeline + mix at -14 LUFS (48 kHz AAC)
+python3 tools/ai-video/ai_video.py cut SESSION               # native synced audio + ducked score at -14 LUFS (48 kHz AAC); add --dub-audio for legacy DTW dub
 python3 tools/ai-video/ai_video.py deliver SESSION           # ffprobe check + 16-panel contact sheet + <10 MB Discord copy
 python3 tools/ai-video/ai_video.py ledger SESSION
 ```
@@ -73,21 +73,21 @@ python3 tools/ai-video/ai_video.py ledger SESSION
   - OpenRouter Wan 3.0: `OPENROUTER_API_KEY` or `OPENROUTER_KEY_FILE`.
   - Runware cast sheets & first frames: `PANTHER_RUNWARE_KEY_FILE` (preferred) or `RUNWARE_API_KEY`.
 
-## Sync, Foley, and Delivery
+## Native Audio, Sync, Foley, and Delivery
 
-`sync.py` is adapted from claudia_kit (MIT). It finds each spoken phrase of the locked line in the take's
-own soundtrack (log-mel subsequence DTW), and the cut re-times the picture along that map, so lips land
-on the master words even when the model moved a pause. `syncCost` is reported per take: below about 0.2
-means the model copied the line, 0.2–0.4 means it re-performed it. Dialogue takes' native audio never
-reaches the final mix. For non-dialogue (`kind: "scene"`) takes with rich ambient/SFX audio, run `foley`
-to extract verified non-silent stems into `audio/foley.wav` (skipping dialogue takes completely so native
-voices never bleed in), then re-run `tools/procedural-video/tools/mix.js` to duck score (`9 dB`) and
-Foley (`4.5 dB`) under locked TTS voices at `-14 LUFS` / `-1.2 dBTP` before `cut`.
+By default, `cut` keeps **Meta Muse Video 2's native synchronized audio** (speech + environmental Foley),
+dropping the first 2 frames (`DROP_FRAMES = 2`) from both video and audio together so lip-sync stays
+frame-locked at 0 ms offset while preserving distinct voices conditioned on `audio_url`. Off-screen
+narration lines (and silent `still` / `wan-2.2-runpod` shots) overlay their locked TTS lines cleanly,
+and the continuous orchestral score (`audio/score.wav` or `master.score`) is sidechain-ducked underneath
+at `-14 LUFS` / `48 kHz` AAC.
 
-Each take's first 2 frames are dropped. Prompts tell the video models to output voice only, with no
-music: the locked master mix is the soundtrack. After `cut`, run `deliver` to verify `48 kHz` audio/video
-specs, extract `out/contact-sheet.png`, and encode the `<10 MB` Discord copy (`out/<name>-discord.mp4`).
-Set `FFMPEG_THREADS=2` when running locally on a laptop to keep desktop UI responsive.
+Pass `--dub-audio` (or set `"audioMode": "dub"` / per-shot `"useNativeAudio": false`) to use legacy
+log-mel subsequence DTW alignment (`sync.py`, adapted from claudia_kit, MIT) against `master.mix` (with
+optional `foley` + `mix.js` Foley ducking). Prompts should still instruct video models: no music or score.
+After `cut`, run `deliver` to verify `48 kHz` audio/video specs, extract `out/contact-sheet.png`, and
+encode the `<10 MB` Discord copy (`out/<name>-discord.mp4`). Set `FFMPEG_THREADS=2` on laptops to keep
+desktop UI responsive.
 
 Run this on Kiwi (a 14 GiB household server shared with Home Assistant and the 3G `panther.slice`
 workers), under a memory cap, one take at a time. It needs Python 3.11+, numpy and ffmpeg, and
