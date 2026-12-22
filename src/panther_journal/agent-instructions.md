@@ -1,13 +1,20 @@
 # Panther agent instructions
 
-**Workflow-first rule (no one-off production work):** Never do procedural video, AI video, audio
+**Workflow-first rule (with promote-on-reuse for procedural scenes):** Never do AI video, audio
 mixing, Foley extraction, delivery packaging, or asset uploads via ad-hoc one-off scripts outside
-the repository's reusable workflows (`tools/ai-video/`, `tools/procedural-video/`,
-`tools/procedural-video/metal/`, `tools/procedural-video/native/`, and `panther` CLI). If a session
-needs a new engine, shader, mixer, or workflow step, add or extend the generic reusable tool in
-Panther's Git repository first, then execute the session through that workflow — keeping only
-private game content, session scene files, transcripts, credentials, and rendered outputs outside
-Git.
+the repository's reusable workflows (`tools/ai-video/`, `tools/procedural-video/tools/`,
+`tools/publish-video.sh`, and `panther` CLI). For procedural video scenes, agents may use the
+`.agents/skills/nano-code2video` skill to author self-contained 1–4 file session projects
+(`render.sh` + scene code, flat `SHOTS` table, any stack) outside Git under
+`~/Library/Application Support/Panther/procedural-video/<session>/`, promoting shared engines or
+helpers into Git only when reused across sessions. Fast stacks (EEVEE, `moderngl`/GLSL, Three.js,
+Python 2D) do not require CLI flags, config layers, or checkpointing; reserve checkpointing and
+GPU tiling for slow multi-minute raytracers (Metal PT, Cycles). Keep Panther's voice/mix pipeline
+when campaign characters speak; inline procedural audio (`48 kHz`) is allowed for non-dialogue
+pieces. Always keep private session data/renders outside Git, output `48 kHz` stereo AAC with
+`-movflags +faststart`, pace renders politely (`taskpolicy -b nice -n 18` + `ffmpeg -threads 2` on
+macOS or memory-capped on Kiwi), and upload/publish through `panther upload` and
+`tools/publish-video.sh`.
 
 Film preparation follows `docs/ai-film-production.md` and `docs/ai-video-process.md`. Keep the
 continuity bible as review context, not provider prose repeated across shots. Use only the

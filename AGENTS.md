@@ -207,15 +207,25 @@ Panther is a hobby project. Rapid development beats almost everything else.
   Routine defects yield explicit working drafts, never invented repairs or implicit paid retries.
   Frame-sampled visual checks and technical sound checks must disclose their coverage limits.
 
-- **Workflow-first rule (no one-off production work):** Never perform procedural video, AI video,
+- **Workflow-first rule (with promote-on-reuse for procedural scenes):** Never perform AI video,
   audio mixing, Foley, packaging, or upload work as ad-hoc one-off scripts outside the repository's
-  reusable workflows. All generic engines, shaders, renderers, audio/Foley mixers, delivery
-  packagers, and workflow drivers must live in Git (under `tools/ai-video/`,
-  `tools/procedural-video/`, `tools/procedural-video/metal/`, `tools/procedural-video/native/`,
-  or `src/panther_journal/`) and be invoked through those workflows. If a session requires a new
-  capability, build or extend the reusable workflow in the repository first, then run the session
-  through it — keeping only private game data, campaign-specific scene definitions, transcripts,
-  credentials, and rendered media outside Git.
+  reusable workflows (`tools/ai-video/`, `tools/procedural-video/tools/`, `tools/publish-video.sh`,
+  and `panther` CLI). For **procedural video scenes**, agents may iterate freely using the
+  `.agents/skills/nano-code2video` skill (any stack: Blender `bpy`, `moderngl`/GLSL, C++, Three.js,
+  Python 2D) as self-contained 1–4 file projects (`render.sh` + scene code, flat `SHOTS` table)
+  directly in `~/Library/Application Support/Panther/procedural-video/<session>/` (outside Git),
+  and promote shared helpers or engines into Git (`tools/procedural-video/`) only once a technique
+  proves worth reusing. Fast procedural stacks (EEVEE, `moderngl`/GLSL, Three.js, Python 2D) may
+  use a direct hard-coded `render.sh` with `/tmp` contact-sheet look-dev without mandatory CLI
+  flags, config layers, or checkpointing; reserve checkpointing and GPU tiling (`--tile-rows` /
+  `--yield-ms`) for slow multi-minute local raytracers (Metal PT, Blender Cycles). Keep Panther's
+  voice/mix pipeline (`tools/procedural-video/tools/`) when campaign characters speak (for voice
+  consistency); compact inline procedural audio (`SR = 48000`) is allowed on non-dialogue or
+  standalone musical/mood pieces. Always preserve four guardrails: (1) private session scenes,
+  campaign text, and renders stay outside Git; (2) output `48 kHz` stereo AAC (`-ar 48000`) with
+  `-movflags +faststart`; (3) run local renders politely (`taskpolicy -b nice -n 18` + `ffmpeg
+  -threads 2` on macOS, or memory-capped on Kiwi's 14 GiB server); and (4) upload and publish
+  through `panther upload` and `tools/publish-video.sh` (never raw S3 writes).
 
 - Video production model policy (plan 14, audio-first): follow `docs/ai-video-process.md`.
   Use **native synchronized audio by default** (`ai_video.py cut`) for joint audio-video models
@@ -239,12 +249,14 @@ Panther is a hobby project. Rapid development beats almost everything else.
   estimated cost. Follow `docs/fal-video-comparison.md#production-model-selection`. This is not
   automatic routing or spending approval. Do not silently upgrade/fallback models or rewrite
   historical comparison provenance. Prompt video models for voice + natural scene sound with no
-  music or score so the continuous orchestral score mixes cleanly underneath. Pure-code procedural
-  films use `tools/procedural-video/metal/` (Apple Silicon dual-BVH Metal path tracer, mandatory
-  `--keyframes` QC gate, UI-friendly tiled GPU pacing and `taskpolicy -b` + 2-thread `ffmpeg`),
-  `tools/procedural-video/native/` (Kiwi/CPU SDF), or `tools/procedural-video/scene/`. Run pipeline
+  music or score so the continuous orchestral score mixes cleanly underneath. Pure-code and
+  procedural films may use `.agents/skills/nano-code2video` (1–4 file self-contained projects
+  outside Git, promoted on reuse) as well as `tools/procedural-video/metal/` (Apple Silicon
+  dual-BVH Metal path tracer, `--keyframes` QC gate, UI-friendly tiled GPU pacing and
+  `taskpolicy -b` + 2-thread `ffmpeg`), `tools/procedural-video/native/` (Kiwi/CPU SDF), or
+  `tools/procedural-video/scene/`. Run pipeline
   work on Kiwi under a memory cap (14 GiB household server); use a Mac only for capabilities only it
-  has (such as Metal raytracing). To publish a Discord-inlineable file, follow
+  has (such as Metal raytracing or local Apple Silicon GPU rendering). To publish a Discord-inlineable file, follow
   `docs/session-video-sharing.md`.
 
 - Novel link previews are separate read-time projections, never manuscript edits. Support hover,
