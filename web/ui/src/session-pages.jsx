@@ -169,9 +169,11 @@ function sortAssets(assets, newest) {
   return [...assets].sort((a, b) => (newest ? createdStamp(b) - createdStamp(a) : createdStamp(a) - createdStamp(b)) || String(a.key).localeCompare(String(b.key)));
 }
 
-function Disclosure({summary, forceOpen, children}) {
-  const [open, setOpen] = React.useState(false);
-  React.useEffect(() => { setOpen(Boolean(forceOpen)); }, [forceOpen]);
+function Disclosure({summary, forceOpen, defaultOpen=false, children}) {
+  const [open, setOpen] = React.useState(Boolean(defaultOpen || forceOpen));
+  React.useEffect(() => {
+    if (forceOpen !== undefined) setOpen(Boolean(forceOpen || defaultOpen));
+  }, [forceOpen, defaultOpen]);
   return <details className="session-disclosure" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{summary}</summary>
     {open ? <div className="session-disclosure-body">{children}</div> : null}
@@ -191,10 +193,10 @@ function finalHeading(asset) {
   return asset.kindLabel || 'Asset';
 }
 
-function AssetCards({assets, scope, gameId, onImage, onPreview, large=false}) {
+function AssetCards({assets, scope, gameId, onImage, onPreview, large=false, showTitle=false}) {
   return <ul className={large ? 'session-final-grid' : 'session-image-grid'}>{assets.map(asset => {
-    const heading = large ? finalHeading(asset) : (asset.title || asset.name || asset.kindLabel);
-    const detail = large && asset.title && asset.title !== heading && asset.title !== asset.chapterTitle ? asset.title : asset.kindLabel;
+    const heading = large && !showTitle ? finalHeading(asset) : (asset.title || asset.name || asset.kindLabel);
+    const detail = large && !showTitle && asset.title && asset.title !== heading && asset.title !== asset.chapterTitle ? asset.title : asset.kindLabel;
     return <li key={asset.key}>
     <article className="session-final-card">
       <div className="session-thumb">{asset.preview === 'image' || asset.thumbnailKey ? <Thumb scope={scope} gameId={gameId} imageKey={asset.thumbnailKey || (asset.preview === 'image' ? asset.key : null)} onImage={onImage}/> : <span className="session-thumb-fallback">{asset.kindLabel}</span>}</div>
@@ -214,6 +216,7 @@ function Library({library, scope, gameId, onImage, onPreview, onShowRun, partial
   const [newest, setNewest] = React.useState(true);
   const filtering = chip !== 'all' || query.trim() !== '';
   const finals = sortAssets((library?.finals || []).filter(asset => matchesAsset(asset, chip, query)), newest);
+  const sceneClips = sortAssets((library?.sceneClips || []).filter(asset => matchesAsset(asset, chip, query)), newest);
   const stages = (library?.stages || []).map(stage => ({
     ...stage,
     runs: stage.runs.map(run => ({
@@ -233,8 +236,8 @@ function Library({library, scope, gameId, onImage, onPreview, onShowRun, partial
     <section aria-label="Final assets">
       <h3>Final assets</h3>
       {finals.length ? <AssetCards assets={finals} scope={scope} gameId={gameId} onImage={onImage} onPreview={onPreview} large/> : <p className="session-empty">No final assets yet.</p>}
-      {!partial && (library?.sceneClips || []).length > 0 && <Disclosure summary={<span className="session-disclosure-label"><strong>Scene clips</strong><span>{assetSummary(library.sceneClips)}</span></span>}>
-        <AssetCards assets={library.sceneClips} scope={scope} gameId={gameId} onImage={onImage} onPreview={onPreview}/>
+      {!partial && sceneClips.length > 0 && <Disclosure defaultOpen summary={<span className="session-disclosure-label"><strong>Other videos &amp; Scene clips</strong><span>{assetSummary(sceneClips)}</span></span>}>
+        <AssetCards assets={sceneClips} scope={scope} gameId={gameId} onImage={onImage} onPreview={onPreview} large showTitle/>
       </Disclosure>}
     </section>
     {!partial && <section aria-label="Intermediary assets">
