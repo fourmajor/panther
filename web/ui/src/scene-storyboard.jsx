@@ -102,7 +102,7 @@ export function ShotSketch({ shot, index, characters }) {
   );
 }
 
-export function SceneStoryboard({ scene, scope, onSave, onLoadFrames, onOpenFrame, onLoadTakes, onLoadVideo, onGenerateShot, onLoadJobs, onAssemble }) {
+export function SceneStoryboard({ scene, scope, initialError = "", onSave, onLoadFrames, onOpenFrame, onLoadTakes, onLoadVideo, onGenerateShot, onLoadJobs, onAssemble }) {
   const board = scene.storyboard;
   const characters = (scene.generationInputs?.characterIds || []).map(characterDisplayName).filter(Boolean);
   const keys = (board?.shots || []).map((shot) => shot.frameKey).filter(Boolean);
@@ -116,7 +116,7 @@ export function SceneStoryboard({ scene, scope, onSave, onLoadFrames, onOpenFram
   const [editing, setEditing] = useState(false),
     [draft, setDraft] = useState([]),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
+    [error, setError] = useState(initialError);
   const prefix = useId();
   const cache = useQueryClient();
   const jobs = useQuery({
@@ -247,6 +247,7 @@ export function SceneStoryboard({ scene, scope, onSave, onLoadFrames, onOpenFram
                 icon={<ThumbsUp size={14} />}
                 pendingLabel="Approving"
                 successLabel="Approved"
+                resetKey={board.revision}
                 disabled={busy}
                 onAction={() => save({ storyboardDecision: { revision: board.revision, action: "approved" } })}
               >
@@ -256,6 +257,11 @@ export function SceneStoryboard({ scene, scope, onSave, onLoadFrames, onOpenFram
           )}
         </div>
       </div>
+      {!editing && error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
       {previousFailure && (
         <p role="status" className="text-sm text-muted-foreground">
           Previous scene generation: {previousFailure.message || "No take was produced."}
@@ -400,11 +406,6 @@ export function SceneStoryboard({ scene, scope, onSave, onLoadFrames, onOpenFram
       {takes.isError && (
         <p role="alert" className="text-sm text-destructive">
           Takes could not be loaded.
-        </p>
-      )}
-      {!editing && error && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
         </p>
       )}
       <Dialog
