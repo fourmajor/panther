@@ -57,6 +57,7 @@ MAX_CREATURE_NOTES = 2
 MAX_CREATURE_DESC_CHARS = 320
 MAX_CREATURES_LINE_CHARS = 600
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_REFERENCE_BYTES = 32 * 1024 * 1024
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 DEFAULT_VISUAL_STYLE = (
     "Painterly dark-fantasy illustration, visible brushwork, rich atmospheric lighting, "
@@ -710,7 +711,7 @@ def select_shot_references(
 
 def downscale_reference(data: bytes, *, max_long_side: int = MAX_REF_LONG_SIDE) -> bytes:
     """Decode and downscale a reference image so its longest side is <= max_long_side px."""
-    if not data or len(data) > MAX_IMAGE_BYTES:
+    if not data or len(data) > MAX_REFERENCE_BYTES:
         raise ValueError("Reference image is empty or exceeds size bound")
     image = Image.open(BytesIO(data))
     image.load()
@@ -779,7 +780,7 @@ def _fetch_reference_bytes(config: dict, key: str, cache_dir: Path) -> bytes:
         reply.raise_for_status()
         for chunk in reply.iter_content(256 * 1024):
             size += len(chunk)
-            if size > MAX_IMAGE_BYTES:
+            if size > MAX_REFERENCE_BYTES:
                 raise ValueError("Reference image exceeded size bound")
             digest.update(chunk)
             buf.write(chunk)

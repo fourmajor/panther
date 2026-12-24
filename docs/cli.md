@@ -169,6 +169,7 @@ guard. A failed race may retain an unselected candidate pair without making it o
 
 The character viewer selects physical appearances and paired artwork editions, and can restore
 an earlier pair explicitly. See [appearance operations and all-game cutover](character-appearances.md).
+`panther character set-portrait` selects a PNG, JPEG, WebP, or AVIF portrait of at most 32 MiB.
 
 The public configuration contains only public client/endpoint identifiers, never secrets. Do not
 log signed URLs, passwords, or tokens. Credential operations and actual object uploads are runtime

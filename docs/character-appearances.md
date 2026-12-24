@@ -42,7 +42,8 @@ Additional fields:
 - Association: appearanceId, assetKey; id is SHA-256 of the exact asset key.
 - Selection: appearanceId, portraitKey, modelKey, sourceKey, provenanceKey. The last three
   may be null; a portrait-only selection has all three null. Associate each selected source
-  explicitly first. Existing selections cannot be edited.
+  explicitly first. Existing selections cannot be edited. A selected portrait must be
+  PNG/JPEG/WebP/AVIF and at most 32 MiB.
 - Activation: appearanceId, selectionId, story; id must be current. The expectedRevision
   guards the current activation, not the asset or descriptor revision.
 

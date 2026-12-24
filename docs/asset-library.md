@@ -69,7 +69,7 @@ exempt old records: all records receive the same computed projection without rew
 
 Images use the character's selected portrait, the image asset itself, or that explicit preview image.
 A character without a selected portrait can use its single explicitly associated portrait; multiple
-ambiguous candidates are not guessed. Only PNG/JPEG/WebP/AVIF files up to 8 MiB receive private signed
+ambiguous candidates are not guessed. Only PNG/JPEG/WebP/AVIF files up to 32 MiB receive private signed
 image URLs. Images are not generated, videos do not autoplay, and failed images leave a readable card.
 Summaries/images are fetched through existing authenticated APIs on demand and cached only in memory
 for at most a minute (50 targets). Cache and DOM are cleared on navigation/sign-out; late responses

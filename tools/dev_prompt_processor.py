@@ -46,8 +46,8 @@ def request(folder, name, instructions, data, schema, client=None, images=None):
 def scaled_image(raw):
     """Aspect-preserving conditioning copy; immutable originals remain untouched."""
     from PIL import Image, ImageOps
-    if len(raw) > 8 * 1024**2:
-        raise ValueError('Reference image exceeds 8 MiB')
+    if len(raw) > 32 * 1024**2:
+        raise ValueError('Reference image exceeds 32 MiB')
     with Image.open(BytesIO(raw)) as image:
         if image.format not in {'PNG', 'JPEG', 'WEBP'} or image.width * image.height > 40_000_000:
             raise ValueError('Use a bounded PNG, JPEG or WebP reference')
