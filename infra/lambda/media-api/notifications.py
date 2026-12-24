@@ -3,9 +3,12 @@
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import time
+import urllib.parse
+import urllib.request
 
 import boto3
 from boto3.dynamodb.conditions import Key
@@ -13,6 +16,10 @@ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
 from access_policy import authorized
+
+logger = logging.getLogger(__name__)
+USER_AGENT = "PantherNotifications/1.0"  # Discord rejects the default urllib agent.
+DEFAULT_EDITORIAL_TITLE = "Transcript → story & screen planning"
 
 
 def event_for(workflow):
@@ -49,8 +56,9 @@ def partition(username):
 def publish(workflow):
     notice = event_for(workflow)
     if not notice:
-        return
+        return None
     table, serializer = db(), TypeSerializer()
+    created = False
     for username in sorted(set(filter(None, os.environ.get("CATALOG_READERS", "").split(",")))):
         pk = partition(username)
         suffix = f'{notice["createdAt"]:020d}#{notice["id"]}'
@@ -65,11 +73,94 @@ def publish(workflow):
             writes.append({"Put": put})
         try:
             boto3.client("dynamodb").transact_write_items(TransactItems=writes)
+            created = True
         except ClientError as exc:
             reasons = exc.response.get("CancellationReasons", [])
             if exc.response["Error"]["Code"] == "TransactionCanceledException" and reasons and reasons[0].get("Code") == "ConditionalCheckFailed" and all(r.get("Code") in {"None", "ConditionalCheckFailed"} for r in reasons):
                 continue  # Duplicate delivery/backfill never resurrects an already read notice.
             raise
+    return notice if created else None
+
+
+def is_storyboard_review(workflow, notice):
+    if not notice or notice.get("type") != "review":
+        return False
+    return workflow.get("sourceStatus") == "READY_FOR_VIDEO_DISCUSSION" or any(
+        s.get("id") == "storyboard-approval" and s.get("status") in {"paused", "queued"}
+        for s in workflow.get("stages", [])
+    )
+
+
+def review_url(workflow):
+    site = (os.environ.get("PUBLIC_SITE_URL") or "").strip().rstrip("/")
+    game = workflow.get("gameId") or ""
+    if not site or not game:
+        return None
+    identity = workflow.get("id") or ""
+    if workflow.get("kind") == "editorial" and identity.startswith("editorial~"):
+        job_id = identity.split("~", 1)[1]
+        if len(job_id) >= 24:
+            return f"{site}/games/{game}/episodes/episode-{job_id[:24]}"
+    session_id = workflow.get("sessionId")
+    if isinstance(session_id, str) and session_id.strip():
+        return f"{site}/games/{game}/pipeline/{urllib.parse.quote(session_id.strip(), safe='')}"
+    return f"{site}/games/{game}/episodes"
+
+
+def discord_message(workflow, notice):
+    game = workflow.get("gameId", "panther")
+    session_id = workflow.get("sessionId")
+    header = f"Storyboard ready for review — {game} ({session_id.strip()})" if isinstance(session_id, str) and session_id.strip() else f"Storyboard ready for review — {game}"
+    lines = [header]
+    title = str(workflow.get("title") or "").strip()
+    if title and title != DEFAULT_EDITORIAL_TITLE:
+        lines.append(title[:200])
+    url = review_url(workflow)
+    if url:
+        lines.append(url)
+    return "\n".join(lines)[:1900]
+
+
+def post_discord(url, text):
+    body = json.dumps({"content": text[:1900], "allowed_mentions": {"parse": []}}).encode()
+    request = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return response.status
+
+
+def notify_discord(workflow, notice):
+    """Best-effort once-only Discord notice for storyboard review; never raises."""
+    parameter = os.environ.get("DISCORD_WEBHOOK_PARAMETER", "").strip()
+    if not parameter or not is_storyboard_review(workflow, notice):
+        return False
+    try:
+        db().put_item(
+            Item={"pk": "DISCORD", "sk": "N#" + notice["id"], "createdAt": int(time.time()), "workflowId": notice["workflowId"]},
+            ConditionExpression="attribute_not_exists(pk)",
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        logger.warning("Discord notification dedupe failed: %s", type(exc).__name__)
+        return False
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Discord notification dedupe failed: %s", type(exc).__name__)
+        return False
+    ssm = boto3.client("ssm")
+    try:
+        url = ssm.get_parameter(Name=parameter, WithDecryption=True)["Parameter"]["Value"].strip()
+        if not url:
+            return False
+        return post_discord(url, discord_message(workflow, notice)) < 300
+    except ssm.exceptions.ParameterNotFound:
+        logger.info("Discord storyboard notification skipped: webhook parameter not set")
+        return False
+    except Exception as exc:  # noqa: BLE001 - never log exception text (may contain webhook URL)
+        logger.warning("Discord storyboard notification failed: %s", type(exc).__name__)
+        return False
 
 
 def reply(code, body):
@@ -137,9 +228,16 @@ def project_handler(event, _context):
         failures = []
         for record in event["Records"]:
             try:
-                item = TypeDeserializer().deserialize({"M": record.get("dynamodb", {}).get("NewImage", {})})
+                if record.get("eventName") == "REMOVE":
+                    continue
+                new_image = record.get("dynamodb", {}).get("NewImage")
+                if not new_image:
+                    continue
+                item = TypeDeserializer().deserialize({"M": new_image})
                 if item.get("pk", "").startswith("GAME#"):
-                    publish(item)
+                    created = publish(item)
+                    if created:
+                        notify_discord(item, created)
             except Exception:
                 failures.append({"itemIdentifier": record["dynamodb"]["SequenceNumber"]})
         return {"batchItemFailures": failures}

@@ -26,7 +26,7 @@ export class WorkflowWorkshop extends Construct {
     this.authorizer=props.authorizer;
     this.notifications=new Notifications(this,"Notifications",{api:props.api,authorizer:this.authorizer});
   }
-  bind(props:{accessEnvironment:Record<string,string>;tables:Record<string,dynamodb.Table>;browseTable:dynamodb.ITable}) {
+  bind(props:{accessEnvironment:Record<string,string>;tables:Record<string,dynamodb.Table>;browseTable:dynamodb.ITable;publicSiteUrl?:string}) {
     const index=this.index=new dynamodb.Table(this,"Index",{
       partitionKey:{name:"pk",type:dynamodb.AttributeType.STRING},sortKey:{name:"sk",type:dynamodb.AttributeType.STRING},
       billingMode:dynamodb.BillingMode.PAY_PER_REQUEST,encryption:dynamodb.TableEncryption.DEFAULT,removalPolicy:RemovalPolicy.RETAIN,
@@ -51,6 +51,6 @@ export class WorkflowWorkshop extends Construct {
     this.api.addRoutes({path:"/workflows",methods:[api.HttpMethod.GET],authorizer:this.authorizer,integration:view});
     this.api.addRoutes({path:"/workflow-progress",methods:[api.HttpMethod.POST],authorizer:this.authorizer,integration:view});
     this.api.addRoutes({path:"/workflows/rebuild",methods:[api.HttpMethod.POST],authorizer:this.authorizer,integration:new integrations.HttpLambdaIntegration("WorkshopRebuild",writer)});
-    this.notifications.bind({environment,index});
+    this.notifications.bind({environment,index,publicSiteUrl:props.publicSiteUrl});
   }
 }
