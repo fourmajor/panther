@@ -3271,18 +3271,41 @@ function renderEpisodeWorkspace(epoch) {
   }
 
   host.cleanupProduction=()=>{for(const node of host.querySelectorAll('[data-scene-storyboard]'))window.PantherUI.unmountSceneStoryboard(node);for(const node of host.querySelectorAll('[data-episode-planning]'))window.PantherUI.unmountEpisodePlanningStatus(node);};
-  function chooseScene(scene){clearEditor();for(const board of sceneDetail.querySelectorAll('[data-scene-storyboard]'))window.PantherUI.unmountSceneStoryboard(board);previewOutputKey=null;selectedScene=scene;updateURL(selectedEpisode.id,scene.id);drawScenes();for(const native of sceneDetail.querySelectorAll('select[data-react-select]'))window.PantherUI.destroySelect(native);sceneDetail.replaceChildren();const heading=document.createElement('h3');heading.textContent=scene.name;const description=document.createElement('p');description.textContent=scene.description||'';description.className='scene-prompt';description.hidden=!scene.description;
+  function applySavedScene(saved,storyboardNotice=''){
+    if(!saved||!current()||selectedEpisode?.id!==saved.episodeId)return;
+    const index=scenes.findIndex(item=>item.id===saved.id);
+    if(index>=0)scenes[index]=saved;
+    if(selectedScene?.id===saved.id)chooseScene(saved,storyboardNotice);
+    else drawScenes();
+    drawPlayback();
+  }
+  function chooseScene(scene,storyboardNotice=''){clearEditor();for(const board of sceneDetail.querySelectorAll('[data-scene-storyboard]'))window.PantherUI.unmountSceneStoryboard(board);previewOutputKey=null;selectedScene=scene;updateURL(selectedEpisode.id,scene.id);drawScenes();for(const native of sceneDetail.querySelectorAll('select[data-react-select]'))window.PantherUI.destroySelect(native);sceneDetail.replaceChildren();const heading=document.createElement('h3');heading.textContent=scene.name;const description=document.createElement('p');description.textContent=scene.description||'';description.className='scene-prompt';description.hidden=!scene.description;
     const headingRow=document.createElement('header');headingRow.className='scene-editor-heading';const editScene=button('Edit',()=>edit('scene',selectedScene));editScene.className='';window.PantherUI.styleButton(editScene,'outline');editScene.dataset.sceneEdit='true';const headingActions=document.createElement('div');headingActions.className='scene-header-actions';headingActions.id='scene-header-actions';headingActions.append(editScene);headingRow.append(heading,headingActions);
     const composer=document.createElement('section');composer.id='scene-video-composer';const work=document.createElement('section'),outputs=document.createElement('div');work.id='scene-work-progress';outputs.className='scene-output-list';const narrationJobs=document.createElement('section');narrationJobs.id='scene-narration-jobs';sceneDetail.append(headingRow,description,composer,work,outputs,narrationJobs);drawOutputs();
     if(!scene.storyboard)openSceneVideoComposer({...scene,host:composer},epoch,saved=>{const index=scenes.findIndex(item=>item.id===saved.id);if(index>=0)scenes[index]=saved;if(selectedScene?.id===saved.id){selectedScene=saved;previewOutputKey=saved.selectedOutputKey||null;}drawScenes();drawOutputs();drawPlayback();});
     const storyboard=document.createElement('div');storyboard.dataset.sceneStoryboard='true';sceneDetail.append(storyboard);
-    window.PantherUI.mountSceneStoryboard(storyboard,{scene,scope:apiScope(),
+    window.PantherUI.mountSceneStoryboard(storyboard,{scene,scope:apiScope(),initialError:storyboardNotice,
       onLoadTakes:cursor=>api('/assets',{gameId,section:'videos',cursor,view:'cards',limit:24}),onLoadVideo:key=>api('/object-url',{key}),onGenerateShot:async shot=>{const inputs=scene.generationInputs||{};const job=await api('/editorial-jobs',{},{body:{gameId,creation:{schemaVersion:2,target:'video',brief:[shot.description,shot.camera].filter(Boolean).join('\n'),characterIds:inputs.characterIds||[],sourceKeys:inputs.sourceKeys||[],contextKeys:inputs.contextKeys||[],sceneRef:{episodeId:scene.episodeId,sceneId:scene.id,revision:scene.revision},storyboardShotRef:{revision:scene.storyboard.revision,shotId:shot.shotId}}}});await showEditorialProgress(job.jobId,work,gameId,'video');},
-      ...(config.development===true?{onLoadJobs:()=>api('/scene-renders',{gameId,episodeId:scene.episodeId,sceneId:scene.id}),onGenerateShot:shot=>{const inputs=scene.generationInputs||{};return api('/scene-renders',{},{body:{gameId,episodeId:scene.episodeId,sceneId:scene.id,revision:scene.revision,shotId:shot.shotId,prompt:[shot.description,shot.camera].filter(Boolean).join('\n'),characterIds:inputs.characterIds||[],sourceKeys:inputs.sourceKeys||[],contextKeys:inputs.contextKeys||[],operationId:crypto.randomUUID().replaceAll('-','')}});},onAssemble:()=>openLocalGeneration('Scene assembly','/scene-assemblies',{gameId,episodeId:scene.episodeId,sceneId:scene.id,revision:scene.revision},async job=>{if(!current())return;const latest=await api('/scenes',{gameId,episodeId:scene.episodeId,id:scene.id});if(latest.record?.revision!==job.composition.sceneRef.revision)return;const saved=await api('/scenes',{},{body:{gameId,id:scene.id,episodeId:scene.episodeId,name:latest.record.name,description:latest.record.description||'',type:latest.record.type,expectedRevision:latest.record.revision,selectedOutputKey:job.outputKey,operationId:crypto.randomUUID().replaceAll('-','')}});if(current()){scenes[scenes.findIndex(item=>item.id===scene.id)]=saved.record;chooseScene(saved.record);drawPlayback();}})}:{}),onLoadFrames:keys=>api('/image-links',{},{body:{gameId,keys}}),onOpenFrame:key=>previewFile({key,name:'Storyboard frame',contentType:'image/png'}),onSave:async changes=>{
-      const response=await api('/scenes',{},{body:{gameId,id:scene.id,episodeId:scene.episodeId,name:scene.name,description:scene.description||'',type:scene.type||'general',expectedRevision:scene.revision,operationId:crypto.randomUUID().replaceAll('-',''),...changes}});
-      await window.PantherUI.invalidate(apiScope(),['/scenes','/episode-composition'],gameId);
-      if(!current()||selectedScene?.id!==scene.id)return;
-      scenes[scenes.findIndex(item=>item.id===scene.id)]=response.record;chooseScene(response.record);drawPlayback();
+      ...(config.development===true?{onLoadJobs:()=>api('/scene-renders',{gameId,episodeId:scene.episodeId,sceneId:scene.id}),onGenerateShot:shot=>{const inputs=scene.generationInputs||{};return api('/scene-renders',{},{body:{gameId,episodeId:scene.episodeId,sceneId:scene.id,revision:scene.revision,shotId:shot.shotId,prompt:[shot.description,shot.camera].filter(Boolean).join('\n'),characterIds:inputs.characterIds||[],sourceKeys:inputs.sourceKeys||[],contextKeys:inputs.contextKeys||[],operationId:crypto.randomUUID().replaceAll('-','')}});},onAssemble:()=>openLocalGeneration('Scene assembly','/scene-assemblies',{gameId,episodeId:scene.episodeId,sceneId:scene.id,revision:scene.revision},async job=>{if(!current())return;const latest=await api('/scenes',{gameId,episodeId:scene.episodeId,id:scene.id});if(latest.record?.revision!==job.composition.sceneRef.revision)return;const saved=await api('/scenes',{},{body:{gameId,id:scene.id,episodeId:scene.episodeId,name:latest.record.name,description:latest.record.description||'',type:latest.record.type,expectedRevision:latest.record.revision,selectedOutputKey:job.outputKey,operationId:crypto.randomUUID().replaceAll('-','')}});applySavedScene(saved.record);})}:{}),onLoadFrames:keys=>api('/image-links',{},{body:{gameId,keys}}),onOpenFrame:key=>previewFile({key,name:'Storyboard frame',contentType:'image/png'}),onSave:async changes=>{
+      try{
+        const response=await api('/scenes',{},{body:{gameId,id:scene.id,episodeId:scene.episodeId,name:scene.name,description:scene.description||'',type:scene.type||'general',expectedRevision:scene.revision,operationId:crypto.randomUUID().replaceAll('-',''),...changes}});
+        applySavedScene(response.record);
+      }catch(error){
+        if(error.status===409){
+          await window.PantherUI.invalidate(apiScope(),['/scenes','/episode-composition'],gameId);
+          let latest=null;
+          try{latest=await api('/scenes',{gameId,episodeId:scene.episodeId,id:scene.id});}catch{}
+          if(latest?.record){
+            const wanted=changes.storyboardDecision,actual=latest.record.storyboard?.decision;
+            const satisfied=Boolean(wanted&&actual&&actual.revision===wanted.revision&&actual.action===wanted.action);
+            const notice=satisfied?'':'This scene was updated and refreshed to the latest version. Review it before saving again.';
+            applySavedScene(latest.record,notice);
+            if(satisfied)return;
+            throw new Error(notice);
+          }
+        }
+        throw error;
+      }
     }});
     if(config.development===true){const narration=button('Narration',()=>openNarration(gameId,selectedEpisode,{id:selectedScene.id,key:previewOutputKey||selectedScene.selectedOutputKey||selectedScene.mapAssetKey,name:selectedScene.name,narration:selectedScene.narration}));narration.dataset.sceneNarration='true';narration.disabled=false;headingActions.append(narration);void api('/narration-jobs',{gameId,episodeId:scene.episodeId}).then(result=>{if(current()&&selectedScene?.id===scene.id)for(const job of (result.jobs||[]).filter(job=>job.sceneId===scene.id))void openLocalGeneration('Narration','/narration-jobs',{gameId,episodeId:scene.episodeId,sceneId:scene.id},()=>{},job);}).catch(()=>{});if(!scene.storyboard)void watchLocalSceneRender(gameId,scene.id,epoch);}else void restoreSceneVideoProgress(scene,work,gameId,epoch);
   }
