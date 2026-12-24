@@ -614,6 +614,7 @@ The full operational instructions are in `docs/local-model-workflow.md` in the t
 To replace only a portrait, first upload a new character-tagged image and inspect
 `character show`. Run `character set-portrait --game GAME_ID --character CHARACTER_ID
 --portrait-key KEY --expected-revision EXACT_32_HEX_ACTIVATION_REVISION --reason 'WHY'`.
+The selected portrait must be PNG, JPEG, WebP, or AVIF and at most 32 MiB.
 This creates an immutable artwork pair, preserving all old assets and the selected model. Inspect the
 result; never automatically retry a revision conflict. Changing a portrait does not register
 new turnaround references or authorize model generation. Visually inspect the image before selection.

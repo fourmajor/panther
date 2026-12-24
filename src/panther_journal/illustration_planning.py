@@ -79,7 +79,7 @@ def snapshot(config, game, chapter_id, folder):
         # Do not expose accounts, players, signed URLs or unnecessary catalog data to AI.
         appearances[identity] = {"name": character["name"], "appearance": descriptor, "selection": selected}
         if selected:
-            for field, limit in (("portraitKey", 8 * 1024**2), ("modelKey", 5 * 1024**2)):
+            for field, limit in (("portraitKey", 32 * 1024**2), ("modelKey", 5 * 1024**2)):
                 if selected.get(field):
                     key = selected[field]
                     sources[key] = reference(config, game, key, limit)

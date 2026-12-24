@@ -733,10 +733,21 @@ def recover(body, actor):
         pins.append(parent["chapterSource"])
     if parent.get("selectedMap"):
         pins.append(parent["selectedMap"])
+    appearance_keys = set()
     for character in parent.get("selectedCharacters", []):
-        pins.extend(character.get("appearanceAssets", []))
+        appearance_assets = character.get("appearanceAssets", [])
+        pins.extend(appearance_assets)
+        appearance_keys.update(ref["key"] for ref in appearance_assets if isinstance(ref, dict) and ref.get("key"))
+        thumbnail = character.get("details", {}).get("thumbnailAssetKey")
+        if thumbnail:
+            appearance_keys.add(thumbnail)
     for pin in pins:
-        maximum = 20 * 1024**2 if pin == parent.get("selectedMap") else 16 * 1024**2
+        if pin == parent.get("selectedMap"):
+            maximum = 20 * 1024**2
+        elif pin.get("key") in appearance_keys:
+            maximum = media.MAX_POSTER_BYTES
+        else:
+            maximum = 16 * 1024**2
         current, _ = asset(pin["key"], parent["gameId"], maximum=maximum)
         if any(current[field] != pin[field] for field in ("key", "sha256", "size")):
             raise ValueError("Pinned recovery input changed")

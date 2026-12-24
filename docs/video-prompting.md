@@ -55,7 +55,7 @@ Exact input schemas:
 Reference portraits are individual images, never a contact sheet masquerading as a
 starting frame. Conditioning copies apply EXIF orientation and preserve aspect ratio
 within 1536 pixels per edge; originals and immutable pins remain unchanged. Image
-inputs must be same-game PNG/JPEG/WebP, no larger than 8 MiB or 40 million pixels.
+inputs must be same-game PNG/JPEG/WebP, no larger than 32 MiB or 40 million pixels.
 
 This adds no automatic image-generation pass, paid retry, voice reference or cloned
 voice. Reference endpoint prices remain unknown until exact settings-specific pricing

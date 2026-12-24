@@ -23,7 +23,7 @@ s3 = Storage(raw_s3, BUCKET_NAME)
 SIGNED_URL_TTL_SECONDS = int(os.environ.get("SIGNED_URL_TTL_SECONDS", "300"))
 ROOT_PREFIX = "games/"
 MAX_MODEL_BYTES = 5 * 1024 * 1024
-MAX_POSTER_BYTES = 8 * 1024 * 1024
+MAX_POSTER_BYTES = 32 * 1024 * 1024
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024
 MODEL_PUBLISHERS = set(filter(None, os.environ.get("MODEL_PUBLISHERS", "").split(",")))
 

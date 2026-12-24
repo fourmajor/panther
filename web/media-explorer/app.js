@@ -1593,7 +1593,7 @@ async function uploadCharacterPortrait(gameId,characterId,file,epoch,setThumbnai
   if(!record || record.characterId!==characterId){status.textContent="Wait for the profile to load.";return;}
   button.disabled=true;
   try {
-    if(!["image/png","image/jpeg","image/webp"].includes(file.type)||file.size>20*1024**2||!file.size)throw new Error("Choose a PNG, JPEG or WebP under 20 MiB.");
+    if(!["image/png","image/jpeg","image/webp"].includes(file.type)||file.size>32*1024**2||!file.size)throw new Error("Choose a PNG, JPEG or WebP under 32 MiB.");
     const bytes=await file.arrayBuffer(),sha256=btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)))),operationId=crypto.randomUUID().replaceAll("-","");
     status.textContent="Uploading portrait…";
     const signed=await api("/uploads",{},{body:{gameId,assetId:`portrait-${operationId}`,kind:"portrait",filename:file.name,size:file.size,contentType:file.type,sha256,metadata:{title:`${record.name} portrait`,category:"reference",characterIds:[characterId],extra:{relationshipRole:"finished",generation:{schemaVersion:1,method:"unknown",cost:{status:"unknown"}}}}}});
@@ -2691,7 +2691,7 @@ async function narrativePreviewData(target, gameId) {
   let imageUrl;
   if (typeof imageKey === "string" && imageKey.startsWith(`games/${gameId}/assets/`) && !imageKey.split("/").includes("..")) {
     const image = await api("/object-url", {key: imageKey}).catch(() => null);
-    if (image && /^image\/(png|jpeg|webp|avif)$/.test(image.contentType) && image.size > 0 && image.size <= 8 * 1024 * 1024) imageUrl = image.url;
+    if (image && /^image\/(png|jpeg|webp|avif)$/.test(image.contentType) && image.size > 0 && image.size <= 32 * 1024 * 1024) imageUrl = image.url;
   }
   const value = {schemaVersion: 1, title, summary, source, imageUrl, imageLabel};
   // A late response must not repopulate the cache after sign-out or a game change.
