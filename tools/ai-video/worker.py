@@ -1092,8 +1092,18 @@ def presign_dialogue_windows(cfg: dict, session_dir: Path, book: dict, run_id: s
             "description": f"Temporary locked dialogue window for {sid} voice lock.",
             **({"sessionId": book["sessionId"]} if book.get("sessionId") else {}),
             "extra": {
-                "relationshipRole": "processing",
+                "relationshipRole": "intermediate",
                 "episodeRef": {"episodeId": book["episodeId"]},
+                "generation": {
+                    "schemaVersion": 1,
+                    "method": "ai",
+                    "model": "google/gemini-3.8-flash-tts",
+                    "provider": "openrouter",
+                    "inference": "remote",
+                    "execution": "local",
+                    "tool": "tools/ai-video/worker.py",
+                    "cost": {"status": "unknown"},
+                },
             },
         }
         meta_path.write_text(json.dumps(meta, indent=1))
