@@ -1389,7 +1389,7 @@ def run_episode(
                 take_rec = existing_completed[-1]
             else:
                 print(f"[{session_id or episode_id}] Generating {sid} ({shot['kind']}, {ai_video.billed_seconds(shot)}s, {ai_video.route(shot)})...")
-                ai_video.cmd_take(SimpleNamespace(session=str(session_dir), shot=sid, defect=None, poll=10))
+                ai_video.run_take(session_dir, book, sid)
                 st = ai_video.take_state(session_dir)
                 completed = [t for t in st.get(sid, []) if t.get("status", "completed") == "completed"]
                 if not completed:
@@ -1399,17 +1399,7 @@ def run_episode(
             ok, note = _verify_take_qc(session_dir / take_rec["path"], shot["kind"] == "dialogue")
             if not ok:
                 raise RuntimeError(f"{sid} take {take_rec['take']} failed technical QC: {note}")
-            ai_video.cmd_review(
-                SimpleNamespace(
-                    session=str(session_dir),
-                    shot=sid,
-                    take=take_rec["take"],
-                    accept=True,
-                    reject=None,
-                    nudge=0.0,
-                    notes=f"Automated technical QC: {note}",
-                )
-            )
+            ai_video.review(session_dir, sid, take_rec["take"], True, None, None)
             reporter.stage(stage_id, "done")
 
         # Cut & master (native synced Muse audio + narration + ducked orchestral score, -14 LUFS, 48 kHz AAC).
@@ -1419,7 +1409,7 @@ def run_episode(
 
         # Deliver (ffprobe verification + 16-panel contact sheet + <10 MB Discord copy).
         reporter.stage("delivery", "running")
-        delivery = ai_video.deliver(session_dir, book, video=final_mp4)
+        delivery = ai_video.deliver(session_dir, book, cut_path=final_mp4)
 
         # Compute total cost from ledger + TTS report.
         ledger = ai_video.Ledger(session_dir, book["budgetUsd"])
