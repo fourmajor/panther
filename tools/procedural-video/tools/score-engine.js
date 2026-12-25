@@ -6,7 +6,7 @@
 // formant choir (ah/oh/oo), inharmonic bells, celesta, bass drum, tam-tam/cymbal, and an 8-line FDN hall reverb.
 // Usage: SESSION=sessions/<name> node tools/score-engine.js
 const fs = require('fs'), path = require('path'), wav = require('./wav'), { session } = require('./session');
-const SES = session(), root = SES.root, TM = JSON.parse(fs.readFileSync(path.join(root, 'out', 'timing.json'), 'utf8'));
+const SES = session(), root = SES.root, outDir = process.env.SCORE_OUT_DIR ? path.resolve(process.env.SCORE_OUT_DIR) : path.join(root, 'out'), TM = JSON.parse(fs.readFileSync(path.join(outDir, 'timing.json'), 'utf8'));
 const SR = 48000, TOTAL = TM.total, N = Math.ceil(TOTAL * SR), TAU = Math.PI * 2;
 const dryL = new Float32Array(N), dryR = new Float32Array(N), wet = new Float32Array(N);
 let seed = 1234567; const rng = () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
@@ -144,5 +144,5 @@ for (const l of TM.lines) { if (l.hasVoice) continue; const a = Math.floor((l.st
 let peak = 0; const L = new Float32Array(N), R = new Float32Array(N);
 for (let i = 0; i < N; i++) { const t = i / SR, f = Math.min(1, t / 0.4) * Math.min(1, Math.max(0, (TOTAL - t) / 1.4)); L[i] = Math.tanh((dryL[i] + wl[i] * 0.55) * duck[i] * f * 0.9); R[i] = Math.tanh((dryR[i] + wr[i] * 0.55) * duck[i] * f * 0.9); peak = Math.max(peak, Math.abs(L[i]), Math.abs(R[i])); }
 const gn = 0.7 / Math.max(peak, 1e-6); for (let i = 0; i < N; i++) { L[i] *= gn; R[i] *= gn; }
-wav.write(path.join(root, 'out', 'score.wav'), L, R, SR);
-console.log(`score: ${TOTAL.toFixed(2)}s -> out/score.wav (pre-normalise peak ${peak.toFixed(3)})`);
+wav.write(path.join(outDir, 'score.wav'), L, R, SR);
+console.log(`score: ${TOTAL.toFixed(2)}s -> ${path.join(outDir, 'score.wav')} (pre-normalise peak ${peak.toFixed(3)})`);

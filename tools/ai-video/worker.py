@@ -1,0 +1,1404 @@
+#!/usr/bin/env python3
+"""Approval-triggered AI session video worker (plan 14, Meta Muse Video 2).
+
+Watches Panther for planned episodes whose scene storyboards have all been
+owner-approved, then runs the full audio-first pipeline automatically within
+the $9.00 session budget cap:
+  1. Fetch approved episode scenes + editorial artifacts (audio script, cast lock, frames).
+  2. Synthesize distinct gender-verified Gemini TTS voices + continuous orchestral score.
+  3. Build and validate shotbook.json + presigned dialogue audio windows.
+  4. Generate Meta Muse Video 2 takes sequentially via tools/ai-video/ai_video.py.
+  5. Cut with native synchronized audio + off-screen narration + ducked score (-14 LUFS, 48 kHz AAC).
+  6. Deliver (ffprobe verification, 16-panel contact sheet, <10 MB Discord copy).
+  7. Upload to Panther as the official session-video asset, publish Discord-inlineable MP4,
+     update session pipeline progress, and notify Discord.
+
+Usage:
+  worker.py poll --work-dir DIR [--game GAME] [--approved-after ISO] [--once] [--dry-run]
+  worker.py run  --game GAME --episode EPISODE_ID --work-dir DIR [--prepare-only] [--skip-publish] [--force]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+AI_VIDEO_DIR = Path(__file__).resolve().parent
+SRC_DIR = REPO_ROOT / "src"
+for p in (str(AI_VIDEO_DIR), str(SRC_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import ai_video  # noqa: E402
+from panther_journal import cloud, workflows  # noqa: E402
+
+SITE_URL = os.environ.get("PANTHER_SITE_URL", "https://panther.fourmajor.com").rstrip("/")
+USER_AGENT = "PantherVideoWorker/1.0"
+DEFAULT_BUDGET_USD = 9.00
+TTS_CAP_USD = 1.00
+
+# Official Gemini TTS voice presets grouped by vocal gender for automatic guardrails.
+GEMINI_MALE_VOICES = {
+    "Achird", "Algenib", "Algieba", "Alnilam", "Charon", "Enceladus", "Fenrir",
+    "Iapetus", "Orus", "Puck", "Rasalgethi", "Sadachbia", "Sadaltager", "Schedar",
+    "Umbriel", "Zubenelgenubi",
+}
+GEMINI_FEMALE_VOICES = {
+    "Achernar", "Aoede", "Autonoe", "Callirrhoe", "Despina", "Erinome", "Gacrux",
+    "Kore", "Laomedeia", "Leda", "Pulcherrima", "Sulafat", "Vindemiatrix", "Zephyr",
+}
+MALE_FALLBACK_ORDER = [
+    "Iapetus", "Achird", "Enceladus", "Schedar", "Umbriel", "Alnilam",
+    "Algieba", "Rasalgethi", "Orus", "Fenrir", "Puck", "Charon",
+]
+FEMALE_FALLBACK_ORDER = [
+    "Aoede", "Kore", "Leda", "Sulafat", "Callirrhoe", "Despina",
+    "Vindemiatrix", "Gacrux", "Zephyr",
+]
+
+STYLE_BASE = (
+    "Grounded photorealistic dark-fantasy live-action cinema shot on 35mm anamorphic lens, "
+    "natural skin and material textures, physically plausible lighting, believable anatomy and hands, "
+    "no subtitles, no on-screen text."
+)
+DIALOGUE_AUDIO_PREFIX = (
+    "The soundtrack is the supplied Audio 1 spoken verbatim by this character: "
+    "voice only, no music, no score, no other voices. "
+)
+SCENE_AUDIO_SUFFIX = (
+    " Audio: natural environmental scene sound and foley only; no music, no score, no spoken dialogue."
+)
+
+
+def _slug(value: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", (value or "").lower()).strip("-")
+    return s[:64] or "session"
+
+
+def _read_regular_secret(path: Path) -> str:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"Secret file must be a regular non-symlink file: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise RuntimeError(f"Secret file must be a regular file: {path.name}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return fh.read(4096).strip()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _ensure_openrouter_key() -> str:
+    """Resolve OpenRouter API key into env (never logged/printed)."""
+    if os.environ.get("OPENROUTER_API_KEY", "").strip():
+        return os.environ["OPENROUTER_API_KEY"].strip()
+    candidates = []
+    if os.environ.get("OPENROUTER_KEY_FILE"):
+        candidates.append(Path(os.environ["OPENROUTER_KEY_FILE"].strip()))
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if cred_dir:
+        candidates.append(Path(cred_dir) / "openrouter.key")
+    candidates.append(Path.home() / ".local/share/panther-creds/openrouter.key")
+    for path in candidates:
+        if path.exists():
+            val = _read_regular_secret(path)
+            if val:
+                os.environ["OPENROUTER_API_KEY"] = val
+                return val
+    raise RuntimeError(
+        "OpenRouter API key unavailable. Set OPENROUTER_API_KEY or OPENROUTER_KEY_FILE "
+        "(or stage ~/.local/share/panther-creds/openrouter.key)."
+    )
+
+
+def _discord_webhook_url() -> str | None:
+    candidates = []
+    if os.environ.get("DISCORD_WEBHOOK_FILE"):
+        candidates.append(Path(os.environ["DISCORD_WEBHOOK_FILE"].strip()))
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if cred_dir:
+        candidates.append(Path(cred_dir) / "discord-webhook.url")
+    candidates.extend([
+        Path.home() / ".local/share/panther-creds/discord-webhook.url",
+        Path("/etc/unicorn-crew/secrets/discord-webhook.url"),
+    ])
+    for path in candidates:
+        try:
+            if path.exists():
+                val = _read_regular_secret(path)
+                if val.startswith("https://"):
+                    return val
+        except OSError:
+            continue
+    return None
+
+
+def post_discord(text: str) -> bool:
+    url = _discord_webhook_url()
+    if not url:
+        return False
+    body = json.dumps({"content": text[:1900], "allowed_mentions": {"parse": []}}).encode()
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status < 300
+    except Exception as exc:  # noqa: BLE001 - never log webhook URL
+        print(f"discord notify failed: {type(exc).__name__}", file=sys.stderr)
+        return False
+
+
+def _parse_iso_epoch(value: str | None) -> float:
+    if not value:
+        return 0.0
+    text = str(value).strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return float(text)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _ffprobe_json(path: Path) -> dict:
+    raw = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height,sample_rate:format=duration,size",
+            "-of",
+            "json",
+            str(path),
+        ],
+        text=True,
+    )
+    return json.loads(raw)
+
+
+def _download_object(cfg: dict, key: str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    url = cloud.api(cfg, "GET", "/object-url", params={"key": key})["url"]
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = resp.read()
+    dest.write_bytes(data)
+    return dest
+
+
+def _fetch_json_object(cfg: dict, key: str) -> dict:
+    url = cloud.api(cfg, "GET", "/object-url", params={"key": key})["url"]
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _convert_to_png(src: Path, dst: Path, *, scale: str | None = None) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-threads", "2", "-i", str(src)]
+    if scale:
+        cmd.extend(["-vf", scale])
+    cmd.extend(["-frames:v", "1", str(dst)])
+    subprocess.run(cmd, check=True)
+    return dst
+
+
+def _list_all_episodes(cfg: dict, game_id: str) -> list[dict]:
+    records, cursor = [], None
+    for _ in range(25):
+        params = {"gameId": game_id, **({"cursor": cursor} if cursor else {})}
+        page = cloud.api(cfg, "GET", "/episodes", params=params)
+        records.extend(page.get("records") or [])
+        cursor = page.get("cursor")
+        if not cursor:
+            break
+    return records
+
+
+def _list_all_scenes(cfg: dict, game_id: str, episode_id: str) -> list[dict]:
+    records, cursor = [], None
+    for _ in range(25):
+        params = {
+            "gameId": game_id,
+            "episodeId": episode_id,
+            **({"cursor": cursor} if cursor else {}),
+        }
+        page = cloud.api(cfg, "GET", "/scenes", params=params)
+        records.extend(page.get("records") or [])
+        cursor = page.get("cursor")
+        if not cursor:
+            break
+    return records
+
+
+def _episode_has_finished_video(cfg: dict, game_id: str, episode_id: str, session_id: str | None) -> bool:
+    cursor = None
+    for _ in range(10):
+        params = {"gameId": game_id, "section": "videos", "limit": 50, **({"cursor": cursor} if cursor else {})}
+        page = cloud.api(cfg, "GET", "/assets", params=params)
+        for asset in page.get("assets") or []:
+            meta = asset.get("metadata") or {}
+            extra = meta.get("extra") or {}
+            if extra.get("relationshipRole") != "finished":
+                continue
+            ep_ref = extra.get("episodeRef") or {}
+            if ep_ref.get("episodeId") == episode_id:
+                return True
+            if session_id and meta.get("sessionId") == session_id and asset.get("kind") == "session-video":
+                return True
+        cursor = page.get("cursor")
+        if not cursor:
+            break
+    return False
+
+
+def approval_summary(episode: dict, scenes: list[dict]) -> dict | None:
+    """Return ordered approved scenes + fingerprint, or None if not 100% owner-approved."""
+    order = episode.get("sceneIds") or []
+    if not order:
+        return None
+    by_id = {s["id"]: s for s in scenes}
+    ordered = []
+    latest_updated = 0.0
+    fp_parts = [episode["gameId"], episode["id"]]
+    for sid in order:
+        scene = by_id.get(sid)
+        if not scene:
+            return None
+        board = scene.get("storyboard") or {}
+        decision = board.get("decision") or {}
+        if (
+            scene.get("planningState") != "ready"
+            or board.get("origin") != "ai"
+            or decision.get("action") != "approved"
+            or decision.get("revision") != board.get("revision")
+            or not board.get("shots")
+        ):
+            return None
+        ordered.append(scene)
+        latest_updated = max(latest_updated, _parse_iso_epoch(scene.get("updatedAt")))
+        fp_parts.append(f"{sid}:{board['revision']}:{decision['action']}")
+    fingerprint = hashlib.sha256("|".join(fp_parts).encode("utf-8")).hexdigest()
+    run_id = hashlib.sha256(f"ai-video-v1:{fingerprint}".encode("utf-8")).hexdigest()
+    return {
+        "scenes": ordered,
+        "fingerprint": fingerprint,
+        "runId": run_id,
+        "approvedAt": latest_updated,
+    }
+
+
+# ---------- Markdown artifact parsers ----------
+
+
+def _parse_markdown_tables(markdown: str) -> list[tuple[list[str], list[list[str]]]]:
+    tables = []
+    lines = markdown.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if line.startswith("|") and i + 1 < len(lines) and re.match(r"^\|[\s:|-]+\|?$", lines[i + 1].strip()):
+            header = [c.strip().strip("`*") for c in line.strip("|").split("|")]
+            i += 2
+            rows = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                cols = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if len(cols) >= len(header):
+                    rows.append(cols[: len(header)])
+                i += 1
+            tables.append((header, rows))
+        else:
+            i += 1
+    return tables
+
+
+def _infer_gender_hint(speaker_id: str, text_blob: str) -> str | None:
+    low = text_blob.lower()
+    if speaker_id == "narrator":
+        return "male"
+    female_hits = len(re.findall(r"\b(she|her|hers|woman|lady|witch|queen|girl|female|actress|soprano|alto)\b", low))
+    male_hits = len(re.findall(r"\b(he|him|his|man|baritone|tenor|bass|swashbuckler|paladin|bearded|beard|stubble|guy|male)\b", low))
+    if male_hits > female_hits:
+        return "male"
+    if female_hits > male_hits:
+        return "female"
+    return None
+
+
+def parse_audio_script(markdown: str, cast_markdown: str = "") -> tuple[dict, list[dict], list[dict]]:
+    """Parse voice cast, numbered lines, and music cue sheet from video-audio-script markdown."""
+    voices: dict[str, dict] = {}
+    lines_out: list[dict] = []
+    cues_out: list[dict] = []
+    tables = _parse_markdown_tables(markdown)
+    used_voices: set[str] = set()
+    voice_notes: list[str] = []
+
+    for header, rows in tables:
+        h = [x.lower() for x in header]
+        if any("speaker" in x for x in h) and any("voice" in x for x in h):
+            for row in rows:
+                sid = row[0].strip("`* ").lower()
+                role = row[1].strip("* ")
+                raw_voice = re.sub(r"[^A-Za-z]", "", row[2])
+                direction = row[3].strip("* ") if len(row) > 3 else ""
+                # Combine role + direction + speaker's cast-lock section for gender verification.
+                cast_snip = ""
+                m_cast = re.search(rf"###[^\n]*`{re.escape(sid)}`[\s\S]*?(?=\n###|\n##|\Z)", cast_markdown, re.I)
+                if m_cast:
+                    cast_snip = m_cast.group(0)
+                gender = _infer_gender_hint(sid, f"{role} {direction} {cast_snip}")
+                chosen = raw_voice
+                if gender == "male" and chosen not in GEMINI_MALE_VOICES:
+                    chosen = next((v for v in MALE_FALLBACK_ORDER if v not in used_voices), "Iapetus")
+                    voice_notes.append(f"{sid}: replaced {raw_voice!r} with male preset {chosen!r}")
+                elif gender == "female" and chosen not in GEMINI_FEMALE_VOICES:
+                    chosen = next((v for v in FEMALE_FALLBACK_ORDER if v not in used_voices), "Aoede")
+                    voice_notes.append(f"{sid}: replaced {raw_voice!r} with female preset {chosen!r}")
+                elif chosen not in GEMINI_MALE_VOICES and chosen not in GEMINI_FEMALE_VOICES:
+                    chosen = next((v for v in MALE_FALLBACK_ORDER if v not in used_voices), "Orus")
+                    voice_notes.append(f"{sid}: replaced unknown {raw_voice!r} with {chosen!r}")
+                used_voices.add(chosen)
+                voices[sid] = {"voice": chosen, "instructions": direction or f"Natural expressive voice for {role}."}
+
+        elif any("lineid" in x or x == "id" for x in h) and any("exactwords" in x or "words" in x or "text" in x for x in h):
+            for row in rows:
+                lid = row[0].strip("`* ")
+                if not re.fullmatch(r"L\d+", lid):
+                    continue
+                speaker = row[1].strip("`* ").lower()
+                mode_raw = row[2].lower()
+                mode = "dialogue" if ("dialogue" in mode_raw or "lip" in mode_raw or "on-screen" in mode_raw) and "narration" not in mode_raw else "narration"
+                text = row[3].strip().strip('"“”')
+                delivery = row[4].strip() if len(row) > 4 else ""
+                m_sec = re.search(r"(\d+(?:\.\d+)?)", row[5]) if len(row) > 5 else None
+                target_s = float(m_sec.group(1)) if m_sec else max(2.0, len(text.split()) / 2.6)
+                lines_out.append({
+                    "id": lid,
+                    "speaker": speaker,
+                    "mode": mode,
+                    "text": text,
+                    "delivery": delivery,
+                    "targetSeconds": target_s,
+                })
+
+        elif any("mood" in x or "cue" in x or "section" in x for x in h) and any("tempo" in x or "timecode" in x for x in h):
+            for row in rows:
+                cues_out.append({
+                    "section": row[0].strip("* "),
+                    "timecode": row[1].strip("* ") if len(row) > 1 else "",
+                    "mood": row[2].strip("* ") if len(row) > 2 else "",
+                    "tempo": row[3].strip("* ") if len(row) > 3 else "",
+                    "notes": row[4].strip("* ") if len(row) > 4 else "",
+                })
+
+    if "_default" not in voices:
+        voices["_default"] = voices.get("narrator") or {"voice": "Charon", "instructions": "Measured gothic baritone."}
+    if voice_notes:
+        print("Voice gender guard adjustments:", "; ".join(voice_notes))
+    return voices, lines_out, cues_out
+
+
+def parse_cast_lock(markdown: str) -> dict[str, dict]:
+    """Extract per-character portrait keys and verbatim identity blocks from video-cast-lock."""
+    cast: dict[str, dict] = {}
+    sections = re.split(r"(?m)^###\s+", markdown)
+    for sec in sections[1:]:
+        first_line = sec.splitlines()[0]
+        m_id = re.search(r"`([a-z0-9-]+)`", first_line)
+        if not m_id:
+            continue
+        cid = m_id.group(1)
+        m_portrait = re.search(r"Portrait:\s*`([^`]+)`", sec)
+        portrait_key = m_portrait.group(1).strip() if m_portrait else None
+        # Verbatim identity block lives in blockquote lines after "Identity Block"
+        identity = ""
+        m_block = re.search(r"Identity Block[^\n]*\n((?:\s*>[^\n]*\n?)+)", sec, re.I)
+        if m_block:
+            identity = " ".join(
+                re.sub(r"^\s*>\s*", "", ln).strip()
+                for ln in m_block.group(1).splitlines()
+                if ln.strip()
+            )
+        if not identity:
+            identity = f"{cid}, grounded photorealistic live-action dark-fantasy adventurer matching the pinned official reference portrait."
+        # Strip raw S3-ish file paths from prompt prose while keeping verbatim visual traits (>= 40 chars).
+        clean_id = re.sub(r"`[^`]+\.(?:png|webp|jpg|jpeg|glb)`", "the pinned reference", identity)
+        clean_id = re.sub(r"\s+", " ", clean_id).strip()
+        if len(clean_id) < 45:
+            clean_id = f"{clean_id} Grounded photorealistic live-action appearance preserved faithfully from the reference sheet."
+        cast[cid] = {
+            "identity": clean_id,
+            "portraitKey": portrait_key,
+        }
+    return cast
+
+
+# ---------- Audio lock (TTS + trim + timing + score) ----------
+
+
+def _trim_silence(src: Path, dst: Path) -> float:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    # Trim leading/trailing silence gently (-42 dB), resample to 48 kHz mono 16-bit WAV.
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-threads",
+            "2",
+            "-i",
+            str(src),
+            "-af",
+            "silenceremove=start_periods=1:start_silence=0.05:start_threshold=-42dB,"
+            "areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-42dB,areverse",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(dst),
+        ],
+        check=True,
+    )
+    info = _ffprobe_json(dst)
+    dur = float(info["format"].get("duration") or 0.0)
+    if dur < 0.2:
+        shutil.copy2(src, dst)
+        dur = float(_ffprobe_json(dst)["format"].get("duration") or 1.0)
+    return round(dur, 3)
+
+
+def synthesize_voices(session_dir: Path, voices: dict, lines: list[dict]) -> dict[str, dict]:
+    audio_dir = session_dir / "audio"
+    raw_dir = audio_dir / "voices_raw"
+    trim_dir = audio_dir / "voices"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    trim_dir.mkdir(parents=True, exist_ok=True)
+
+    voices_path = session_dir / "voices.json"
+    lines_path = session_dir / "lines.json"
+    voices_path.write_text(json.dumps(voices, indent=2))
+    lines_path.write_text(json.dumps(lines, indent=2))
+
+    missing = [ln["id"] for ln in lines if not (raw_dir / f"{ln['id']}.wav").exists() or (raw_dir / f"{ln['id']}.wav").stat().st_size < 1000]
+    if missing:
+        tts_script = REPO_ROOT / "tools/procedural-video/tools/voice/tts_gemini.py"
+        cmd = [
+            sys.executable,
+            str(tts_script),
+            str(lines_path),
+            str(voices_path),
+            str(raw_dir),
+            "--only",
+            ",".join(missing),
+            "--cap-usd",
+            str(TTS_CAP_USD),
+        ]
+        subprocess.run(cmd, check=True)
+
+    trimmed: dict[str, dict] = {}
+    for ln in lines:
+        raw_wav = raw_dir / f"{ln['id']}.wav"
+        if not raw_wav.exists():
+            raise RuntimeError(f"TTS missing output for {ln['id']}")
+        out_wav = trim_dir / f"{ln['id']}.wav"
+        dur = _trim_silence(raw_wav, out_wav)
+        trimmed[ln["id"]] = {
+            **ln,
+            "audio": f"audio/voices/{ln['id']}.wav",
+            "seconds": dur,
+        }
+    return trimmed
+
+
+def _extract_shot_line_ids(desc: str) -> list[str]:
+    m = re.search(r"Lines?\s+([A-Z0-9,\s()a-z-]+?)(?:\||\.|\n)", desc)
+    scope = m.group(1) if m else desc[:120]
+    ids = re.findall(r"\bL\d+\b", scope)
+    seen, out = set(), []
+    for lid in ids:
+        if lid not in seen:
+            seen.add(lid)
+            out.append(lid)
+    return out
+
+
+def _detect_shot_cast(desc: str, scene_chars: list[str], cast_map: dict[str, dict]) -> list[str]:
+    low = desc.lower()
+    if "no identifiable characters" in low:
+        return []
+    found = []
+    # Prefer characters explicitly named in the shot description (either slug or first name).
+    for cid in cast_map:
+        first = cid.split("-")[0]
+        if re.search(rf"\b{re.escape(cid)}\b", low) or (len(first) >= 4 and re.search(rf"\b{re.escape(first)}\b", low)):
+            if cid not in found:
+                found.append(cid)
+    if not found:
+        for cid in scene_chars:
+            if cid in cast_map and cid not in found:
+                first = cid.split("-")[0]
+                if re.search(rf"\b{re.escape(first)}\b", low):
+                    found.append(cid)
+    return found[:3]
+
+
+def _write_score_script(session_dir: Path, cues: list[dict]) -> None:
+    """Write a continuous dark-fantasy orchestral score.js keyed to timing.json."""
+    score_js = """\
+// Auto-generated continuous orchestral score for tools/procedural-video/tools/score-engine.js.
+module.exports = function compose(api) {
+  const { TM, TOTAL, P, seq, chord, hit, strings, pluck, brass, wind, timp, bdrum, choir, bell, wash, sfxImpact, sfxHeartbeat } = api;
+  const shots = TM.shots || [];
+  if (!shots.length) return;
+  const t1 = TOTAL * 0.28;
+  const t2 = TOTAL * 0.62;
+  const t3 = TOTAL * 0.84;
+
+  // Continuous low string bed evolving across four dramatic acts.
+  const prog = [
+    [0, t1, ['D2', 'A2', 'F3'], 0.34],
+    [t1, t2, ['D2', 'Bb2', 'G3'], 0.42],
+    [t2, t3, ['C2', 'G2', 'Eb3'], 0.50],
+    [t3, Math.max(t3 + 1, TOTAL - 1.4), ['D2', 'A2', 'F3'], 0.38],
+  ];
+  for (const [a, b, notes, vel] of prog) {
+    if (b <= a + 0.2) continue;
+    chord('vc', a, notes, b - a, vel, (n, d, v) => strings(n, d, v, { att: 0.7, rel: 1.0, dark: 0.45 }));
+    P('cb', strings(notes[0], b - a, vel * 0.85, { att: 0.8, rel: 1.1 }), a);
+  }
+
+  // Atmospheric bell / wind / harp punctuation in Act 1.
+  P('pc', bell('D5', 0.32), 0.35);
+  P('ww', wind('A4', Math.min(4.0, t1 * 0.5), 0.28, 'flute', { att: 0.4, rel: 0.6 }), 1.2);
+  for (let t = 2.0; t < t1 - 1.0; t += 2.6) {
+    P('hp', pluck(t % 5.2 < 2.6 ? 'D4' : 'A3', 0.26, { dur: 1.5 }), t);
+  }
+
+  // Rising pulse and tension in Act 2 & Act 3.
+  let pulse = t1;
+  while (pulse < t3 - 0.8) {
+    const heavy = pulse >= t2;
+    P('tm', timp(heavy ? 'C2' : 'D2', heavy ? 0.52 : 0.36, { dur: 1.2 }), pulse);
+    if (heavy) {
+      P('tm', bdrum(0.45), pulse);
+      P('vn2', strings('F4', 0.9, 0.26, { att: 0.08, rel: 0.2, trem: true }), pulse + 0.1);
+    } else {
+      P('hp', pluck('A3', 0.28, { dur: 0.9 }), pulse + 0.45);
+    }
+    pulse += heavy ? 1.1 : 1.5;
+  }
+
+  // Act 3 climax brass swell & dark impact at the turn into Act 4.
+  if (t3 > t2 + 1.5) {
+    chord('hn', t2 + 0.6, ['C3', 'G3', 'Eb4'], Math.min(4.5, t3 - t2 - 0.8), 0.38, (n, d, v) => brass(n, d, v, { att: 0.45, rel: 0.7, cresc: 0.9 }));
+    P('ch', choir('D4', Math.min(5.0, t3 - t2), 0.28, 'oh', { att: 0.9, rel: 1.1 }), t2 + 1.2);
+  }
+  P('sfx', sfxImpact(0.72, { dur: 1.9 }), Math.max(0.5, t3 - 0.15));
+  P('sfx', sfxHeartbeat(0.45), Math.max(0.5, t3 + 0.9));
+
+  // Final Act 4 suspended dark chord ending cleanly before the final cut.
+  if (TOTAL - t3 > 2.0) {
+    P('hn', brass('D3', Math.max(1.5, TOTAL - t3 - 1.6), 0.36, { att: 0.5, rel: 0.9 }), t3 + 0.3);
+    P('pc', bell('A4', 0.35), Math.max(0.5, TOTAL - 3.0));
+  }
+
+  // Subtle cut hits on scene changes (skipped during dialogue shots).
+  for (let i = 1; i < shots.length; i++) {
+    const s = shots[i];
+    if (!s.isDialogue && i % 3 === 0) hit(s.start, 0.34);
+  }
+};
+"""
+    (session_dir / "score.js").write_text(score_js)
+
+
+def render_score(session_dir: Path, timing: dict) -> Path:
+    audio_dir = session_dir / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    # score-engine.js checks timeline.json in SESSION and timing.json in SCORE_OUT_DIR.
+    (session_dir / "timeline.json").write_text(json.dumps({"shots": timing["shots"]}, indent=1))
+    (audio_dir / "timing.json").write_text(json.dumps(timing, indent=1))
+    engine = REPO_ROOT / "tools/procedural-video/tools/score-engine.js"
+    env = {**os.environ, "SESSION": str(session_dir), "SCORE_OUT_DIR": str(audio_dir)}
+    subprocess.run(["node", str(engine)], env=env, check=True)
+    score_wav = audio_dir / "score.wav"
+    if not score_wav.exists():
+        raise RuntimeError("score-engine.js did not produce audio/score.wav")
+    return score_wav
+
+
+def build_shotbook(
+    cfg: dict,
+    session_dir: Path,
+    episode: dict,
+    approved_scenes: list[dict],
+    cast_map: dict[str, dict],
+    trimmed_lines: dict[str, dict],
+    cues: list[dict],
+    session_id: str | None,
+    budget_usd: float = DEFAULT_BUDGET_USD,
+) -> tuple[dict, dict]:
+    """Assemble frames, cast references, timing, score, and validated shotbook.json."""
+    frames_dir = session_dir / "frames"
+    cast_dir = session_dir / "cast"
+    raw_refs_dir = session_dir / "refs_raw"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    cast_dir.mkdir(parents=True, exist_ok=True)
+    raw_refs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Download character portraits once into cast/<cid>.png.
+    book_cast: dict[str, dict] = {}
+    for cid, info in cast_map.items():
+        sheet_rel = None
+        if info.get("portraitKey"):
+            raw_p = raw_refs_dir / f"{cid}{Path(info['portraitKey']).suffix or '.png'}"
+            out_p = cast_dir / f"{cid}.png"
+            if not out_p.exists():
+                try:
+                    _download_object(cfg, info["portraitKey"], raw_p)
+                    _convert_to_png(raw_p, out_p)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"warn: portrait download failed for {cid}: {type(exc).__name__}", file=sys.stderr)
+            if out_p.exists():
+                sheet_rel = f"cast/{cid}.png"
+        book_cast[cid] = {
+            "identity": info["identity"],
+            **({"sheet": sheet_rel} if sheet_rel else {}),
+        }
+
+    # Flatten approved storyboard shots in episode.sceneIds order.
+    raw_shots = []
+    idx = 0
+    for scene in approved_scenes:
+        scene_chars = (scene.get("generationInputs") or {}).get("characterIds") or []
+        for s in scene["storyboard"]["shots"]:
+            idx += 1
+            sid = f"S{idx:02d}"
+            frame_key = s.get("frameKey")
+            if frame_key:
+                out_frame = frames_dir / f"{sid}.png"
+                if not out_frame.exists():
+                    try:
+                        raw_f = raw_refs_dir / f"{sid}{Path(frame_key).suffix or '.png'}"
+                        _download_object(cfg, frame_key, raw_f)
+                        _convert_to_png(
+                            raw_f,
+                            out_frame,
+                            scale="scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"warn: frame download failed for {sid}: {type(exc).__name__}", file=sys.stderr)
+            raw_shots.append({
+                "id": sid,
+                "sceneId": scene["id"],
+                "sceneName": scene["name"],
+                "storyboardShotId": s["shotId"],
+                "description": s["description"],
+                "camera": s.get("camera") or "",
+                "plannedSeconds": float(s.get("durationSeconds") or 4.0),
+                "sceneChars": scene_chars,
+                "lineRefs": _extract_shot_line_ids(s["description"]),
+            })
+
+    # Assign each line to its primary shot (dialogue lines MUST own a dialogue shot).
+    line_primary_shot: dict[str, int] = {}
+    dialogue_shots: dict[int, list[str]] = {}
+    for i, sh in enumerate(raw_shots):
+        for lid in sh["lineRefs"]:
+            if lid not in trimmed_lines:
+                continue
+            if trimmed_lines[lid]["mode"] == "dialogue":
+                if lid not in line_primary_shot:
+                    line_primary_shot[lid] = i
+                    dialogue_shots.setdefault(i, []).append(lid)
+            else:
+                if lid not in line_primary_shot:
+                    line_primary_shot[lid] = i
+
+    # Assign any unreferenced lines sequentially across non-dialogue shots.
+    for lid, linfo in trimmed_lines.items():
+        if lid in line_primary_shot:
+            continue
+        fallback_i = 0 if linfo["mode"] == "narration" else next(
+            (i for i in range(len(raw_shots)) if i not in dialogue_shots), 0
+        )
+        line_primary_shot[lid] = fallback_i
+        if linfo["mode"] == "dialogue":
+            dialogue_shots.setdefault(fallback_i, []).append(lid)
+
+    # Compute shot durations (2.0-12.0s) so every dialogue shot fits its line cleanly
+    # and Muse Video 2 billed cost stays strictly under budget_usd.
+    durations = []
+    for i, sh in enumerate(raw_shots):
+        d = max(2.0, min(12.0, round(sh["plannedSeconds"], 2)))
+        if i in dialogue_shots:
+            spoken = sum(trimmed_lines[lid]["seconds"] for lid in dialogue_shots[i])
+            d = max(d, min(12.0, round(spoken + 0.65, 2)))
+        durations.append(d)
+
+    # Fit worst-case Muse Video 2 one-take cost cleanly under budget_usd (leaving 5% headroom).
+    def est_total(durs: list[float]) -> float:
+        return sum(max(4, math.ceil(x - 1e-9)) * 0.08 for x in durs)
+
+    cap_target = max(1.0, budget_usd - 0.40)
+    while est_total(durations) > cap_target:
+        # Trim the longest non-dialogue shot > 4s by 1s.
+        candidates = [
+            (durations[i], i)
+            for i in range(len(durations))
+            if durations[i] > 4.0 and i not in dialogue_shots
+        ]
+        if not candidates:
+            break
+        _, longest = max(candidates)
+        durations[longest] = max(4.0, round(durations[longest] - 1.0, 2))
+
+    # Build contiguous master timeline + non-overlapping line placements.
+    cursor = 0.0
+    shot_starts = []
+    for d in durations:
+        shot_starts.append(round(cursor, 3))
+        cursor = round(cursor + d, 3)
+    total_dur = cursor
+
+    book_lines: dict[str, dict] = {}
+    narration_cursor = 0.20
+    ordered_line_ids = sorted(trimmed_lines.keys(), key=lambda x: int(re.sub(r"\D", "", x) or "0"))
+    for lid in ordered_line_ids:
+        linfo = trimmed_lines[lid]
+        si = line_primary_shot[lid]
+        s_start, s_dur = shot_starts[si], durations[si]
+        if linfo["mode"] == "dialogue":
+            l_start = round(s_start + max(0.15, (s_dur - linfo["seconds"]) * 0.35), 3)
+            if l_start + linfo["seconds"] > s_start + s_dur - 0.05:
+                l_start = round(max(s_start + 0.05, s_start + s_dur - linfo["seconds"] - 0.05), 3)
+            narration_cursor = max(narration_cursor, round(l_start + linfo["seconds"] + 0.30, 3))
+        else:
+            l_start = round(max(s_start + 0.15, narration_cursor), 3)
+            if l_start + linfo["seconds"] > total_dur - 0.15:
+                l_start = round(max(0.05, total_dur - linfo["seconds"] - 0.15), 3)
+            narration_cursor = round(l_start + linfo["seconds"] + 0.30, 3)
+        book_lines[lid] = {
+            "speaker": linfo["speaker"],
+            "mode": linfo["mode"],
+            "audio": linfo["audio"],
+            "start": l_start,
+            "seconds": linfo["seconds"],
+            "text": linfo["text"],
+        }
+
+    # Build validated ai_video shot records.
+    book_shots = []
+    timing_shots = []
+    for i, sh in enumerate(raw_shots):
+        sid = sh["id"]
+        d = durations[i]
+        s_start = shot_starts[i]
+        d_lines = dialogue_shots.get(i, [])
+        cast_ids = _detect_shot_cast(sh["description"], sh["sceneChars"], book_cast)
+        is_dialogue = bool(d_lines)
+        if is_dialogue:
+            speaker = trimmed_lines[d_lines[0]]["speaker"]
+            if speaker not in book_cast:
+                book_cast[speaker] = {
+                    "identity": f"{speaker}, grounded photorealistic live-action dark-fantasy character in Castle Scarwall.",
+                }
+            if speaker not in cast_ids:
+                cast_ids = [speaker, *[c for c in cast_ids if c != speaker]][:3]
+
+        id_prefix = " ".join(book_cast[c]["identity"] for c in cast_ids)
+        # Clean storyboard description (remove technical "Opening frame. Lines L01 | ... |" prefix).
+        clean_desc = re.sub(r"^Opening frame\.\s*", "", sh["description"]).strip()
+        clean_desc = re.sub(r"^Lines?\s+[^|]+\|\s*[^|]+\|\s*(?:non-)?dialogue[^.]*\.\s*", "", clean_desc, flags=re.I).strip()
+        cam = f" Camera: {sh['camera']}." if sh["camera"] and sh["camera"].lower() not in clean_desc.lower() else ""
+
+        if is_dialogue:
+            spoken_quote = " ".join(trimmed_lines[lid]["text"] for lid in d_lines)
+            speaker_name = trimmed_lines[d_lines[0]]["speaker"]
+            prompt = (
+                f"{DIALOGUE_AUDIO_PREFIX}"
+                f"{id_prefix} {clean_desc}{cam} "
+                f'{speaker_name} delivers the line in Audio 1, "{spoken_quote}", with natural accurate lip sync. '
+                f"{STYLE_BASE}"
+            ).strip()
+            shot_entry = {
+                "id": sid,
+                "kind": "dialogue",
+                "model": "muse-video-2",
+                "lines": d_lines,
+                "start": s_start,
+                "duration": d,
+                "cast": cast_ids,
+                "prompt": prompt,
+            }
+        else:
+            prompt = f"{id_prefix} {clean_desc}{cam} {STYLE_BASE}{SCENE_AUDIO_SUFFIX}".strip()
+            shot_entry = {
+                "id": sid,
+                "kind": "scene",
+                "model": "muse-video-2",
+                "start": s_start,
+                "duration": d,
+                "cast": cast_ids,
+                "prompt": prompt,
+            }
+        book_shots.append(shot_entry)
+        timing_shots.append({
+            "name": sid,
+            "start": s_start,
+            "end": round(s_start + d, 3),
+            "isDialogue": is_dialogue,
+        })
+
+    slug_base = f"{session_id or _slug(episode['name'])}-muse-video-2"
+    book = {
+        "title": episode["name"],
+        "gameId": episode["gameId"],
+        "episodeId": episode["id"],
+        "sessionId": session_id,
+        "budgetUsd": budget_usd,
+        "fps": 24,
+        "size": "1280x720",
+        "audioMode": "native",
+        "output": f"{slug_base}.mp4",
+        "style": STYLE_BASE,
+        "master": {"score": "audio/score.wav", "scoreGain": 0.36},
+        "cast": book_cast,
+        "lines": book_lines,
+        "shots": book_shots,
+    }
+    ai_video.validate(book)
+    (session_dir / "shotbook.json").write_text(json.dumps(book, indent=1))
+
+    timing = {
+        "total": total_dur,
+        "shots": timing_shots,
+        "beats": [],
+        "lines": [
+            {
+                "id": lid,
+                "speaker": l["speaker"],
+                "start": l["start"],
+                "end": round(l["start"] + l["seconds"], 3),
+                "hasVoice": True,
+            }
+            for lid, l in book_lines.items()
+        ],
+    }
+    _write_score_script(session_dir, cues)
+    render_score(session_dir, timing)
+    return book, timing
+
+
+def presign_dialogue_windows(cfg: dict, session_dir: Path, book: dict, run_id: str) -> dict[str, str]:
+    """Build per-shot dialogue WAV windows, upload as private processing assets, and presign HTTPS URLs."""
+    game_id = book["gameId"]
+    urls: dict[str, str] = {}
+    urls_path = session_dir / "audio-urls.json"
+    existing = json.loads(urls_path.read_text()) if urls_path.exists() else {}
+
+    for shot in book["shots"]:
+        if shot["kind"] != "dialogue":
+            continue
+        sid = shot["id"]
+        win_wav = ai_video.window(session_dir, book, shot)
+        asset_id = f"ai-video-window-{run_id[:16]}-{sid.lower()}"
+        meta_path = session_dir / "audio" / "windows" / f"{sid}.meta.json"
+        meta = {
+            "schemaVersion": 1,
+            "title": f"{book['title']} — {sid} dialogue window",
+            "category": "creative-reimagining",
+            "description": f"Temporary locked dialogue window for {sid} voice lock.",
+            **({"sessionId": book["sessionId"]} if book.get("sessionId") else {}),
+            "extra": {
+                "relationshipRole": "processing",
+                "episodeRef": {"episodeId": book["episodeId"]},
+            },
+        }
+        meta_path.write_text(json.dumps(meta, indent=1))
+        # Upload idempotently (if already uploaded for this run_id, look up key).
+        key = None
+        proc = subprocess.run(
+            [
+                str(Path(sys.executable).with_name("panther")),
+                "upload",
+                str(win_wav),
+                "--game",
+                game_id,
+                "--kind",
+                "video-dialogue-window",
+                "--asset-id",
+                asset_id,
+                "--metadata-file",
+                str(meta_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            for line in (proc.stdout + "\n" + proc.stderr).splitlines():
+                m = re.search(rf"(games/{re.escape(game_id)}/assets/\S+\.wav)", line)
+                if m:
+                    key = m.group(1)
+                    break
+        if not key:
+            # Check if asset already exists from a resumed run.
+            expected_prefix = f"games/{game_id}/assets/{asset_id}/original/{win_wav.name}"
+            try:
+                resp = cloud.api(cfg, "GET", "/object-url", params={"key": expected_prefix})
+                if resp.get("url"):
+                    key = expected_prefix
+            except Exception:  # noqa: BLE001
+                pass
+        if not key:
+            raise RuntimeError(f"Could not upload dialogue window for {sid}: {proc.stderr.strip()[:300]}")
+        url = cloud.api(cfg, "GET", "/object-url", params={"key": key})["url"]
+        urls[sid] = url
+
+    existing.update(urls)
+    urls_path.write_text(json.dumps(existing, indent=1))
+    return existing
+
+
+def _verify_take_qc(take_path: Path, is_dialogue: bool) -> tuple[bool, str]:
+    if not take_path.exists() or take_path.stat().st_size < 20_000:
+        return False, "take file missing or too small"
+    info = _ffprobe_json(take_path)
+    streams = info.get("streams") or []
+    v = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not v or int(v.get("width") or 0) < 320:
+        return False, "missing valid video stream"
+    dur = float((info.get("format") or {}).get("duration") or 0.0)
+    if dur < 1.5:
+        return False, f"take duration too short ({dur:.2f}s)"
+    if is_dialogue:
+        a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        if not a:
+            return False, "dialogue take missing audio stream"
+    return True, f"ok ({dur:.2f}s)"
+
+
+def _upload_final_video(
+    session_dir: Path,
+    book: dict,
+    episode: dict,
+    final_mp4: Path,
+    preflight_key: str | None,
+    total_cost: float,
+) -> str:
+    game_id = book["gameId"]
+    session_id = book.get("sessionId")
+    slug_date = (session_id or "").replace("-", "")
+    asset_id = _slug(f"{episode['name']}-{slug_date or episode['id'][-8:]}-muse")
+    char_ids = sorted(c for c in book.get("cast", {}) if c != "narrator")
+    source_keys = [k for k in (preflight_key,) if k]
+    meta = {
+        "schemaVersion": 1,
+        "title": f"{episode['name']} — final",
+        "category": "creative-reimagining",
+        "description": (
+            f"{episode['name']} (Meta Muse Video 2, 720p24, native synchronized audio + "
+            f"Gemini TTS voice lock + orchestral score, 48 kHz AAC)."
+        ),
+        **({"sessionId": session_id} if session_id else {}),
+        "characterIds": char_ids,
+        "tags": ["ai-video", "muse-video-2", "native-audio"],
+        "sourceKeys": source_keys,
+        "extra": {
+            "relationshipRole": "finished",
+            "episodeRef": {
+                "episodeId": episode["id"],
+                "revision": episode.get("revision"),
+            },
+            "generation": {
+                "schemaVersion": 1,
+                "method": "ai",
+                "model": "meta/muse-video-2",
+                "provider": "openrouter",
+                "inference": "remote",
+                "execution": "local",
+                "tool": f"tools/ai-video/worker.py ({len(book['shots'])} takes, native audio, 48 kHz AAC)",
+                "cost": {
+                    "status": "billed",
+                    "amount": f"{total_cost:.4f}",
+                    "currency": "USD",
+                },
+                "evidence": f"OpenRouter ledger ({len(book['shots'])} Muse Video 2 takes + Gemini TTS)",
+            },
+        },
+    }
+    meta_path = session_dir / "out" / "upload-metadata.json"
+    meta_path.write_text(json.dumps(meta, indent=2))
+    panther_bin = str(Path(sys.executable).with_name("panther"))
+    proc = subprocess.run(
+        [
+            panther_bin,
+            "upload",
+            str(final_mp4),
+            "--game",
+            game_id,
+            "--kind",
+            "session-video",
+            "--asset-id",
+            asset_id,
+            "--metadata-file",
+            str(meta_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"panther upload failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    for line in (proc.stdout + "\n" + proc.stderr).splitlines():
+        m = re.search(rf"(games/{re.escape(game_id)}/assets/\S+\.mp4)", line)
+        if m:
+            return m.group(1)
+    return f"games/{game_id}/assets/{asset_id}/original/{final_mp4.name}"
+
+
+def _publish_discord_copy(final_mp4: Path, slug: str, title: str, out_dir: Path) -> str | None:
+    publish_sh = REPO_ROOT / "tools/publish-video.sh"
+    if not publish_sh.exists():
+        return None
+    proc = subprocess.run(
+        [
+            "bash",
+            str(publish_sh),
+            "publish",
+            str(final_mp4),
+            "--slug",
+            slug,
+            "--title",
+            title,
+            "--skip-catalog",
+            "--out-dir",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        print(f"publish-video.sh skipped/failed: {(proc.stderr or proc.stdout).strip()[:300]}", file=sys.stderr)
+        return None
+    for line in proc.stdout.splitlines():
+        m = re.search(r"(https://\S+/videos/\S+\.mp4)", line)
+        if m:
+            return m.group(1)
+    return f"{SITE_URL}/videos/{slug}.mp4"
+
+
+def _load_state(work_dir: Path) -> dict:
+    path = work_dir / "state.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    return {"schemaVersion": 1, "completed": {}, "failed": {}}
+
+
+def _save_state(work_dir: Path, state: dict) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    path = work_dir / "state.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2))
+    tmp.replace(path)
+
+
+def run_episode(
+    game_id: str,
+    episode_id: str,
+    work_dir: Path,
+    *,
+    prepare_only: bool = False,
+    skip_publish: bool = False,
+    budget_usd: float = DEFAULT_BUDGET_USD,
+) -> dict:
+    _ensure_openrouter_key()
+    cfg = cloud.configuration()
+    ep_resp = cloud.api(cfg, "GET", "/episodes", params={"gameId": game_id, "id": episode_id})
+    episode = ep_resp.get("record")
+    if not episode:
+        raise RuntimeError(f"Episode {episode_id} not found in {game_id}")
+    scenes = _list_all_scenes(cfg, game_id, episode_id)
+    approved = approval_summary(episode, scenes)
+    if not approved:
+        raise RuntimeError(f"Episode {episode_id} does not have all scene storyboards approved")
+
+    job_id = (episode.get("production") or {}).get("jobId")
+    if not job_id:
+        raise RuntimeError(f"Episode {episode_id} has no editorial production jobId")
+    job_resp = cloud.api(cfg, "GET", "/editorial-jobs", params={"jobId": job_id})
+    job = job_resp.get("job") or {}
+    tasks = {t["stage"]: t for t in (job_resp.get("tasks") or [])}
+    session_id = job.get("sessionId")
+    run_id = approved["runId"]
+
+    session_dir = work_dir / (session_id or episode_id)
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    # Fetch editorial artifacts.
+    audio_task = tasks.get("video-audio-script")
+    cast_task = tasks.get("video-cast-lock")
+    preflight_task = tasks.get("video-preflight")
+    if not audio_task or not cast_task:
+        raise RuntimeError("Missing video-audio-script or video-cast-lock output on editorial job")
+    audio_doc = _fetch_json_object(cfg, audio_task["output"]["key"])
+    cast_doc = _fetch_json_object(cfg, cast_task["output"]["key"])
+    audio_md = (audio_doc.get("payload") or audio_doc).get("markdown", "")
+    cast_md = (cast_doc.get("payload") or cast_doc).get("markdown", "")
+    preflight_key = (preflight_task.get("output") or {}).get("key") if preflight_task else None
+
+    voices, lines, cues = parse_audio_script(audio_md, cast_md)
+    cast_map = parse_cast_lock(cast_md)
+
+    print(f"[{session_id or episode_id}] Synthesizing {len(lines)} TTS lines...")
+    trimmed_lines = synthesize_voices(session_dir, voices, lines)
+    print(f"[{session_id or episode_id}] Building shotbook, references, and orchestral score...")
+    book, _timing = build_shotbook(
+        cfg, session_dir, episode, approved["scenes"], cast_map, trimmed_lines, cues, session_id, budget_usd=budget_usd
+    )
+    wc = ai_video.worst_case(book)
+    print(f"[{session_id or episode_id}] Shotbook valid: {len(book['shots'])} shots, est oneTakeUsd=${wc['oneTakeUsd']:.2f} / cap=${wc['capUsd']:.2f}")
+    if wc["oneTakeUsd"] > wc["capUsd"] + 1e-9:
+        raise RuntimeError(f"Estimated one-take cost ${wc['oneTakeUsd']:.2f} exceeds cap ${wc['capUsd']:.2f}")
+
+    if prepare_only:
+        return {"prepared": True, "sessionDir": str(session_dir), "shots": len(book["shots"]), "worstCase": wc}
+
+    # Start live Panther workflow reporting for session pipeline visibility.
+    shot_stage_ids = [f"shot-{s['id'].lower()}" for s in book["shots"]]
+    stage_names = ["storyboard-approval", *shot_stage_ids, "sound", "delivery"]
+    title = f"Video generation · {session_id}" if session_id else f"Video generation · {episode['name']}"
+    reporter = workflows.Reporter(session_dir, run_id, game_id, title, stage_names, kind="video-generation")
+    reporter.enter()
+    try:
+        reporter.stage("storyboard-approval", "done")
+        presign_dialogue_windows(cfg, session_dir, book, run_id)
+
+        # Generate takes sequentially (strictly within $9 ledger cap; zero silent retries).
+        for shot, stage_id in zip(book["shots"], shot_stage_ids):
+            sid = shot["id"]
+            st = ai_video.take_state(session_dir)
+            if any(t.get("accepted") for t in st.get(sid, [])):
+                reporter.stage(stage_id, "done")
+                continue
+            reporter.stage(stage_id, "running")
+            existing_completed = [t for t in st.get(sid, []) if t.get("status", "completed") == "completed"]
+            if existing_completed:
+                take_rec = existing_completed[-1]
+            else:
+                print(f"[{session_id or episode_id}] Generating {sid} ({shot['kind']}, {ai_video.billed_seconds(shot)}s, {ai_video.route(shot)})...")
+                ai_video.cmd_take(SimpleNamespace(session=str(session_dir), shot=sid, defect=None, poll=10))
+                st = ai_video.take_state(session_dir)
+                completed = [t for t in st.get(sid, []) if t.get("status", "completed") == "completed"]
+                if not completed:
+                    raise RuntimeError(f"{sid}: take did not complete")
+                take_rec = completed[-1]
+
+            ok, note = _verify_take_qc(session_dir / take_rec["path"], shot["kind"] == "dialogue")
+            if not ok:
+                raise RuntimeError(f"{sid} take {take_rec['take']} failed technical QC: {note}")
+            ai_video.cmd_review(
+                SimpleNamespace(
+                    session=str(session_dir),
+                    shot=sid,
+                    take=take_rec["take"],
+                    accept=True,
+                    reject=None,
+                    nudge=0.0,
+                    notes=f"Automated technical QC: {note}",
+                )
+            )
+            reporter.stage(stage_id, "done")
+
+        # Cut & master (native synced Muse audio + narration + ducked orchestral score, -14 LUFS, 48 kHz AAC).
+        reporter.stage("sound", "running")
+        final_mp4 = ai_video.cut(session_dir, book)
+        reporter.stage("sound", "done")
+
+        # Deliver (ffprobe verification + 16-panel contact sheet + <10 MB Discord copy).
+        reporter.stage("delivery", "running")
+        delivery = ai_video.deliver(session_dir, book, video=final_mp4)
+
+        # Compute total cost from ledger + TTS report.
+        ledger = ai_video.Ledger(session_dir, book["budgetUsd"])
+        tts_report_path = session_dir / "audio/voices_raw/tts-report.json"
+        tts_cost = json.loads(tts_report_path.read_text()).get("total_cost_usd", 0.0) if tts_report_path.exists() else 0.0
+        total_cost = round(ledger.committed() + float(tts_cost or 0.0), 4)
+
+        asset_key = _upload_final_video(session_dir, book, episode, final_mp4, preflight_key, total_cost)
+        public_mp4 = None
+        if not skip_publish:
+            pub_slug = _slug(f"{session_id or episode['id']}-{episode['name']}")
+            public_mp4 = _publish_discord_copy(final_mp4, pub_slug, episode["name"], session_dir / "out/publish")
+
+        reporter.stage("delivery", "done")
+        reporter.close("done")
+
+        session_url = f"{SITE_URL}/games/{game_id}/sessions/{session_id}" if session_id else f"{SITE_URL}/games/{game_id}/episodes/{episode_id}"
+        msg_lines = [
+            f"Session video ready — {episode['name']} ({session_id or episode_id})",
+            f"Model: Meta Muse Video 2 (720p native audio) · Total cost: ${total_cost:.2f}",
+            f"Panther: {session_url}",
+        ]
+        if public_mp4:
+            msg_lines.append(public_mp4)
+        post_discord("\n".join(msg_lines))
+
+        return {
+            "gameId": game_id,
+            "episodeId": episode_id,
+            "sessionId": session_id,
+            "runId": run_id,
+            "fingerprint": approved["fingerprint"],
+            "assetKey": asset_key,
+            "publicMp4": public_mp4,
+            "totalCostUsd": total_cost,
+            "delivery": delivery,
+            "completedAt": int(time.time()),
+        }
+    except Exception:
+        reporter.close("failed")
+        raise
+
+
+def poll(
+    work_dir: Path,
+    *,
+    game_filter: str | None = None,
+    approved_after: float = 0.0,
+    dry_run: bool = False,
+    skip_publish: bool = False,
+) -> list[dict]:
+    cfg = cloud.configuration()
+    state = _load_state(work_dir)
+    games = [game_filter] if game_filter else [g["id"] for g in (cloud.api(cfg, "GET", "/games").get("games") or [])]
+    results = []
+    for game_id in games:
+        for episode in _list_all_episodes(cfg, game_id):
+            prod = episode.get("production") or {}
+            if prod.get("state") != "planned" or not prod.get("jobId"):
+                continue
+            scenes = _list_all_scenes(cfg, game_id, episode["id"])
+            approved = approval_summary(episode, scenes)
+            if not approved:
+                continue
+            key = f"{game_id}:{episode['id']}"
+            prev = state["completed"].get(key)
+            if prev and prev.get("fingerprint") == approved["fingerprint"]:
+                continue
+            failed = state["failed"].get(key)
+            if failed and failed.get("fingerprint") == approved["fingerprint"]:
+                # Never auto-retry a failed paid run; wait for a new approval or explicit manual run.
+                continue
+            if approved_after and approved["approvedAt"] < approved_after:
+                continue
+            job_resp = cloud.api(cfg, "GET", "/editorial-jobs", params={"jobId": prod["jobId"]})
+            session_id = (job_resp.get("job") or {}).get("sessionId")
+            if _episode_has_finished_video(cfg, game_id, episode["id"], session_id):
+                state["completed"][key] = {
+                    "fingerprint": approved["fingerprint"],
+                    "skippedExisting": True,
+                    "at": int(time.time()),
+                }
+                _save_state(work_dir, state)
+                continue
+            if dry_run:
+                print(f"ELIGIBLE: {game_id} / {episode['id']} ({episode['name']}, session={session_id})")
+                results.append({"gameId": game_id, "episodeId": episode["id"], "sessionId": session_id, "eligible": True})
+                continue
+            try:
+                res = run_episode(game_id, episode["id"], work_dir, skip_publish=skip_publish)
+                state["completed"][key] = res
+                state["failed"].pop(key, None)
+                _save_state(work_dir, state)
+                results.append(res)
+                return results  # Process one episode per tick to respect Kiwi's memory envelope.
+            except Exception as exc:  # noqa: BLE001
+                state["failed"][key] = {
+                    "fingerprint": approved["fingerprint"],
+                    "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                    "at": int(time.time()),
+                }
+                _save_state(work_dir, state)
+                raise
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Approval-triggered Panther AI video worker")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_poll = sub.add_parser("poll", help="Scan for newly owner-approved episodes and generate one per tick")
+    p_poll.add_argument("--work-dir", required=True, type=Path)
+    p_poll.add_argument("--game", default=None)
+    p_poll.add_argument("--approved-after", default=os.environ.get("PANTHER_VIDEO_APPROVED_AFTER", ""))
+    p_poll.add_argument("--once", action="store_true")
+    p_poll.add_argument("--dry-run", action="store_true")
+    p_poll.add_argument("--skip-publish", action="store_true")
+
+    p_run = sub.add_parser("run", help="Run the approved video pipeline for one episode")
+    p_run.add_argument("--game", required=True)
+    p_run.add_argument("--episode", required=True)
+    p_run.add_argument("--work-dir", required=True, type=Path)
+    p_run.add_argument("--prepare-only", action="store_true")
+    p_run.add_argument("--skip-publish", action="store_true")
+    p_run.add_argument("--budget-usd", type=float, default=DEFAULT_BUDGET_USD)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "poll":
+        after = _parse_iso_epoch(args.approved_after)
+        out = poll(
+            args.work_dir.expanduser().resolve(),
+            game_filter=args.game,
+            approved_after=after,
+            dry_run=args.dry_run,
+            skip_publish=args.skip_publish,
+        )
+        print(json.dumps(out, indent=2))
+        return 0
+    out = run_episode(
+        args.game,
+        args.episode,
+        args.work_dir.expanduser().resolve(),
+        prepare_only=args.prepare_only,
+        skip_publish=args.skip_publish,
+        budget_usd=args.budget_usd,
+    )
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

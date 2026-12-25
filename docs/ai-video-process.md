@@ -133,6 +133,24 @@ Pure-code procedural films reuse the same stage 3 audio lock (`voices`, `build-t
 Score each take on lip sync, likeness to the reference sheet, faces and hands, motion and continuity.
 Contact sheets come from `ffmpeg` frame extraction. The cut is reviewed as a whole before delivery.
 
+## Approval-triggered automation (`tools/ai-video/worker.py`)
+
+Approving every scene storyboard of a `planned` episode in Panther (`planningState == "ready"` and
+`storyboard.decision.action == "approved"` matching the current storyboard revision) unlocks the
+Kiwi `panther-video.timer` worker (`tools/ai-video/worker.py poll`). The worker:
+
+1. Verifies every scene in `episode.sceneIds` is owner-approved and checks `state.json`,
+   `PANTHER_VIDEO_APPROVED_AFTER`, and existing finished session videos so historical episodes are
+   never double-billed.
+2. Parses `video-audio-script` (with automatic Gemini TTS voice-gender verification) and
+   `video-cast-lock`, synthesizes TTS voices, builds `shotbook.json` and the continuous orchestral
+   score (`score-engine.js`), and presigns dialogue audio windows.
+3. Generates one Meta Muse Video 2 take per shot sequentially under the `$9.00` `Ledger` cap (no
+   automatic paid retries), cuts native synchronized audio + off-screen narration + ducked score at
+   `-14 LUFS` / `48 kHz` AAC, runs `deliver`, uploads the `session-video` asset to Panther, publishes
+   the Discord-inlineable `/videos/<slug>.mp4`, updates the session pipeline (`storyboard-approval` ->
+   `video-generation` -> `sound-delivery` -> `session-video`), and posts the link to Discord.
+
 ## Where to run it
 
 Run audio lock, generation, sync and cut on Kiwi, under a memory cap that leaves room for

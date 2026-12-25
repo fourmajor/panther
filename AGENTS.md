@@ -175,10 +175,12 @@ Panther is a hobby project. Rapid development beats almost everything else.
 
 - Completed recording sets automatically enter the owned-compute session finalization workflow
   in `docs/session-automation.md`, then the corrected-transcript, novel and screen-planning branches.
-  Paid session video generation must wait for owner approval of the exact script/storyboard.
-  The owner-authorized ceiling is $10 per session using the established fal models, including
-  other generated media in that project. Never treat Stop, preflight, or this cap as approval
-  of an unseen plan, paid retries, credit purchases, cloning or provider changes.
+  Paid session video generation waits for owner approval of every scene storyboard in the episode.
+  Approving all scenes in a `planned` episode authorizes the automated audio-first Meta Muse Video 2
+  worker (`tools/ai-video/worker.py`, `panther-video.timer` on Kiwi) to run under the standing
+  $9.00 session budget cap ($10.00 overall ceiling including any separate media). Never treat Stop,
+  preflight, or this cap as approval of an unapproved storyboard, paid retries, credit purchases,
+  cloning, cap increases, or provider changes.
 
 - High-quality speech is a standing production requirement. Use ElevenLabs Eleven v3 through
   fal for separately generated narration/voice performances via `panther narration`; see
@@ -276,8 +278,9 @@ Panther is a hobby project. Rapid development beats almost everything else.
   Editorial workflows never replace the raw transcript
   with corrected or dramatized text. Preserve correction evidence, player IDs, uncertainty and capture
   warnings. Novel/video artifacts are adaptations, not new factual context. Read
-  `docs/editorial-workflows.md` before changing those pipelines. Video generation remains unauthorized
-  until the user explicitly chooses provider/model, budget and required permissions.
+  `docs/editorial-workflows.md` before changing those pipelines. Unapproved storyboards never trigger
+  paid video generation; owner approval of every scene storyboard in a `planned` episode unlocks
+  `tools/ai-video/worker.py` under the standing $9.00/session Muse Video 2 cap.
 
 ## Local Blender work
 
