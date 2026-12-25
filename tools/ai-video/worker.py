@@ -1087,7 +1087,6 @@ def presign_dialogue_windows(cfg: dict, session_dir: Path, book: dict, run_id: s
         asset_id = f"ai-video-window-{run_id[:16]}-{sid.lower()}"
         meta_path = session_dir / "audio" / "windows" / f"{sid}.meta.json"
         meta = {
-            "schemaVersion": 1,
             "title": f"{book['title']} — {sid} dialogue window",
             "category": "creative-reimagining",
             "description": f"Temporary locked dialogue window for {sid} voice lock.",
@@ -1181,7 +1180,6 @@ def _upload_final_video(
     char_ids = sorted(c for c in book.get("cast", {}) if c != "narrator")
     source_keys = [k for k in (preflight_key,) if k]
     meta = {
-        "schemaVersion": 1,
         "title": f"{episode['name']} — final",
         "category": "creative-reimagining",
         "description": (
