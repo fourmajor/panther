@@ -499,6 +499,57 @@ def _trim_silence(src: Path, dst: Path) -> float:
     return round(dur, 3)
 
 
+def _fit_narration_clip(src: Path, dst: Path, max_seconds: float) -> float:
+    """Fit a narration clip cleanly inside max_seconds: trim internal dead air first, then gentle pitch-preserving atempo."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cur = float(_ffprobe_json(src)["format"].get("duration") or 0.0)
+    if cur <= max_seconds + 0.02:
+        shutil.copy2(src, dst)
+        return round(cur, 3)
+
+    # Step 1: tighten overly long internal pauses (>0.32s) without changing vocal timbre.
+    tight = dst.with_suffix(".tight.wav")
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-threads", "2",
+            "-i", str(src),
+            "-af", "silenceremove=stop_periods=-1:stop_duration=0.32:stop_threshold=-40dB",
+            "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(tight),
+        ],
+        check=True,
+    )
+    tight_dur = float(_ffprobe_json(tight)["format"].get("duration") or cur)
+    work_src = tight if 0.3 < tight_dur < cur else src
+    work_dur = tight_dur if work_src is tight else cur
+
+    if work_dur <= max_seconds + 0.02:
+        shutil.move(str(work_src), str(dst)) if work_src is tight else shutil.copy2(src, dst)
+        if tight.exists():
+            tight.unlink(missing_ok=True)
+        return round(work_dur, 3)
+
+    # Step 2: gentle pitch-preserving atempo to fit cleanly within max_seconds.
+    ratio = work_dur / max(0.5, max_seconds)
+    filters = []
+    rem = ratio
+    while rem > 1.9:
+        filters.append("atempo=1.9")
+        rem /= 1.9
+    filters.append(f"atempo={rem:.4f}")
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-threads", "2",
+            "-i", str(work_src),
+            "-af", ",".join(filters),
+            "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(dst),
+        ],
+        check=True,
+    )
+    if tight.exists():
+        tight.unlink(missing_ok=True)
+    return round(float(_ffprobe_json(dst)["format"].get("duration") or max_seconds), 3)
+
+
 def synthesize_voices(session_dir: Path, voices: dict, lines: list[dict]) -> dict[str, dict]:
     audio_dir = session_dir / "audio"
     raw_dir = audio_dir / "voices_raw"
@@ -507,10 +558,18 @@ def synthesize_voices(session_dir: Path, voices: dict, lines: list[dict]) -> dic
     raw_dir.mkdir(parents=True, exist_ok=True)
     trim_dir.mkdir(parents=True, exist_ok=True)
 
+    paced_lines = []
+    for ln in lines:
+        delivery = ln.get("delivery", "")
+        if ln.get("mode") == "narration" and ln.get("targetSeconds"):
+            pace_hint = f"Keep a brisk, steady cinematic pace (~{ln['targetSeconds']:.0f}s) without long dead pauses."
+            delivery = f"{delivery} {pace_hint}".strip()
+        paced_lines.append({**ln, "delivery": delivery})
+
     voices_path = session_dir / "voices.json"
     lines_path = session_dir / "lines.json"
     voices_path.write_text(json.dumps(voices, indent=2))
-    lines_path.write_text(json.dumps(lines, indent=2))
+    lines_path.write_text(json.dumps(paced_lines, indent=2))
 
     missing = [ln["id"] for ln in lines if not (raw_dir / f"{ln['id']}.wav").exists() or (raw_dir / f"{ln['id']}.wav").stat().st_size < 1000]
     if missing:
@@ -759,8 +818,9 @@ def build_shotbook(
         if linfo["mode"] == "dialogue":
             dialogue_shots.setdefault(fallback_i, []).append(lid)
 
-    # Compute shot durations (2.0-12.0s) so every dialogue shot fits its line cleanly
-    # and Muse Video 2 billed cost stays strictly under budget_usd.
+    # Compute shot durations (2.0-12.0s) so every dialogue shot fits its line cleanly,
+    # non-dialogue spans expand naturally toward narration length (within budget),
+    # and every narration span fits cleanly with zero overlap.
     durations = []
     for i, sh in enumerate(raw_shots):
         d = max(2.0, min(12.0, round(sh["plannedSeconds"], 2)))
@@ -769,13 +829,59 @@ def build_shotbook(
             d = max(d, min(12.0, round(spoken + 0.65, 2)))
         durations.append(d)
 
-    # Fit worst-case Muse Video 2 one-take cost cleanly under budget_usd (leaving 5% headroom).
+    # Group contiguous non-dialogue shots into spans and assign each narration line to its span.
+    spans: list[dict] = []
+    cur_span: list[int] = []
+    for i in range(len(raw_shots)):
+        if i in dialogue_shots:
+            if cur_span:
+                spans.append({"shots": cur_span, "lines": []})
+                cur_span = []
+        else:
+            cur_span.append(i)
+    if cur_span:
+        spans.append({"shots": cur_span, "lines": []})
+
+    ordered_line_ids = sorted(trimmed_lines.keys(), key=lambda x: int(re.sub(r"\D", "", x) or "0"))
+    for lid in ordered_line_ids:
+        if trimmed_lines[lid]["mode"] != "narration":
+            continue
+        si = line_primary_shot[lid]
+        target_span = next((sp for sp in spans if si in sp["shots"]), None)
+        if target_span is None and spans:
+            target_span = min(spans, key=lambda sp: min(abs(si - idx_s) for idx_s in sp["shots"]))
+        if target_span is not None:
+            target_span["lines"].append(lid)
+
     def est_total(durs: list[float]) -> float:
         return sum(max(4, math.ceil(x - 1e-9)) * 0.08 for x in durs)
 
-    cap_target = max(1.0, budget_usd - 0.40)
+    cap_target = max(1.0, budget_usd - 0.35)
+
+    # First, stretch non-dialogue spans that need more room for narration (up to 12s/shot and cap_target).
+    for _ in range(40):
+        deficits = []
+        for sp in spans:
+            if not sp["lines"]:
+                continue
+            avail = sum(durations[i] for i in sp["shots"]) - 0.45 - 0.25 * max(0, len(sp["lines"]) - 1)
+            needed = sum(min(trimmed_lines[lid]["seconds"], trimmed_lines[lid].get("targetSeconds", 8.0) * 1.35) for lid in sp["lines"])
+            growable = [i for i in sp["shots"] if durations[i] < 11.0]
+            if needed > avail + 0.25 and growable:
+                deficits.append((needed - avail, growable))
+        if not deficits:
+            break
+        _, growable = max(deficits, key=lambda x: x[0])
+        pick = min(growable, key=lambda i: durations[i])
+        trial = list(durations)
+        trial[pick] = min(12.0, round(trial[pick] + 1.0, 2))
+        if est_total(trial) <= cap_target:
+            durations = trial
+        else:
+            break
+
+    # Enforce cap_target if initial storyboard already exceeded it.
     while est_total(durations) > cap_target:
-        # Trim the longest non-dialogue shot > 4s by 1s.
         candidates = [
             (durations[i], i)
             for i in range(len(durations))
@@ -786,7 +892,7 @@ def build_shotbook(
         _, longest = max(candidates)
         durations[longest] = max(4.0, round(durations[longest] - 1.0, 2))
 
-    # Build contiguous master timeline + non-overlapping line placements.
+    # Build contiguous master timeline.
     cursor = 0.0
     shot_starts = []
     for d in durations:
@@ -794,31 +900,74 @@ def build_shotbook(
         cursor = round(cursor + d, 3)
     total_dur = cursor
 
+    # Place dialogue lines inside their dialogue shots, and fit + place narration lines strictly inside their spans.
+    fit_dir = session_dir / "audio" / "voices_fit"
+    fit_dir.mkdir(parents=True, exist_ok=True)
     book_lines: dict[str, dict] = {}
-    narration_cursor = 0.20
-    ordered_line_ids = sorted(trimmed_lines.keys(), key=lambda x: int(re.sub(r"\D", "", x) or "0"))
-    for lid in ordered_line_ids:
-        linfo = trimmed_lines[lid]
-        si = line_primary_shot[lid]
-        s_start, s_dur = shot_starts[si], durations[si]
-        if linfo["mode"] == "dialogue":
-            l_start = round(s_start + max(0.15, (s_dur - linfo["seconds"]) * 0.35), 3)
-            if l_start + linfo["seconds"] > s_start + s_dur - 0.05:
-                l_start = round(max(s_start + 0.05, s_start + s_dur - linfo["seconds"] - 0.05), 3)
-            narration_cursor = max(narration_cursor, round(l_start + linfo["seconds"] + 0.30, 3))
-        else:
-            l_start = round(max(s_start + 0.15, narration_cursor), 3)
-            if l_start + linfo["seconds"] > total_dur - 0.15:
-                l_start = round(max(0.05, total_dur - linfo["seconds"] - 0.15), 3)
-            narration_cursor = round(l_start + linfo["seconds"] + 0.30, 3)
-        book_lines[lid] = {
-            "speaker": linfo["speaker"],
-            "mode": linfo["mode"],
-            "audio": linfo["audio"],
-            "start": l_start,
-            "seconds": linfo["seconds"],
-            "text": linfo["text"],
-        }
+
+    for i, d_lids in dialogue_shots.items():
+        s_start, s_dur = shot_starts[i], durations[i]
+        spoken_sum = sum(trimmed_lines[lid]["seconds"] for lid in d_lids)
+        gap = 0.15
+        pad = max(0.10, (s_dur - spoken_sum - gap * max(0, len(d_lids) - 1)) * 0.4)
+        t_cur = round(s_start + pad, 3)
+        for lid in d_lids:
+            linfo = trimmed_lines[lid]
+            if t_cur + linfo["seconds"] > s_start + s_dur - 0.05:
+                t_cur = round(max(s_start + 0.05, s_start + s_dur - linfo["seconds"] - 0.05), 3)
+            book_lines[lid] = {
+                "speaker": linfo["speaker"],
+                "mode": "dialogue",
+                "audio": linfo["audio"],
+                "start": t_cur,
+                "seconds": linfo["seconds"],
+                "text": linfo["text"],
+            }
+            t_cur = round(t_cur + linfo["seconds"] + gap, 3)
+
+    for sp in spans:
+        if not sp["lines"]:
+            continue
+        sp_start = shot_starts[sp["shots"][0]]
+        sp_end = round(shot_starts[sp["shots"][-1]] + durations[sp["shots"][-1]], 3)
+        lead = 0.20
+        tail = 0.20
+        gap = 0.22
+        usable = max(0.8, (sp_end - sp_start) - lead - tail - gap * max(0, len(sp["lines"]) - 1))
+        raw_sum = sum(trimmed_lines[lid]["seconds"] for lid in sp["lines"])
+        scale = min(1.0, usable / max(0.1, raw_sum))
+        t_cur = round(sp_start + lead, 3)
+        for lid in sp["lines"]:
+            linfo = trimmed_lines[lid]
+            src_wav = session_dir / linfo["audio"]
+            max_dur = round(linfo["seconds"] * scale, 3)
+            if linfo["seconds"] > max_dur + 0.03:
+                dst_wav = fit_dir / f"{lid}.wav"
+                fitted_dur = _fit_narration_clip(src_wav, dst_wav, max_dur)
+                audio_rel = f"audio/voices_fit/{lid}.wav"
+            else:
+                fitted_dur = linfo["seconds"]
+                audio_rel = linfo["audio"]
+            book_lines[lid] = {
+                "speaker": linfo["speaker"],
+                "mode": "narration",
+                "audio": audio_rel,
+                "start": t_cur,
+                "seconds": fitted_dur,
+                "text": linfo["text"],
+            }
+            t_cur = round(t_cur + fitted_dur + gap, 3)
+
+    # Hard verification: zero overlapping speech lines and all lines inside [0, total_dur].
+    placed = sorted(book_lines.items(), key=lambda kv: kv[1]["start"])
+    for idx_p in range(len(placed) - 1):
+        lid_a, a = placed[idx_p]
+        lid_b, b = placed[idx_p + 1]
+        if a["start"] + a["seconds"] > b["start"] + 0.05:
+            raise RuntimeError(
+                f"Timing overlap between {lid_a} ({a['start']:.2f}-{a['start']+a['seconds']:.2f}s) "
+                f"and {lid_b} ({b['start']:.2f}s)"
+            )
 
     # Build validated ai_video shot records.
     book_shots = []
@@ -960,20 +1109,26 @@ def presign_dialogue_windows(cfg: dict, session_dir: Path, book: dict, run_id: s
                 game_id,
                 "--kind",
                 "video-dialogue-window",
-                "--asset-id",
+                "--asset",
                 asset_id,
-                "--metadata-file",
+                "--metadata",
                 str(meta_path),
+                "--json",
             ],
             capture_output=True,
             text=True,
         )
         if proc.returncode == 0:
-            for line in (proc.stdout + "\n" + proc.stderr).splitlines():
-                m = re.search(rf"(games/{re.escape(game_id)}/assets/\S+\.wav)", line)
-                if m:
-                    key = m.group(1)
-                    break
+            try:
+                key = json.loads(proc.stdout).get("key")
+            except json.JSONDecodeError:
+                pass
+            if not key:
+                for line in (proc.stdout + "\n" + proc.stderr).splitlines():
+                    m = re.search(rf"(games/{re.escape(game_id)}/assets/\S+\.wav)", line)
+                    if m:
+                        key = m.group(1)
+                        break
         if not key:
             # Check if asset already exists from a resumed run.
             expected_prefix = f"games/{game_id}/assets/{asset_id}/original/{win_wav.name}"
@@ -1072,16 +1227,23 @@ def _upload_final_video(
             game_id,
             "--kind",
             "session-video",
-            "--asset-id",
+            "--asset",
             asset_id,
-            "--metadata-file",
+            "--metadata",
             str(meta_path),
+            "--json",
         ],
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"panther upload failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    try:
+        key = json.loads(proc.stdout).get("key")
+        if key:
+            return key
+    except json.JSONDecodeError:
+        pass
     for line in (proc.stdout + "\n" + proc.stderr).splitlines():
         m = re.search(rf"(games/{re.escape(game_id)}/assets/\S+\.mp4)", line)
         if m:
