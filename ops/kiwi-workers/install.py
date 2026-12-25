@@ -212,13 +212,16 @@ def install_video(repo, video_state, start):
     sha = reviewed_sha(repo)
     video_release = video_state / "releases" / sha
     if snapshot(repo, video_release, sha) is None:
+        run([str(video_release / "venv/bin/python"), "-m", "pip", "install", "-q", "numpy"])
         (video_release / "ready.json").write_text(
             json.dumps({"commit": sha}, indent=2), encoding="utf-8"
         )
     units = unit_dir()
     write_exact(units / "panther.slice", SLICE)
-    write_exact(units / "panther-video.service", service_text("video", video_release))
-    write_exact(units / "panther-video.timer", timer_text("video"))
+    (units / "panther-video.service").write_text(
+        service_text("video", video_release), encoding="utf-8"
+    )
+    (units / "panther-video.timer").write_text(timer_text("video"), encoding="utf-8")
     run(["systemctl", "--user", "daemon-reload"])
     if start:
         run(["systemctl", "--user", "enable", "--now", "panther-video.timer"])
