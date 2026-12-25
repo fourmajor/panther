@@ -24,6 +24,7 @@ MemoryMax=3G
 UNITS = {
     "playback": ("panther-playback", "1min"),
     "model": ("panther-model", "5min"),
+    "video": ("panther-video", "5min"),
 }
 
 
@@ -64,7 +65,12 @@ def service_text(kind, release):
         "LoadCredential=site-outage-webhook.env:%h/.local/share/panther-creds/site-outage-webhook.env\n"
         "SuccessExitStatus=3 4\n"
         if kind == "model"
-        else ""
+        else (
+            "EnvironmentFile=-%h/.config/panther/video-worker.env\n"
+            "LoadCredential=openrouter.key:%h/.local/share/panther-creds/openrouter.key\n"
+            if kind == "video"
+            else ""
+        )
     )
     return (
         "[Unit]\n"
@@ -194,6 +200,43 @@ def retire():
     print(json.dumps({"retired": names, "deleted": False}, indent=2))
 
 
+def install_video(repo, video_state, start):
+    require_kiwi()
+    repo, video_state = repo.resolve(), video_state.resolve()
+    if video_state in {Path.home(), Path("/"), repo} or repo in video_state.parents:
+        raise SystemExit("Choose a dedicated private state directory outside the repository.")
+    busy = loaded(["panther-video.service"])
+    if busy:
+        raise SystemExit(f"Stop the loaded video worker before upgrading. Active: {', '.join(busy)}.")
+    os.umask(0o077)
+    sha = reviewed_sha(repo)
+    video_release = video_state / "releases" / sha
+    if snapshot(repo, video_release, sha) is None:
+        (video_release / "ready.json").write_text(
+            json.dumps({"commit": sha}, indent=2), encoding="utf-8"
+        )
+    units = unit_dir()
+    write_exact(units / "panther.slice", SLICE)
+    write_exact(units / "panther-video.service", service_text("video", video_release))
+    write_exact(units / "panther-video.timer", timer_text("video"))
+    run(["systemctl", "--user", "daemon-reload"])
+    if start:
+        run(["systemctl", "--user", "enable", "--now", "panther-video.timer"])
+    print(
+        json.dumps(
+            {
+                "commit": sha,
+                "unit": "panther-video.timer",
+                "slice": "panther.slice MemoryMax=3G",
+                "workerMemoryMax": "1.5G",
+                "stateDir": str(video_state),
+                "started": start,
+            },
+            indent=2,
+        )
+    )
+
+
 def install(repo, playback_state, model_state, authorized, start):
     require_kiwi()
     if not authorized:
@@ -279,6 +322,8 @@ if __name__ == "__main__":
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--playback-state", type=Path, default=state_root() / "playback-worker")
     parser.add_argument("--model-state", type=Path, default=state_root() / "model-worker")
+    parser.add_argument("--video-state", type=Path, default=state_root() / "video-worker")
+    parser.add_argument("--video-only", action="store_true", help="Install or upgrade only the approval-triggered video worker.")
     parser.add_argument("--allow-unsandboxed-blender", action="store_true")
     parser.add_argument("--start", action="store_true")
     parser.add_argument(
@@ -287,6 +332,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.retire:
         retire()
+    elif args.video_only:
+        if args.repo is None:
+            raise SystemExit("--repo is required to install the video worker")
+        install_video(args.repo, args.video_state, args.start)
     else:
         if args.repo is None:
             raise SystemExit("--repo is required to upgrade")

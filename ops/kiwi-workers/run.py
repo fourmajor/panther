@@ -19,8 +19,8 @@ def mem_available_kib(text):
 
 
 def main(argv):
-    if len(argv) != 3 or argv[1] not in {"playback", "model"}:
-        raise SystemExit("Usage: run.py playback|model RELEASE")
+    if len(argv) != 3 or argv[1] not in {"playback", "model", "video"}:
+        raise SystemExit("Usage: run.py playback|model|video RELEASE")
     kind, release = argv[1], Path(argv[2]).resolve()
     available = mem_available_kib(Path("/proc/meminfo").read_text(encoding="utf-8"))
     if available < FLOOR_KIB:
@@ -48,6 +48,17 @@ def main(argv):
             "worker",
             "--work-dir",
             str(state / "jobs"),
+            "--once",
+        ]
+    elif kind == "video":
+        python = release / "venv/bin/python"
+        worker = release / "repo/tools/ai-video/worker.py"
+        command = [
+            str(python),
+            str(worker),
+            "poll",
+            "--work-dir",
+            str(state / "sessions"),
             "--once",
         ]
     else:
