@@ -1456,7 +1456,12 @@ def run_episode(
             pub_slug = _slug(f"{session_id or episode['id']}-{episode['name']}")
             public_mp4 = _publish_discord_copy(final_mp4, pub_slug, episode["name"], session_dir / "out/publish")
 
-        reporter.stage("delivery", "done")
+        reporter.stage(
+            "delivery",
+            "done",
+            output_key=asset_key,
+            message=f"Uploaded session video ({delivery.get('duration', 0):.1f}s, ${total_cost:.2f}).",
+        )
         reporter.close("done")
 
         session_url = f"{SITE_URL}/games/{game_id}/sessions/{session_id}" if session_id else f"{SITE_URL}/games/{game_id}/episodes/{episode_id}"
