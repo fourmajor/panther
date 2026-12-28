@@ -899,6 +899,50 @@ def decode(path, w, h):
     return np.frombuffer(raw, np.uint8).reshape(-1, h, w, 3)
 
 
+def _stream_frames_monotonic(path, w, h, target_indices, sink):
+    """Stream raw RGB24 frames one frame (~2.7 MB) at a time so cut stays well under Kiwi's 1.5 GiB cap."""
+    frame_bytes = w * h * 3
+    dec = subprocess.Popen(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            *_ffmpeg_thread_args(),
+            "-i",
+            str(path),
+            "-an",
+            "-vf",
+            f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        stdout=subprocess.PIPE,
+    )
+    cur_idx = -1
+    cur_frame = None
+    emitted = []
+    try:
+        for want in target_indices:
+            while cur_idx < want:
+                chunk = dec.stdout.read(frame_bytes)
+                if len(chunk) < frame_bytes:
+                    break
+                cur_idx += 1
+                cur_frame = chunk
+            if cur_frame is None:
+                raise Refused(f"{path}: decoded zero video frames")
+            sink.write(cur_frame)
+            emitted.append(cur_idx)
+    finally:
+        dec.stdout.close()
+        dec.wait()
+    return emitted
+
+
 def still_frames(path, w, h, count, zoom):
     """A slow centred push-in on a still, as raw RGB frames."""
     import numpy as np
@@ -1068,12 +1112,17 @@ def cut(session, book, out=None, dub_audio=False):
             knots = chosen.get("map") or sync_take(session, book, shot, chosen)[0]
             knots = [[a, b + chosen.get("nudge", 0.0)] for a, b in knots]
 
-        frames = decode(take_path, w, h)
         native_fps = probe_fps(take_path)
         times = clip_times(shot, knots, fps)
-        idx = [min(max(int(round(t * native_fps)), DROP_FRAMES), len(frames) - 1) for t in times]
-        for i in idx:
-            enc.stdin.write(frames[i].tobytes())
+        raw_idx = [max(int(round(t * native_fps)), DROP_FRAMES) for t in times]
+        if all(raw_idx[k] <= raw_idx[k + 1] for k in range(len(raw_idx) - 1)):
+            idx = _stream_frames_monotonic(take_path, w, h, raw_idx, enc.stdin)
+        else:
+            frames = decode(take_path, w, h)
+            idx = [min(i, len(frames) - 1) for i in raw_idx]
+            for i in idx:
+                enc.stdin.write(frames[i].tobytes())
+            del frames
 
         if native_pcm is not None:
             has_any_native = True
@@ -1104,7 +1153,6 @@ def cut(session, book, out=None, dub_audio=False):
                 "syncCost": None if native_pcm is not None else chosen.get("syncCost"),
             }
         )
-        del frames
         cur_t += dur
 
     enc.stdin.close()

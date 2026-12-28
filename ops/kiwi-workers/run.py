@@ -51,6 +51,7 @@ def main(argv):
             "--once",
         ]
     elif kind == "video":
+        os.environ.setdefault("FFMPEG_THREADS", "2")
         python = release / "venv/bin/python"
         worker = release / "repo/tools/ai-video/worker.py"
         command = [
