@@ -91,11 +91,15 @@ class Reporter:
         while not self.stop.wait(60):
             self.send()
 
-    def stage(self, name, state):
+    def stage(self, name, state, *, message=None, output_key=None):
         with self.mutex:
             for item in self.stages:
                 if item["id"] == name:
                     item["status"] = state
+                    if message is not None:
+                        item["message"] = str(message)[:500]
+                    if output_key is not None:
+                        item["outputKey"] = output_key
             self.send()
 
     def close(self, state):
