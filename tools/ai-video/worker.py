@@ -1083,8 +1083,8 @@ def build_shotbook(
     return book, timing
 
 
-def presign_dialogue_windows(cfg: dict, session_dir: Path, book: dict, run_id: str) -> dict[str, str]:
-    """Build per-shot dialogue WAV windows, upload as private processing assets, and presign HTTPS URLs."""
+def presign_dialogue_windows(cfg: dict, session_dir: Path, book: dict, run_id: str, *, only_shot: str | None = None) -> dict[str, str]:
+    """Build per-shot dialogue WAV windows, upload as private intermediate assets, and presign fresh HTTPS URLs."""
     game_id = book["gameId"]
     urls: dict[str, str] = {}
     urls_path = session_dir / "audio-urls.json"
@@ -1093,9 +1093,21 @@ def presign_dialogue_windows(cfg: dict, session_dir: Path, book: dict, run_id: s
     for shot in book["shots"]:
         if shot["kind"] != "dialogue":
             continue
+        if only_shot and shot["id"] != only_shot:
+            continue
         sid = shot["id"]
         win_wav = ai_video.window(session_dir, book, shot)
         asset_id = f"ai-video-window-{run_id[:16]}-{sid.lower()}"
+        expected_key = f"games/{game_id}/assets/{asset_id}/original/{win_wav.name}"
+        key = None
+        try:
+            resp = cloud.api(cfg, "GET", "/object-url", params={"key": expected_key})
+            if resp.get("url"):
+                key = expected_key
+                urls[sid] = resp["url"]
+                continue
+        except Exception:  # noqa: BLE001
+            pass
         meta_path = session_dir / "audio" / "windows" / f"{sid}.meta.json"
         meta = {
             "title": f"{book['title']} — {sid} dialogue window",
@@ -1200,11 +1212,19 @@ def _upload_final_video(
     asset_id = _slug(f"{episode['name']}-{slug_date or episode['id'][-8:]}-muse")
     char_ids = sorted(c for c in book.get("cast", {}) if c != "narrator")
     source_keys = [k for k in (preflight_key,) if k]
+    models_used = []
+    for s in book["shots"]:
+        m = ai_video.route(s)
+        if m and m in ai_video.MODELS:
+            mid = ai_video.MODELS[m]["id"]
+            if mid not in models_used:
+                models_used.append(mid)
+    model_str = " + ".join(models_used) if models_used else "meta/muse-video-2"
     meta = {
         "title": f"{episode['name']} — final",
         "category": "creative-reimagining",
         "description": (
-            f"{episode['name']} (Meta Muse Video 2, 720p24, native synchronized audio + "
+            f"{episode['name']} ({model_str}, 720p24, native synchronized audio + "
             f"Gemini TTS voice lock + orchestral score, 48 kHz AAC)."
         ),
         **({"sessionId": session_id} if session_id else {}),
@@ -1220,7 +1240,7 @@ def _upload_final_video(
             "generation": {
                 "schemaVersion": 1,
                 "method": "ai",
-                "model": "meta/muse-video-2",
+                "model": model_str,
                 "provider": "openrouter",
                 "inference": "remote",
                 "execution": "local",
@@ -1230,7 +1250,7 @@ def _upload_final_video(
                     "amount": f"{total_cost:.4f}",
                     "currency": "USD",
                 },
-                "evidence": f"OpenRouter ledger ({len(book['shots'])} Muse Video 2 takes + Gemini TTS)",
+                "evidence": f"OpenRouter ledger ({len(book['shots'])} takes + Gemini TTS)",
             },
         },
     }
@@ -1399,6 +1419,8 @@ def run_episode(
             if existing_completed:
                 take_rec = existing_completed[-1]
             else:
+                if shot["kind"] == "dialogue":
+                    presign_dialogue_windows(cfg, session_dir, book, run_id, only_shot=sid)
                 print(f"[{session_id or episode_id}] Generating {sid} ({shot['kind']}, {ai_video.billed_seconds(shot)}s, {ai_video.route(shot)})...")
                 ai_video.run_take(session_dir, book, sid)
                 st = ai_video.take_state(session_dir)
