@@ -969,6 +969,9 @@ def build_shotbook(
                 f"and {lid_b} ({b['start']:.2f}s)"
             )
 
+    overrides_path = session_dir / "model-overrides.json"
+    overrides = json.loads(overrides_path.read_text()) if overrides_path.exists() else {}
+
     # Build validated ai_video shot records.
     book_shots = []
     timing_shots = []
@@ -1024,6 +1027,14 @@ def build_shotbook(
                 "cast": cast_ids,
                 "prompt": prompt,
             }
+        ov = overrides.get(sid)
+        if isinstance(ov, dict):
+            if ov.get("model"):
+                shot_entry["model"] = ov["model"]
+            if ov.get("resolution"):
+                shot_entry["resolution"] = ov["resolution"]
+            if ov.get("kind") in ai_video.ROUTES:
+                shot_entry["kind"] = ov["kind"]
         book_shots.append(shot_entry)
         timing_shots.append({
             "name": sid,
