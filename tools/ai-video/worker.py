@@ -74,7 +74,8 @@ FEMALE_FALLBACK_ORDER = [
 STYLE_BASE = (
     "Grounded photorealistic dark-fantasy live-action cinema shot on 35mm anamorphic lens, "
     "natural skin and material textures, physically plausible lighting, believable anatomy and hands, "
-    "no subtitles, no on-screen text."
+    "continuous purposeful movement and natural body language throughout, characters actively engaged "
+    "with their surroundings rather than standing idly or posing at camera, no subtitles, no on-screen text."
 )
 DIALOGUE_AUDIO_PREFIX = (
     "The soundtrack is the supplied Audio 1 spoken verbatim by this character: "
@@ -426,8 +427,30 @@ def parse_audio_script(markdown: str, cast_markdown: str = "") -> tuple[dict, li
     return voices, lines_out, cues_out
 
 
+def _clean_identity_block(raw: str, cid: str) -> str:
+    """Turn a cast-lock identity blockquote into clean camera-ready visual description only."""
+    text = re.sub(r"`[^`]+\.(?:png|webp|jpg|jpeg|glb)`", "", raw)
+    # Strip editorial/audit parentheticals like "(identity locked to pinned portrait ...; age, face, ...)".
+    text = re.sub(
+        r"\s*\([^)]*(?:identity\s+locked|pinned\s+portrait|preserved\s+strictly|unverified\s+traits)[^)]*\)",
+        "",
+        text,
+        flags=re.I,
+    )
+    # Strip trailing transient spell-casting lists that cause characters to wave hands/cast in dialogue shots.
+    text = re.sub(r",?\s*\bcasting\b[^.]+(?=\.|$)", "", text, flags=re.I)
+    # Strip markdown italics/bold markers and normalize whitespace/punctuation.
+    text = re.sub(r"[*_`]+", "", text)
+    text = re.sub(r"\s+([,.;:])", r"\1", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) < 45:
+        base = text.rstrip(".") or cid
+        text = f"{base}, grounded photorealistic live-action appearance and wardrobe matching the reference portrait."
+    return text
+
+
 def parse_cast_lock(markdown: str) -> dict[str, dict]:
-    """Extract per-character portrait keys and verbatim identity blocks from video-cast-lock."""
+    """Extract per-character portrait keys and clean visual-only identity blocks from video-cast-lock."""
     cast: dict[str, dict] = {}
     sections = re.split(r"(?m)^###\s+", markdown)
     for sec in sections[1:]:
@@ -449,16 +472,101 @@ def parse_cast_lock(markdown: str) -> dict[str, dict]:
             )
         if not identity:
             identity = f"{cid}, grounded photorealistic live-action dark-fantasy adventurer matching the pinned official reference portrait."
-        # Strip raw S3-ish file paths from prompt prose while keeping verbatim visual traits (>= 40 chars).
-        clean_id = re.sub(r"`[^`]+\.(?:png|webp|jpg|jpeg|glb)`", "the pinned reference", identity)
-        clean_id = re.sub(r"\s+", " ", clean_id).strip()
-        if len(clean_id) < 45:
-            clean_id = f"{clean_id} Grounded photorealistic live-action appearance preserved faithfully from the reference sheet."
+        clean_id = _clean_identity_block(identity, cid)
         cast[cid] = {
             "identity": clean_id,
             "portraitKey": portrait_key,
         }
     return cast
+
+
+def parse_location_lock(markdown: str) -> dict[str, str]:
+    """Extract recurring location locks (LOC-01, LOC-02, ...) from video-cast-lock markdown."""
+    locs: dict[str, str] = {}
+    for line in markdown.splitlines():
+        m = re.match(
+            r"^\s*(?:\d+\.|[-*])\s+\*\*(LOC-\d+)\s*[—–-]\s*([^*]+?):?\*\*:?\s*(.+)$",
+            line.strip(),
+            flags=re.I,
+        )
+        if not m:
+            continue
+        loc_id = m.group(1).upper()
+        title = m.group(2).strip().rstrip(":")
+        desc = re.sub(r"[*_`]+", "", m.group(3)).strip()
+        desc = re.sub(r"^Photorealistic\s+live-action\s+", "", desc, flags=re.I).strip()
+        if desc and desc[0].islower():
+            desc = desc[0].upper() + desc[1:]
+        full = f"{title}: {desc}" if title.lower() not in desc.lower() else desc
+        if len(full) > 420:
+            # Prefer trimming at a clean sentence or semicolon boundary.
+            window = full[:417]
+            for sep in (". ", "; "):
+                pos = window.rfind(sep)
+                if pos >= 180:
+                    full = window[:pos].rstrip(",;:") + "."
+                    break
+            else:
+                full = window.rsplit(" ", 1)[0].rstrip(",;:") + "."
+        locs[loc_id] = full
+    return locs
+
+
+def _scrub_video_description(desc: str, loc_map: dict[str, str]) -> tuple[str, str | None]:
+    """Strip still-frame/editorial/audit boilerplate so video models receive clean kinetic direction."""
+    text = desc or ""
+    # Detect explicit LOC-xx reference before stripping tags.
+    loc_match = re.search(r"\b(LOC-\d+)\b", text, flags=re.I)
+    found_loc = loc_match.group(1).upper() if loc_match and loc_match.group(1).upper() in loc_map else None
+
+    # Remove leading storyboard header metadata.
+    text = re.sub(r"^Opening frame\.\s*", "", text, flags=re.I)
+    text = re.sub(r"^Lines?\s+[^|]+\|\s*[^|]+\|\s*(?:non-)?dialogue[^.]*\.\s*", "", text, flags=re.I)
+
+    # Strip sentences/clauses that freeze video generation or add non-visual editorial metadata.
+    strip_patterns = [
+        r"\s*Composed first frame of this shot[^.]*\.?",
+        r"\s*Transition:\s*[^.]*\.?",
+        r"\s*Source:\s*[^.]*\.?",
+        r"\s*Lip-sync required\.?",
+        r"\s*Music drops toward silence\.?",
+        r"\s*No resolution of the combat\.?",
+        r";?\s*the shot holds\s+\d+(?:\.\d+)?s\s+past\s+the\s+\d+(?:\.\d+)?s\s+line\s+to\s+meet\s+the\s+\d+(?:\.\d+)?s\s+minimum\.?",
+        r";?\s*the shot holds\s+\d+(?:\.\d+)?s\s+past[^.\n]*(?:\.\d+[^.\n]*)*\.?",
+        r"\s*,?\s*one action per beat\.?",
+        r"\s*Photorealistic live-action\.?",
+        r"\s*\((?:LOC-\d+|cast-lock[^)]*|uncataloged;[^)]*)\)",
+    ]
+    for pat in strip_patterns:
+        text = re.sub(pat, "", text, flags=re.I)
+
+    # Convert raw decimal beat timestamps ("Beat 54.75-56.5: ... Beat 56.5-58.5: ...") into natural sequential action.
+    beat_idx = [0]
+
+    def _replace_beat(_m: re.Match) -> str:
+        beat_idx[0] += 1
+        return "" if beat_idx[0] == 1 else "Then "
+
+    text = re.sub(r"\bBeat\s+\d+(?:\.\d+)?\s*[-–—]\s*\d+(?:\.\d+)?\s*:\s*", _replace_beat, text, flags=re.I)
+    text = re.sub(r"[*_`]+", "", text)
+    text = re.sub(r"\s+([,.;:])", r"\1", text)
+    text = re.sub(r'([.!?]["”])\.', r"\1", text)
+    text = re.sub(r"\.{2,}", ".", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if text and not text.endswith((".", "!", "?", '"', "”")):
+        text += "."
+    return text, found_loc
+
+
+def _format_camera_direction(camera: str, *, has_cast: bool, is_dialogue: bool) -> str:
+    """Keep camera movement alive on character shots instead of freezing on bare 'static'."""
+    cam = re.sub(r"\s+", " ", (camera or "").strip())
+    if has_cast and re.search(r"\bstatic\b", cam, flags=re.I):
+        replacement = "gentle handheld breathing with subtle push-in" if is_dialogue else "subtle dynamic handheld tracking"
+        cam = re.sub(r"\bstatic\b", replacement, cam, flags=re.I)
+    elif has_cast and not cam:
+        cam = "gentle handheld breathing, medium shot" if is_dialogue else "smooth motivated camera movement"
+    return cam
 
 
 # ---------- Audio lock (TTS + trim + timing + score) ----------
@@ -729,6 +837,7 @@ def build_shotbook(
     cues: list[dict],
     session_id: str | None,
     budget_usd: float = DEFAULT_BUDGET_USD,
+    loc_map: dict[str, str] | None = None,
 ) -> tuple[dict, dict]:
     """Assemble frames, cast references, timing, score, and validated shotbook.json."""
     frames_dir = session_dir / "frames"
@@ -858,7 +967,14 @@ def build_shotbook(
 
     cap_target = max(1.0, budget_usd - 0.35)
 
-    # First, stretch non-dialogue spans that need more room for narration (up to 12s/shot and cap_target).
+    # First, stretch non-dialogue spans that need more room for narration (within cap_target).
+    # Prefer stretching cast-free environment/establishing shots (up to 8.0s) and cap character shots
+    # at 6.5s (7.0s fallback if no cast-free shot exists in the span) so characters never run out of
+    # action and stand around idly during long 9-10s clips.
+    shot_has_cast = [
+        bool(_detect_shot_cast(sh["description"], sh["sceneChars"], book_cast))
+        for sh in raw_shots
+    ]
     for _ in range(40):
         deficits = []
         for sp in spans:
@@ -866,15 +982,20 @@ def build_shotbook(
                 continue
             avail = sum(durations[i] for i in sp["shots"]) - 0.45 - 0.25 * max(0, len(sp["lines"]) - 1)
             needed = sum(min(trimmed_lines[lid]["seconds"], trimmed_lines[lid].get("targetSeconds", 8.0) * 1.35) for lid in sp["lines"])
-            growable = [i for i in sp["shots"] if durations[i] < 11.0]
+            env_growable = [i for i in sp["shots"] if not shot_has_cast[i] and durations[i] < 8.0]
+            char_growable = [i for i in sp["shots"] if shot_has_cast[i] and durations[i] < 6.5]
+            growable = env_growable or char_growable
+            if not growable:
+                growable = [i for i in sp["shots"] if durations[i] < 7.0]
             if needed > avail + 0.25 and growable:
                 deficits.append((needed - avail, growable))
         if not deficits:
             break
         _, growable = max(deficits, key=lambda x: x[0])
         pick = min(growable, key=lambda i: durations[i])
+        max_len = 8.0 if not shot_has_cast[pick] else 7.0
         trial = list(durations)
-        trial[pick] = min(12.0, round(trial[pick] + 1.0, 2))
+        trial[pick] = min(max_len, round(trial[pick] + 1.0, 2))
         if est_total(trial) <= cap_target:
             durations = trial
         else:
@@ -909,7 +1030,9 @@ def build_shotbook(
         s_start, s_dur = shot_starts[i], durations[i]
         spoken_sum = sum(trimmed_lines[lid]["seconds"] for lid in d_lids)
         gap = 0.15
-        pad = max(0.10, (s_dur - spoken_sum - gap * max(0, len(d_lids) - 1)) * 0.4)
+        leftover = max(0.0, s_dur - spoken_sum - gap * max(0, len(d_lids) - 1))
+        # Keep dialogue lead-in crisp (0.10-0.28s) so speakers begin promptly instead of staring silently.
+        pad = round(min(0.28, max(0.10, leftover * 0.25)), 3)
         t_cur = round(s_start + pad, 3)
         for lid in d_lids:
             linfo = trimmed_lines[lid]
@@ -972,10 +1095,16 @@ def build_shotbook(
     overrides_path = session_dir / "model-overrides.json"
     overrides = json.loads(overrides_path.read_text()) if overrides_path.exists() else {}
 
-    # Build validated ai_video shot records.
+    # Build validated ai_video shot records with scrubbed kinetic prompts and per-scene location grounding.
+    locations = loc_map or {}
     book_shots = []
     timing_shots = []
+    active_loc_id: str | None = None
+    last_scene_id: str | None = None
     for i, sh in enumerate(raw_shots):
+        if sh["sceneId"] != last_scene_id:
+            active_loc_id = None
+            last_scene_id = sh["sceneId"]
         sid = sh["id"]
         d = durations[i]
         s_start = shot_starts[i]
@@ -991,19 +1120,48 @@ def build_shotbook(
             if speaker not in cast_ids:
                 cast_ids = [speaker, *[c for c in cast_ids if c != speaker]][:3]
 
-        id_prefix = " ".join(book_cast[c]["identity"] for c in cast_ids)
-        # Clean storyboard description (remove technical "Opening frame. Lines L01 | ... |" prefix).
-        clean_desc = re.sub(r"^Opening frame\.\s*", "", sh["description"]).strip()
-        clean_desc = re.sub(r"^Lines?\s+[^|]+\|\s*[^|]+\|\s*(?:non-)?dialogue[^.]*\.\s*", "", clean_desc, flags=re.I).strip()
-        cam = f" Camera: {sh['camera']}." if sh["camera"] and sh["camera"].lower() not in clean_desc.lower() else ""
+        id_block = " ".join(book_cast[c]["identity"] for c in cast_ids)
+        clean_desc, found_loc = _scrub_video_description(sh["description"], locations)
+        if found_loc:
+            active_loc_id = found_loc
+        elif not active_loc_id and locations:
+            # Infer recurring location from scene name if no explicit LOC-xx appeared yet.
+            sname = sh["sceneName"].lower()
+            for lid_k, ldesc in locations.items():
+                title_words = [w for w in re.findall(r"[a-z]{4,}", ldesc.split(":")[0].lower()) if w not in {"keep", "with", "from"}]
+                if title_words and any(w in sname for w in title_words):
+                    active_loc_id = lid_k
+                    break
+
+        setting_clause = ""
+        if active_loc_id and active_loc_id in locations:
+            loc_desc = locations[active_loc_id]
+            # Always anchor environment & lighting on character shots or when explicitly referenced.
+            if cast_ids or found_loc:
+                setting_clause = f"Setting: {loc_desc} "
+
+        # Replace bare 'static' inside the description itself on character shots so video models stay dynamic.
+        if cast_ids:
+            clean_desc = re.sub(
+                r"\bstatic\b",
+                "gentle handheld breathing" if is_dialogue else "subtle dynamic tracking",
+                clean_desc,
+                flags=re.I,
+            )
+
+        cam_text = _format_camera_direction(sh["camera"], has_cast=bool(cast_ids), is_dialogue=is_dialogue)
+        cam = f" Camera: {cam_text}." if cam_text and cam_text.lower() not in clean_desc.lower() else ""
 
         if is_dialogue:
             spoken_quote = " ".join(trimmed_lines[lid]["text"] for lid in d_lines)
             speaker_name = trimmed_lines[d_lines[0]]["speaker"]
             prompt = (
                 f"{DIALOGUE_AUDIO_PREFIX}"
-                f"{id_prefix} {clean_desc}{cam} "
-                f'{speaker_name} delivers the line in Audio 1, "{spoken_quote}", with natural accurate lip sync. '
+                f"{setting_clause}"
+                f"{clean_desc}{cam} "
+                f'{speaker_name} speaks the line in Audio 1, "{spoken_quote}", mid-action with natural accurate lip sync, '
+                f"motivated gesture and expressive eyeline—never standing idly or freezing before or after speaking. "
+                f"Visible character: {id_block} "
                 f"{STYLE_BASE}"
             ).strip()
             shot_entry = {
@@ -1017,7 +1175,19 @@ def build_shotbook(
                 "prompt": prompt,
             }
         else:
-            prompt = f"{id_prefix} {clean_desc}{cam} {STYLE_BASE}{SCENE_AUDIO_SUFFIX}".strip()
+            motion_cue = (
+                " Characters stay in continuous purposeful physical motion interacting with the environment and props throughout the shot, never standing around idly."
+                if cast_ids
+                else ""
+            )
+            cast_clause = f" Visible cast: {id_block}" if id_block else ""
+            prompt = (
+                f"{setting_clause}"
+                f"{clean_desc}{cam}"
+                f"{motion_cue}"
+                f"{cast_clause} "
+                f"{STYLE_BASE}{SCENE_AUDIO_SUFFIX}"
+            ).strip()
             shot_entry = {
                 "id": sid,
                 "kind": "scene",
@@ -1382,12 +1552,22 @@ def run_episode(
 
     voices, lines, cues = parse_audio_script(audio_md, cast_md)
     cast_map = parse_cast_lock(cast_md)
+    loc_map = parse_location_lock(cast_md)
 
     print(f"[{session_id or episode_id}] Synthesizing {len(lines)} TTS lines...")
     trimmed_lines = synthesize_voices(session_dir, voices, lines)
     print(f"[{session_id or episode_id}] Building shotbook, references, and orchestral score...")
     book, _timing = build_shotbook(
-        cfg, session_dir, episode, approved["scenes"], cast_map, trimmed_lines, cues, session_id, budget_usd=budget_usd
+        cfg,
+        session_dir,
+        episode,
+        approved["scenes"],
+        cast_map,
+        trimmed_lines,
+        cues,
+        session_id,
+        budget_usd=budget_usd,
+        loc_map=loc_map,
     )
     wc = ai_video.worst_case(book)
     print(f"[{session_id or episode_id}] Shotbook valid: {len(book['shots'])} shots, est oneTakeUsd=${wc['oneTakeUsd']:.2f} / cap=${wc['capUsd']:.2f}")
