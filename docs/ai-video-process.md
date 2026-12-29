@@ -48,16 +48,41 @@ refused the realistic first frame.
 
 ## Identity block
 
-One short paragraph per character: visible facts only (age, build, face, hair, facial hair, skin, costume
-layers and colours, signature props, handedness). It is pasted verbatim into every prompt that shows the
-character, and the reference sheet is attached. `tools/ai-video` refuses a shot whose prompt lacks the
-identity block of any visible cast member.
+One short paragraph per character: **static** visible facts only (age, build, face, hair, facial hair,
+skin, costume layers and colours, carried gear, handedness). Never put transient actions or spell lists
+(e.g. "casting ..."), file paths, or editorial audit parentheticals inside the verbatim identity block.
+It is pasted verbatim into every prompt that shows the character, and the reference sheet is attached.
+`tools/ai-video` refuses a shot whose prompt lacks the identity block of any visible cast member.
+
+## Blocking, motion, and anti-idle rules
+
+Environments and character likenesses read well when shots stay grounded and kinetic, whereas static
+posing, still-frame boilerplate, missing location locks, and over-stretched clips cause characters to
+stand around aimlessly. Every shot plan and compiled video prompt follows five rules:
+
+- **In medias res, continuous action:** Every character shot starts already in motion or mid-task
+  (testing a lock, bracing against wind, climbing, raising steel, recoiling, gesturing toward a threat
+  or ally) and sustains purposeful body language, eyeline, and prop/environment interaction through the
+  entire clip—never idling, posing stiffly at camera, waiting silently to speak, or freezing after a line.
+- **Active dialogue blocking:** Avoid tiny isolated one-word dialogue shots padded into 4-second clips.
+  Keep dialogue lead-in crisp (0.10–0.28 s), pair lines with physical behavior and clear eyeline, and
+  use gentle motivated camera movement (subtle push-in or handheld breathing) instead of bare `static`
+  framing on character shots.
+- **Tight character pacing (3–6 s target):** Put one clear focal subject/trajectory per shot rather
+  than cramming multiple disconnected character beats into one long clip. Cap narration-driven stretch
+  on character shots (~6.5–7 s max) and allocate longer 6–8 s holds to cast-free establishing shots.
+- **Per-shot setting & lighting continuity:** Carry the scene's `LOC-xx` location and lighting lock
+  into every character shot in that scene so close-ups and dialogue shots stay grounded in the same
+  environment and lighting instead of drifting into generic backdrops.
+- **Clean video prompts:** Strip still-frame instructions (`"Composed first frame..."`), raw decimal
+  beat timecodes, `Transition:`/`Source:` notes, and audit parentheticals before sending prompts to
+  video models.
 
 ## Takes and re-rolls
 
 - One take per shot by default.
-- A re-roll needs a named defect: `lip-sync`, `identity`, `hands-anatomy`, `wrong-action`,
-  `artefact`, `continuity` or `camera`.
+- A re-roll needs a named defect: `lip-sync`, `identity`, `hands-anatomy`, `wrong-action` (including
+  aimless standing/idling), `artefact`, `continuity` or `camera`.
 - No shot gets more than 3 takes.
 - Every take is kept. Review records the chosen take and the defect for each rejected one.
 
