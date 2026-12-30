@@ -494,6 +494,72 @@ def test_novel_ready_recovery_replans_video_and_keeps_the_novel(editorial):
     assert "reusedFrom" not in replanned
 
 
+def test_ready_for_video_discussion_forced_video_recovery_replans_video_and_keeps_novel(editorial):
+    parent = submitted(editorial)[1]
+    payloads = {
+        "context": {"selection": {"title": "Context"}, "evidence": {"catalog": {}}},
+        "correction": {"markdown": "Names fixed", "edits": [], "passed": True},
+        "corrected-transcript": {"transcript": {"segments": []}, "review": {"markdown": "Kept"}},
+        "novel-chapter": {"markdown": "The finished chapter.", "passed": True, "title": "River"},
+        "video-source-brief": {"markdown": "The old cut.", "passed": True},
+        "video-preflight": {"markdown": "Old preflight.", "passed": True},
+    }
+    kept = {
+        stage: done_stage(editorial, parent, stage, payload) for stage, payload in payloads.items()
+    }
+    editorial.internal({"operation": "finish", "jobId": parent["jobId"]})
+    assert editorial.read("RUNS", parent["jobId"])["status"] == "READY_FOR_VIDEO_DISCUSSION"
+
+    # Without force=True, a completed READY_FOR_VIDEO_DISCUSSION run is refused.
+    refused = request(
+        editorial,
+        "POST /editorial-jobs",
+        {"recovery": {"jobId": parent["jobId"], "target": "video"}},
+    )
+    assert refused["statusCode"] == 400
+
+    # With force=True and target="video", replay all video stages while reusing the novel.
+    recovered = unpack(
+        request(
+            editorial,
+            "POST /editorial-jobs",
+            {"recovery": {"jobId": parent["jobId"], "target": "video", "force": True}},
+        )
+    )
+    assert recovered["jobId"] != parent["jobId"]
+    assert recovered["videoGenerationAuthorized"] is False
+    assert recovered["target"] == "video"
+    reused = set(recovered["recovery"]["reusedStages"])
+    assert {"context", "correction", "corrected-transcript", "novel-chapter"} <= reused
+    assert "video-source-brief" not in reused
+    assert "video-preflight" not in reused
+
+    editorial.internal(
+        {
+            "operation": "dispatch",
+            "jobId": recovered["jobId"],
+            "stage": "novel-chapter",
+            "taskToken": "token-novel-chapter-forced",
+        }
+    )
+    stored = editorial.read("TASKS", f"{recovered['jobId']}:novel-chapter")
+    assert stored["status"] == "DONE"
+    assert stored["reusedFrom"] == parent["jobId"]
+    assert stored["output"]["sha256"] == kept["novel-chapter"]["sha256"]
+
+    editorial.internal(
+        {
+            "operation": "dispatch",
+            "jobId": recovered["jobId"],
+            "stage": "video-source-brief",
+            "taskToken": "token-video-source-brief-forced",
+        }
+    )
+    replanned = editorial.read("TASKS", f"{recovered['jobId']}:video-source-brief")
+    assert replanned["status"] == "QUEUED"
+    assert "reusedFrom" not in replanned
+
+
 def test_video_recovery_reuses_stages_inherited_from_a_prior_recovery(editorial):
     original = submitted(editorial)[1]
     payloads = {
