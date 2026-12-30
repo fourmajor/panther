@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -17,11 +18,53 @@ from botocore.exceptions import ClientError
 import index as media
 from asset_views import MAP_SCENE_INSTRUCTIONS
 
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 table = boto3.resource("dynamodb").Table(os.environ["EDITORIAL_TABLE"])
 states = boto3.client("stepfunctions")
 PLAN = json.loads(os.environ["EDITORIAL_PLAN"])
 STAGES = sum([PLAN[b] for b in ("correction", "novel", "video")], [])
 TERMINAL = {"FAILED", "READY_FOR_VIDEO_DISCUSSION", "NOVEL_READY"}
+WORKER_ROUTES = frozenset(
+    {
+        "POST /editorial-jobs/claim",
+        "POST /editorial-jobs/heartbeat",
+        "POST /editorial-jobs/defer",
+        "POST /editorial-jobs/complete",
+        "POST /editorial-jobs/fail",
+    }
+)
+_CREDENTIAL_PATTERNS = (
+    re.compile(r"(?i)\bBearer\s+\S+"),
+    re.compile(r"(?i)\b(?:authorization|api[_-]?key|token|secret|password|passwd|credential|lease)\s*[:=]\s*\S+"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b"),
+)
+
+
+def _safe_log_text(value, *, limit=200):
+    text = str(value)[:4096]
+    for pattern in _CREDENTIAL_PATTERNS:
+        text = pattern.sub("[REDACTED]", text)
+    escaped = []
+    for ch in text:
+        if ch == "\\":
+            escaped.append("\\\\")
+        elif ch == "\r":
+            escaped.append("\\r")
+        elif ch == "\n":
+            escaped.append("\\n")
+        elif ch == "\t":
+            escaped.append("\\t")
+        elif ord(ch) < 32 or ord(ch) == 127 or ch in "\u0085\u2028\u2029":
+            escaped.append(f"\\x{ord(ch):02x}")
+        else:
+            escaped.append(ch)
+    cleaned = "".join(escaped)
+    if len(cleaned) > limit:
+        return cleaned[:limit] + "..."
+    return cleaned
 
 
 def response(code, value):
@@ -1275,9 +1318,17 @@ def handler(event, _context):
             return response(200, report_failure(task, body))
         return response(200, update(task, body, operation))
     except (ValueError, TypeError, KeyError) as error:
+        route = event.get("routeKey", "")
+        if route in WORKER_ROUTES:
+            logger.warning(
+                "Editorial worker validation failed for route=%s error=%s: %s",
+                _safe_log_text(route, limit=64),
+                type(error).__name__,
+                _safe_log_text(str(error), limit=200),
+            )
         message = (
             str(error)
-            if event.get("routeKey") == "POST /editorial-jobs" and type(error) is ValueError
+            if route == "POST /editorial-jobs" and type(error) is ValueError
             else "Invalid artifact, context request, or stage lease"
         )
         return response(400, {"error": message})

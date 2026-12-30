@@ -333,6 +333,91 @@ def _object_url(event):
     )
 
 
+def _encode_object_metadata(kind, uploader, created_at, metadata):
+    encoded = base64.b64encode(
+        json.dumps(
+            {"schemaVersion": 1, **metadata},
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).decode("ascii")
+    return {
+        "kind": kind,
+        "uploaded-by": uploader,
+        "panther": encoded,
+        "asset-created-at": created_at,
+    }
+
+
+def _metadata_size(object_metadata):
+    return sum(len(k) + len(v) for k, v in object_metadata.items())
+
+
+def _compact_storyboard_panel_metadata(metadata, *, kind, uploader, created_at, checksum):
+    """Drop exact duplicates in storyboard-panel metadata only when needed to fit S3's limit."""
+    compacted = json.loads(json.dumps(metadata))
+    extra = compacted.get("extra")
+    if not isinstance(extra, dict):
+        return compacted, _encode_object_metadata(kind, uploader, created_at, compacted)
+
+    pg = extra.get("panelGeneration")
+    sources = compacted.get("sourceKeys")
+    if isinstance(pg, dict) and isinstance(sources, list) and pg.get("referenceKeys") == sources:
+        del pg["referenceKeys"]
+        pg["referenceKeysIn"] = "sourceKeys"
+    encoded = _encode_object_metadata(kind, uploader, created_at, compacted)
+    if _metadata_size(encoded) <= 1900:
+        return compacted, encoded
+
+    gen = extra.get("generation") if isinstance(extra.get("generation"), dict) else {}
+    if isinstance(pg, dict):
+        if "provider" in pg and pg["provider"] == gen.get("provider"):
+            del pg["provider"]
+        if "model" in pg and pg["model"] == gen.get("model"):
+            del pg["model"]
+        cost = gen.get("cost") if isinstance(gen.get("cost"), dict) else {}
+        if "costUsd" in pg and (
+            (
+                cost.get("status") == "billed"
+                and cost.get("currency") == "USD"
+                and pg["costUsd"] == cost.get("amount")
+            )
+            or (cost.get("status") == "unknown" and pg["costUsd"] is None)
+        ):
+            del pg["costUsd"]
+    if extra.get("artifactType") == kind:
+        del extra["artifactType"]
+    if extra.get("sha256") == checksum:
+        del extra["sha256"]
+    scene_ref = extra.get("sceneRef")
+    if isinstance(scene_ref, dict):
+        if "episodeId" in extra and extra["episodeId"] == scene_ref.get("episodeId"):
+            del extra["episodeId"]
+        if "sceneId" in extra and extra["sceneId"] == scene_ref.get("sceneId"):
+            del extra["sceneId"]
+    encoded = _encode_object_metadata(kind, uploader, created_at, compacted)
+    if _metadata_size(encoded) <= 1900:
+        return compacted, encoded
+
+    evidence = gen.get("evidence")
+    if isinstance(pg, dict) and isinstance(evidence, str):
+        task_uuid = pg.get("taskUUID")
+        size = pg.get("size")
+        steps = pg.get("steps")
+        if (
+            isinstance(task_uuid, str)
+            and isinstance(size, str)
+            and type(steps) is int
+            and evidence == f"Runware API task {task_uuid} ({size}, steps={steps})"
+        ):
+            del pg["taskUUID"]
+            del pg["size"]
+            del pg["steps"]
+            encoded = _encode_object_metadata(kind, uploader, created_at, compacted)
+    return compacted, encoded
+
+
 def _upload(event):
     claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
     uploader = claims.get("sub")
@@ -492,24 +577,20 @@ def _upload(event):
         and metadata["extra"]["relationshipRole"] != "intermediate"
     ):
         return _response(400, {"error": "Internal workflow files must be intermediate"})
+    created_at = datetime.now(timezone.utc).isoformat()
     try:
-        encoded_metadata = base64.b64encode(
-            json.dumps(
-                {"schemaVersion": 1, **metadata},
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).decode("ascii")
+        object_metadata = _encode_object_metadata(kind, uploader, created_at, metadata)
     except (ValueError, TypeError):
         return _response(400, {"error": "Metadata must be valid JSON"})
-    object_metadata = {
-        "kind": kind,
-        "uploaded-by": uploader,
-        "panther": encoded_metadata,
-        "asset-created-at": datetime.now(timezone.utc).isoformat(),
-    }
-    if sum(len(k) + len(v) for k, v in object_metadata.items()) > 1900:
+    if _metadata_size(object_metadata) > 1900 and kind == "storyboard-panel":
+        metadata, object_metadata = _compact_storyboard_panel_metadata(
+            metadata,
+            kind=kind,
+            uploader=uploader,
+            created_at=created_at,
+            checksum=checksum,
+        )
+    if _metadata_size(object_metadata) > 1900:
         return _response(
             400, {"error": "Metadata is too large; upload long notes as another asset"}
         )
