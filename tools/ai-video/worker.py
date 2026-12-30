@@ -324,7 +324,7 @@ def approval_summary(episode: dict, scenes: list[dict]) -> dict | None:
         latest_updated = max(latest_updated, _parse_iso_epoch(scene.get("updatedAt")))
         fp_parts.append(f"{sid}:{board['revision']}:{decision['action']}")
     fingerprint = hashlib.sha256("|".join(fp_parts).encode("utf-8")).hexdigest()
-    run_id = hashlib.sha256(f"ai-video-v1:{fingerprint}".encode("utf-8")).hexdigest()
+    run_id = hashlib.sha256(f"ai-video-v2:{fingerprint}".encode("utf-8")).hexdigest()
     return {
         "scenes": ordered,
         "fingerprint": fingerprint,
@@ -370,6 +370,16 @@ def _infer_gender_hint(speaker_id: str, text_blob: str) -> str | None:
     return None
 
 
+def _col_idx(headers: list[str], *patterns: str) -> int | None:
+    """Find the first column index whose normalized header matches any pattern."""
+    norm = [re.sub(r"[^a-z0-9]+", "", h.lower()) for h in headers]
+    for pat in patterns:
+        for idx, name in enumerate(norm):
+            if pat == name or (len(pat) >= 3 and pat in name):
+                return idx
+    return None
+
+
 def parse_audio_script(markdown: str, cast_markdown: str = "") -> tuple[dict, list[dict], list[dict]]:
     """Parse voice cast, numbered lines, and music cue sheet from video-audio-script markdown."""
     voices: dict[str, dict] = {}
@@ -382,11 +392,21 @@ def parse_audio_script(markdown: str, cast_markdown: str = "") -> tuple[dict, li
     for header, rows in tables:
         h = [x.lower() for x in header]
         if any("speaker" in x for x in h) and any("voice" in x for x in h):
+            c_speaker = _col_idx(header, "speaker")
+            c_voice = _col_idx(header, "geminittsvoice", "ttsvoice", "voice")
+            c_role = _col_idx(header, "role", "character")
+            c_dir = _col_idx(header, "styledirection", "direction", "style", "instructions", "notes")
+            if c_speaker is None or c_voice is None:
+                continue
             for row in rows:
-                sid = row[0].strip("`* ").lower()
-                role = row[1].strip("* ")
-                raw_voice = re.sub(r"[^A-Za-z]", "", row[2])
-                direction = row[3].strip("* ") if len(row) > 3 else ""
+                if len(row) <= max(c_speaker, c_voice):
+                    continue
+                sid = row[c_speaker].strip("`* ").lower()
+                if not sid:
+                    continue
+                role = row[c_role].strip("* ") if c_role is not None and len(row) > c_role else sid
+                raw_voice = re.sub(r"[^A-Za-z]", "", row[c_voice])
+                direction = row[c_dir].strip("* ") if c_dir is not None and len(row) > c_dir else ""
                 # Combine role + direction + speaker's cast-lock section for gender verification.
                 cast_snip = ""
                 m_cast = re.search(rf"###[^\n]*`{re.escape(sid)}`[\s\S]*?(?=\n###|\n##|\Z)", cast_markdown, re.I)
@@ -406,17 +426,29 @@ def parse_audio_script(markdown: str, cast_markdown: str = "") -> tuple[dict, li
                 used_voices.add(chosen)
                 voices[sid] = {"voice": chosen, "instructions": direction or f"Natural expressive voice for {role}."}
 
-        elif any("lineid" in x or x == "id" for x in h) and any("exactwords" in x or "words" in x or "text" in x for x in h):
+        elif any("lineid" in re.sub(r"[^a-z0-9]+", "", x) or x.strip() == "id" for x in h) and any(
+            k in re.sub(r"[^a-z0-9]+", "", x) for x in h for k in ("exactwords", "words", "text", "line")
+        ):
+            c_id = _col_idx(header, "lineid", "id")
+            c_speaker = _col_idx(header, "speaker", "character")
+            c_mode = _col_idx(header, "type", "mode", "kind")
+            c_text = _col_idx(header, "exactwords", "words", "text", "dialogue")
+            c_deliv = _col_idx(header, "delivery", "direction", "performance")
+            c_sec = _col_idx(header, "targets", "targetseconds", "target", "seconds", "duration")
+            if c_id is None or c_speaker is None or c_text is None:
+                continue
             for row in rows:
-                lid = row[0].strip("`* ")
+                if len(row) <= max(c_id, c_speaker, c_text):
+                    continue
+                lid = row[c_id].strip("`* ")
                 if not re.fullmatch(r"L\d+", lid):
                     continue
-                speaker = row[1].strip("`* ").lower()
-                mode_raw = row[2].lower()
+                speaker = row[c_speaker].strip("`* ").lower()
+                mode_raw = row[c_mode].lower() if c_mode is not None and len(row) > c_mode else ""
                 mode = "dialogue" if ("dialogue" in mode_raw or "lip" in mode_raw or "on-screen" in mode_raw) and "narration" not in mode_raw else "narration"
-                text = row[3].strip().strip('"“”')
-                delivery = row[4].strip() if len(row) > 4 else ""
-                m_sec = re.search(r"(\d+(?:\.\d+)?)", row[5]) if len(row) > 5 else None
+                text = row[c_text].strip().strip('"“”')
+                delivery = row[c_deliv].strip() if c_deliv is not None and len(row) > c_deliv else ""
+                m_sec = re.search(r"(\d+(?:\.\d+)?)", row[c_sec]) if c_sec is not None and len(row) > c_sec else None
                 target_s = float(m_sec.group(1)) if m_sec else max(2.0, len(text.split()) / 2.6)
                 lines_out.append({
                     "id": lid,
@@ -427,16 +459,23 @@ def parse_audio_script(markdown: str, cast_markdown: str = "") -> tuple[dict, li
                     "targetSeconds": target_s,
                 })
 
-        elif any("mood" in x or "cue" in x or "section" in x for x in h) and any("tempo" in x or "timecode" in x for x in h):
+        elif any("mood" in x or "cue" in x or "section" in x for x in h) and any("tempo" in x or "time" in x for x in h):
+            c_sec_name = _col_idx(header, "section", "cue")
+            c_time = _col_idx(header, "timeapprox", "timecode", "time")
+            c_mood = _col_idx(header, "moodtempo", "mood")
+            c_tempo = _col_idx(header, "tempo", "moodtempo")
+            c_notes = _col_idx(header, "underspeech", "notes", "ducking")
             for row in rows:
                 cues_out.append({
-                    "section": row[0].strip("* "),
-                    "timecode": row[1].strip("* ") if len(row) > 1 else "",
-                    "mood": row[2].strip("* ") if len(row) > 2 else "",
-                    "tempo": row[3].strip("* ") if len(row) > 3 else "",
-                    "notes": row[4].strip("* ") if len(row) > 4 else "",
+                    "section": row[c_sec_name].strip("* ") if c_sec_name is not None and len(row) > c_sec_name else row[0].strip("* "),
+                    "timecode": row[c_time].strip("* ") if c_time is not None and len(row) > c_time else "",
+                    "mood": row[c_mood].strip("* ") if c_mood is not None and len(row) > c_mood else "",
+                    "tempo": row[c_tempo].strip("* ") if c_tempo is not None and len(row) > c_tempo else "",
+                    "notes": row[c_notes].strip("* ") if c_notes is not None and len(row) > c_notes else "",
                 })
 
+    if not lines_out:
+        raise RuntimeError("Audio script parsed 0 spoken lines — refusing to generate voiceless video")
     if "_default" not in voices:
         voices["_default"] = voices.get("narrator") or {"voice": "Charon", "instructions": "Measured gothic baritone."}
     if voice_notes:
@@ -476,11 +515,11 @@ def parse_cast_lock(markdown: str) -> dict[str, dict]:
         if not m_id:
             continue
         cid = m_id.group(1)
-        m_portrait = re.search(r"Portrait:\s*`([^`]+)`", sec)
+        m_portrait = re.search(r"Portrait(?:\s+key)?:\s*`([^`]+)`", sec, re.I)
         portrait_key = m_portrait.group(1).strip() if m_portrait else None
-        # Verbatim identity block lives in blockquote lines after "Identity Block"
+        # Verbatim identity block lives in blockquote lines after "Identity Block" (allowing blank lines before '>').
         identity = ""
-        m_block = re.search(r"Identity Block[^\n]*\n((?:\s*>[^\n]*\n?)+)", sec, re.I)
+        m_block = re.search(r"Identity\s+Block[^\n]*\n+(?:\s*\n)*((?:\s*>[^\n]*\n?)+)", sec, re.I)
         if m_block:
             identity = " ".join(
                 re.sub(r"^\s*>\s*", "", ln).strip()
@@ -494,6 +533,10 @@ def parse_cast_lock(markdown: str) -> dict[str, dict]:
             "identity": clean_id,
             "portraitKey": portrait_key,
         }
+    if re.search(r"games/[a-z0-9-]+/assets/[^`\s]+\.(?:png|webp|jpg|jpeg)", markdown, re.I) and not any(
+        v.get("portraitKey") for v in cast.values()
+    ):
+        raise RuntimeError("Cast lock contains portrait keys, but 0 portraitKey entries were parsed")
     return cast
 
 
@@ -502,15 +545,16 @@ def parse_location_lock(markdown: str) -> dict[str, str]:
     locs: dict[str, str] = {}
     for line in markdown.splitlines():
         m = re.match(
-            r"^\s*(?:\d+\.|[-*])\s+\*\*(LOC-\d+)\s*[—–-]\s*([^*]+?):?\*\*:?\s*(.+)$",
+            r"^\s*(?:\d+\.|[-*])\s+\*\*(LOC-\d+)\s*[—–-]\s*([^*]+?)\*\*:?\s*(.+)$",
             line.strip(),
             flags=re.I,
         )
         if not m:
             continue
         loc_id = m.group(1).upper()
-        title = m.group(2).strip().rstrip(":")
-        desc = re.sub(r"[*_`]+", "", m.group(3)).strip()
+        title = m.group(2).strip().rstrip(":.")
+        desc = re.sub(r"\s*\*?Used in\s+[^*.\n]+\.?\*?\s*$", "", m.group(3), flags=re.I).strip()
+        desc = re.sub(r"[*_`]+", "", desc).strip()
         desc = re.sub(r"^Photorealistic\s+live-action\s+", "", desc, flags=re.I).strip()
         if desc and desc[0].islower():
             desc = desc[0].upper() + desc[1:]
@@ -536,15 +580,22 @@ def _scrub_video_description(desc: str, loc_map: dict[str, str]) -> tuple[str, s
     loc_match = re.search(r"\b(LOC-\d+)\b", text, flags=re.I)
     found_loc = loc_match.group(1).upper() if loc_match and loc_match.group(1).upper() in loc_map else None
 
-    # Remove leading storyboard header metadata.
-    text = re.sub(r"^Opening frame\.\s*", "", text, flags=re.I)
+    # Remove leading storyboard / shot-list header metadata.
+    text = re.sub(r"^Opening frame[:.]\s*", "", text, flags=re.I)
     text = re.sub(r"^Lines?\s+[^|]+\|\s*[^|]+\|\s*(?:non-)?dialogue[^.]*\.\s*", "", text, flags=re.I)
+    text = re.sub(
+        r"^(?:Music\s+open\s*\+\s*)?L\d+(?:\s*[,+–-]\s*L?\d+)*\s*\([^)]*\)(?:\s*\+\s*[^—–-]+)?\s*[—–-]\s*master\s+\d+(?:\.\d+)?\s*[–-]\s*\d+(?:\.\d+)?\s*s(?:;\s*[^.]+)?\.\s*",
+        "",
+        text,
+        flags=re.I,
+    )
 
     # Strip sentences/clauses that freeze video generation or add non-visual editorial metadata.
     strip_patterns = [
         r"\s*Composed first frame of this shot[^.]*\.?",
         r"\s*Transition:\s*[^.]*\.?",
         r"\s*Source:\s*[^.]*\.?",
+        r"\s*Continuity:\s*[^.]*\.?",
         r"\s*Lip-sync required\.?",
         r"\s*Music drops toward silence\.?",
         r"\s*No resolution of the combat\.?",
@@ -552,11 +603,14 @@ def _scrub_video_description(desc: str, loc_map: dict[str, str]) -> tuple[str, s
         r";?\s*the shot holds\s+\d+(?:\.\d+)?s\s+past[^.\n]*(?:\.\d+[^.\n]*)*\.?",
         r"\s*,?\s*one action per beat\.?",
         r"\s*Photorealistic live-action\.?",
-        r"\s*\((?:LOC-\d+|cast-lock[^)]*|uncataloged;[^)]*)\)",
+        r"\s*\((?:LOC-\d+|PROP-\d+|FX-\d+|cast-lock[^)]*|uncataloged;[^)]*)\)",
     ]
     for pat in strip_patterns:
         text = re.sub(pat, "", text, flags=re.I)
 
+    # Replace bare line-ID tokens ("speaks L04", "delivers L13", "shouts L11") with natural prose.
+    text = re.sub(r"\b(speaks|delivers|shouts|says)\s+L\d+\b", r"\1 the line", text, flags=re.I)
+    text = re.sub(r"\bLOC-\d+\b\.?\s*", "", text, flags=re.I)
     # Convert raw decimal beat timestamps ("Beat 54.75-56.5: ... Beat 56.5-58.5: ...") into natural sequential action.
     beat_idx = [0]
 
@@ -728,8 +782,12 @@ def synthesize_voices(session_dir: Path, voices: dict, lines: list[dict]) -> dic
 
 
 def _extract_shot_line_ids(desc: str) -> list[str]:
-    m = re.search(r"Lines?\s+([A-Z0-9,\s()a-z-]+?)(?:\||\.|\n)", desc)
-    scope = m.group(1) if m else desc[:120]
+    m_lines = re.search(r"Lines?\s+([A-Z0-9,\s()a-z-]+?)(?:\||\.|\n)", desc)
+    if m_lines:
+        scope = m_lines.group(1)
+    else:
+        m_master = re.match(r"^([^\n]{1,180}?)[—–-]\s*master\b", desc, flags=re.I)
+        scope = m_master.group(1) if m_master else desc[:140]
     ids = re.findall(r"\bL\d+\b", scope)
     seen, out = set(), []
     for lid in ids:
@@ -855,6 +913,7 @@ def build_shotbook(
     session_id: str | None,
     budget_usd: float = DEFAULT_BUDGET_USD,
     loc_map: dict[str, str] | None = None,
+    shot_list_shots: list[dict] | None = None,
 ) -> tuple[dict, dict]:
     """Assemble frames, cast references, timing, score, and validated shotbook.json."""
     frames_dir = session_dir / "frames"
@@ -884,12 +943,22 @@ def build_shotbook(
             **({"sheet": sheet_rel} if sheet_rel else {}),
         }
 
+    # Index video-shot-list entries (which carry full motion trajectories + lineIds) by shotId and ordinal.
+    sl_by_id = {
+        str(item["shotId"]): item
+        for item in (shot_list_shots or [])
+        if isinstance(item, dict) and item.get("shotId")
+    }
+    sl_ordered = list(shot_list_shots or [])
+    total_sb_shots = sum(len(sc["storyboard"]["shots"]) for sc in approved_scenes)
+
     # Flatten approved storyboard shots in episode.sceneIds order.
     raw_shots = []
     idx = 0
     for scene in approved_scenes:
         scene_chars = (scene.get("generationInputs") or {}).get("characterIds") or []
-        for s in scene["storyboard"]["shots"]:
+        prod_shot_ids = (scene.get("productionSource") or {}).get("shotIds") or []
+        for local_i, s in enumerate(scene["storyboard"]["shots"]):
             idx += 1
             sid = f"S{idx:02d}"
             frame_key = s.get("frameKey")
@@ -906,16 +975,23 @@ def build_shotbook(
                         )
                     except Exception as exc:  # noqa: BLE001
                         print(f"warn: frame download failed for {sid}: {type(exc).__name__}", file=sys.stderr)
+            orig_id = prod_shot_ids[local_i] if local_i < len(prod_shot_ids) else s["shotId"]
+            sl_item = sl_by_id.get(str(orig_id))
+            if sl_item is None and len(sl_ordered) == total_sb_shots:
+                sl_item = sl_ordered[idx - 1]
+            # Prefer video-shot-list's full continuous motion prose + lineIds over storyboard opening-frame prose.
+            motion_desc = (sl_item.get("description") if sl_item else None) or s["description"]
+            line_refs = _extract_shot_line_ids(motion_desc) or _extract_shot_line_ids(s["description"])
             raw_shots.append({
                 "id": sid,
                 "sceneId": scene["id"],
                 "sceneName": scene["name"],
                 "storyboardShotId": s["shotId"],
-                "description": s["description"],
-                "camera": s.get("camera") or "",
+                "description": motion_desc,
+                "camera": s.get("camera") or (sl_item.get("camera") if sl_item else "") or "",
                 "plannedSeconds": float(s.get("durationSeconds") or 4.0),
                 "sceneChars": scene_chars,
-                "lineRefs": _extract_shot_line_ids(s["description"]),
+                "lineRefs": line_refs,
             })
 
     # Assign each line to its primary shot (dialogue lines MUST own a dialogue shot).
@@ -932,6 +1008,12 @@ def build_shotbook(
             else:
                 if lid not in line_primary_shot:
                     line_primary_shot[lid] = i
+
+    expected_dialogue = [lid for lid, info in trimmed_lines.items() if info["mode"] == "dialogue"]
+    if expected_dialogue and not dialogue_shots:
+        raise RuntimeError(
+            f"Dialogue lines {expected_dialogue} were not matched to any shot — refusing silent fallback"
+        )
 
     # Assign any unreferenced lines sequentially across non-dialogue shots.
     for lid, linfo in trimmed_lines.items():
@@ -1134,8 +1216,8 @@ def build_shotbook(
                 book_cast[speaker] = {
                     "identity": f"{speaker}, grounded photorealistic live-action dark-fantasy character in Castle Scarwall.",
                 }
-            if speaker not in cast_ids:
-                cast_ids = [speaker, *[c for c in cast_ids if c != speaker]][:3]
+            # Dialogue close-ups focus on the sole visible speaker so off-screen mentions don't inject extra cast.
+            cast_ids = [speaker]
 
         id_block = " ".join(book_cast[c]["identity"] for c in cast_ids)
         clean_desc, found_loc = _scrub_video_description(sh["description"], locations)
@@ -1560,6 +1642,7 @@ def run_episode(
     # Fetch editorial artifacts.
     audio_task = tasks.get("video-audio-script")
     cast_task = tasks.get("video-cast-lock")
+    shot_list_task = tasks.get("video-shot-list")
     preflight_task = tasks.get("video-preflight")
     if not audio_task or not cast_task:
         raise RuntimeError("Missing video-audio-script or video-cast-lock output on editorial job")
@@ -1567,6 +1650,10 @@ def run_episode(
     cast_doc = _fetch_json_object(cfg, cast_task["output"]["key"])
     audio_md = (audio_doc.get("payload") or audio_doc).get("markdown", "")
     cast_md = (cast_doc.get("payload") or cast_doc).get("markdown", "")
+    shot_list_shots = None
+    if shot_list_task and (shot_list_task.get("output") or {}).get("key"):
+        sl_doc = _fetch_json_object(cfg, shot_list_task["output"]["key"])
+        shot_list_shots = (sl_doc.get("payload") or sl_doc).get("shots")
     preflight_key = (preflight_task.get("output") or {}).get("key") if preflight_task else None
 
     voices, lines, cues = parse_audio_script(audio_md, cast_md)
@@ -1587,6 +1674,7 @@ def run_episode(
         session_id,
         budget_usd=budget_usd,
         loc_map=loc_map,
+        shot_list_shots=shot_list_shots,
     )
     wc = ai_video.worst_case(book)
     print(f"[{session_id or episode_id}] Shotbook valid: {len(book['shots'])} shots, est oneTakeUsd=${wc['oneTakeUsd']:.2f} / cap=${wc['capUsd']:.2f}")
