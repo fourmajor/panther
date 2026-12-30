@@ -817,6 +817,113 @@ def test_recovered_job_publishes_episode_from_reused_parent_context(monkeypatch)
     )
 
 
+def test_recovered_job_publishes_episode_with_float_context_pin_size(monkeypatch):
+    from decimal import Decimal
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "infra/lambda/media-api"))
+    import episode_destination
+
+    parent_id = "a" * 64
+    job_id = "b" * 64
+    context_key = f"games/test-game/assets/editorial-{parent_id[:32]}-context/original/context.json"
+    context_sha = "c" * 64
+    parent_job = {"jobId": parent_id, "gameId": "test-game", "createdAt": 1700000000}
+    context = {
+        "jobId": parent_id,
+        "gameId": "test-game",
+        "stage": "context",
+        "workflowVersion": 2,
+        "structuralValidation": "passed",
+        "publicationStatus": "accepted",
+        "payload": {
+            "evidence": {
+                "catalog": {
+                    "game": {"id": "test-game"},
+                    "characters": [{"id": "captain-kade"}],
+                }
+            }
+        },
+    }
+    source = {
+        "key": f"games/test-game/assets/editorial-{job_id[:32]}-video-generation-packets/original/packets.json",
+        "sha256": "d" * 64,
+        "size": 1024,
+    }
+    envelope = {
+        "gameId": "test-game",
+        "jobId": job_id,
+        "stage": "video-generation-packets",
+        "workflowVersion": 2,
+        "structuralValidation": "passed",
+        "publicationStatus": "accepted",
+        "videoGenerationAuthorized": False,
+        "sourceKeys": [context_key],
+        "inputArtifacts": {
+            "context": {"key": context_key, "sha256": context_sha, "size": 937315.0}
+        },
+        "payload": {
+            "episode": {
+                "schemaVersion": 1,
+                "title": "The River Crossing",
+                "synopsis": "Kade crosses the river.",
+                "scenes": [
+                    {
+                        "id": "river-crossing",
+                        "title": "River Crossing",
+                        "prompt": "Captain Kade steps onto the ferry.",
+                        "type": "opener",
+                        "narration": "The river ran cold.",
+                        "shotIds": ["shot-1"],
+                        "characterIds": ["captain-kade"],
+                        "referenceKeys": [context_key],
+                    }
+                ],
+            },
+            "shots": [
+                {
+                    "shotId": "shot-1",
+                    "description": "Wide shot of the ferry.",
+                    "camera": "wide",
+                    "durationSeconds": 4,
+                }
+            ],
+        },
+    }
+
+    for stored_size in (937315, Decimal("937315")):
+        job = {
+            "jobId": job_id,
+            "gameId": "test-game",
+            "createdAt": 1700000000,
+            "recovery": {
+                "schemaVersion": 1,
+                "parentJobId": parent_id,
+                "mode": "reuse-valid-stages",
+                "reusedOutputs": {
+                    "context": {"key": context_key, "sha256": context_sha, "size": stored_size}
+                },
+                "reusedStages": ["context"],
+            },
+        }
+        jobs = {parent_id: parent_job, job_id: job}
+        lineage = episode_destination.context_lineage_job_ids(job, envelope, jobs.get)
+        assert lineage == {parent_id}
+        episode, scenes = episode_destination.records(
+            job, envelope, source, context=context, lineage_job_ids=lineage
+        )
+        assert episode["production"]["state"] == "planned"
+        assert [scene["id"] for scene in scenes] == ["river-crossing"]
+
+    for bad_size in (937315.5, float("nan"), float("inf"), 0.0, -1.0, True):
+        bad_envelope = {
+            **envelope,
+            "inputArtifacts": {
+                "context": {"key": context_key, "sha256": context_sha, "size": bad_size}
+            },
+        }
+        assert episode_destination.context_lineage_job_ids(job, bad_envelope, jobs.get) == set()
+
+
 def test_video_stages_keep_only_an_excerpt_of_earlier_sessions():
     from panther_journal import editorial
 
