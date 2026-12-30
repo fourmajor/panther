@@ -259,7 +259,15 @@ def _list_all_scenes(cfg: dict, game_id: str, episode_id: str) -> list[dict]:
     return records
 
 
-def _episode_has_finished_video(cfg: dict, game_id: str, episode_id: str, session_id: str | None) -> bool:
+def _finished_video_scope(cfg: dict, game_id: str, episode_id: str, session_id: str | None) -> tuple[bool, bool]:
+    """Return (this_episode_done, other_episode_owns_session_video).
+
+    Matches exact episodeId first so replayed/revised episodes for the same session can still
+    trigger automatically in preview mode instead of being silently skipped. Legacy assets
+    without episodeRef.episodeId still deduplicate by sessionId.
+    """
+    this_episode_done = False
+    other_session_video = False
     cursor = None
     for _ in range(10):
         params = {"gameId": game_id, "section": "videos", "limit": 50, **({"cursor": cursor} if cursor else {})}
@@ -270,14 +278,23 @@ def _episode_has_finished_video(cfg: dict, game_id: str, episode_id: str, sessio
             if extra.get("relationshipRole") != "finished":
                 continue
             ep_ref = extra.get("episodeRef") or {}
-            if ep_ref.get("episodeId") == episode_id:
-                return True
-            if session_id and meta.get("sessionId") == session_id and asset.get("kind") == "session-video":
-                return True
+            ref_ep = ep_ref.get("episodeId")
+            if ref_ep == episode_id:
+                this_episode_done = True
+            elif session_id and meta.get("sessionId") == session_id and asset.get("kind") == "session-video":
+                if ref_ep:
+                    other_session_video = True
+                else:
+                    this_episode_done = True
         cursor = page.get("cursor")
         if not cursor:
             break
-    return False
+    return this_episode_done, other_session_video
+
+
+def _episode_has_finished_video(cfg: dict, game_id: str, episode_id: str, session_id: str | None) -> bool:
+    done, _other = _finished_video_scope(cfg, game_id, episode_id, session_id)
+    return done
 
 
 def approval_summary(episode: dict, scenes: list[dict]) -> dict | None:
@@ -1656,7 +1673,17 @@ def run_episode(
             )
             reporter.close("done")
 
-        if not preview:
+        if preview:
+            episode_url = f"{SITE_URL}/games/{game_id}/episodes/{episode_id}"
+            msg_lines = [
+                f"Preview session video ready — {episode['name']} ({session_id or episode_id})",
+                f"Model: Meta Muse Video 2 (720p native audio) · Total cost: ${total_cost:.2f} · Canonical video untouched",
+                f"Episode: {episode_url}",
+            ]
+            if public_mp4:
+                msg_lines.append(public_mp4)
+            post_discord("\n".join(msg_lines))
+        else:
             session_url = f"{SITE_URL}/games/{game_id}/sessions/{session_id}" if session_id else f"{SITE_URL}/games/{game_id}/episodes/{episode_id}"
             msg_lines = [
                 f"Session video ready — {episode['name']} ({session_id or episode_id})",
@@ -1721,7 +1748,8 @@ def poll(
                 continue
             job_resp = cloud.api(cfg, "GET", "/editorial-jobs", params={"jobId": prod["jobId"]})
             session_id = (job_resp.get("job") or {}).get("sessionId")
-            if _episode_has_finished_video(cfg, game_id, episode["id"], session_id):
+            ep_done, other_session_video = _finished_video_scope(cfg, game_id, episode["id"], session_id)
+            if ep_done:
                 state["completed"][key] = {
                     "fingerprint": approved["fingerprint"],
                     "skippedExisting": True,
@@ -1730,11 +1758,12 @@ def poll(
                 _save_state(work_dir, state)
                 continue
             if dry_run:
-                print(f"ELIGIBLE: {game_id} / {episode['id']} ({episode['name']}, session={session_id})")
-                results.append({"gameId": game_id, "episodeId": episode["id"], "sessionId": session_id, "eligible": True})
+                mode_label = "preview" if other_session_video else "canonical"
+                print(f"ELIGIBLE ({mode_label}): {game_id} / {episode['id']} ({episode['name']}, session={session_id})")
+                results.append({"gameId": game_id, "episodeId": episode["id"], "sessionId": session_id, "preview": other_session_video, "eligible": True})
                 continue
             try:
-                res = run_episode(game_id, episode["id"], work_dir, skip_publish=skip_publish)
+                res = run_episode(game_id, episode["id"], work_dir, skip_publish=skip_publish, preview=other_session_video)
                 state["completed"][key] = res
                 state["failed"].pop(key, None)
                 _save_state(work_dir, state)

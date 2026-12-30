@@ -51,7 +51,11 @@ def _context_pin(pin):
         or not isinstance(size, (int, float, Decimal))
     ):
         return None
-    if isinstance(size, Decimal):
+    if isinstance(size, float):
+        if not math.isfinite(size) or size != int(size):
+            return None
+        size = int(size)
+    elif isinstance(size, Decimal):
         if not size.is_finite() or size != int(size):
             return None
         size = int(size)
