@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -47,10 +48,14 @@ def _context_pin(pin):
         or not isinstance(sha256, str)
         or not sha256
         or isinstance(size, bool)
-        or not isinstance(size, (int, Decimal))
+        or not isinstance(size, (int, float, Decimal))
     ):
         return None
-    if isinstance(size, Decimal):
+    if isinstance(size, float):
+        if not math.isfinite(size) or size != int(size):
+            return None
+        size = int(size)
+    elif isinstance(size, Decimal):
         if not size.is_finite() or size != int(size):
             return None
         size = int(size)

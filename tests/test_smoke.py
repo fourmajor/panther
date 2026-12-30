@@ -715,6 +715,22 @@ def test_recovered_job_publishes_episode_from_reused_parent_context(monkeypatch)
     lineage = episode_destination.context_lineage_job_ids(job, envelope, direct_jobs.get)
     assert lineage == {parent_id}
 
+    # JSON round-tripping DynamoDB Decimals via API responses yields whole-number floats (e.g. 123.0).
+    float_envelope = {
+        **envelope,
+        "inputArtifacts": {"context": {**context_pin, "size": float(context_pin["size"])}},
+    }
+    assert episode_destination.context_lineage_job_ids(job, float_envelope, direct_jobs.get) == {parent_id}
+    episode_f, _ = episode_destination.records(
+        job, float_envelope, source, context=context, lineage_job_ids={parent_id}
+    )
+    assert episode_f["production"]["state"] == "planned"
+    fractional_envelope = {
+        **envelope,
+        "inputArtifacts": {"context": {**context_pin, "size": float(context_pin["size"]) + 0.5}},
+    }
+    assert episode_destination.context_lineage_job_ids(job, fractional_envelope, direct_jobs.get) == set()
+
     episode, scenes = episode_destination.records(
         job, envelope, source, context=context, lineage_job_ids=lineage
     )
