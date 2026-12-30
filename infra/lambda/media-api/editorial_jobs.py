@@ -614,11 +614,11 @@ def context_page(game, cursor, cutoff):
     return {"items": items, "cursor": result["cursor"]}
 
 
-def reusable_outputs(parent, target=None):
+def reusable_outputs(parent, target=None, *, force=False):
     """Completed parent stages whose bytes and envelope still match. Failed stages rerun.
 
-    A finished novel can be recovered into video planning. That replans every video stage
-    and keeps the novel.
+    A finished novel—or an explicitly forced video replay of a completed run—replans
+    every video stage while keeping the finished transcript and novel.
     """
     found = {}
     for task in query("TASKS"):
@@ -658,7 +658,10 @@ def reusable_outputs(parent, target=None):
             "sha256": current["sha256"],
             "size": int(current["size"]),
         }
-    if parent.get("status") == "NOVEL_READY" and target == "video":
+    if (
+        parent.get("status") == "NOVEL_READY"
+        or (force and parent.get("status") == "READY_FOR_VIDEO_DISCUSSION")
+    ) and target == "video":
         video_stages = set(PLAN["video"])
         found = {stage: pin for stage, pin in found.items() if stage not in video_stages}
     return found
@@ -677,8 +680,8 @@ def _reused_pin(job, stage):
     return {"key": pin["key"], "sha256": pin["sha256"], "size": int(pin["size"])}
 
 
-def _recovery_parent(parent, target):
-    """A failed run, or a finished run whose novel or video branch failed."""
+def _recovery_parent(parent, target, *, force=False):
+    """A failed run, a finished run whose branch failed, or a forced video replan."""
     if not parent:
         raise ValueError("Only failed runs can be recovered")
     status = parent.get("status")
@@ -688,6 +691,14 @@ def _recovery_parent(parent, target):
         return
     if status in {"READY_FOR_VIDEO_DISCUSSION", "NOVEL_READY"}:
         if status == "NOVEL_READY" and target == "video" and not novel_failed:
+            return
+        if (
+            force
+            and status == "READY_FOR_VIDEO_DISCUSSION"
+            and target == "video"
+            and not novel_failed
+            and not video_failed
+        ):
             return
         if target == "novel" and novel_failed:
             return
@@ -712,7 +723,7 @@ def recover(body, actor):
     if not isinstance(body["jobId"], str) or not re.fullmatch(r"[a-f0-9]{64}", body["jobId"]):
         raise ValueError("Invalid job")
     parent = read("RUNS", body["jobId"])
-    _recovery_parent(parent, body["target"])
+    _recovery_parent(parent, body["target"], force=force)
     if parent.get("creation") and parent["creation"]["target"] != body["target"]:
         raise ValueError("Recovery must preserve the creation target")
     if not force and not parent.get("creation"):
@@ -759,7 +770,7 @@ def recover(body, actor):
     if existing:
         return public(existing)
     now = int(time.time())
-    reused = reusable_outputs(parent, body["target"])
+    reused = reusable_outputs(parent, body["target"], force=force)
     recovery = {
         "schemaVersion": 1,
         "parentJobId": parent["jobId"],

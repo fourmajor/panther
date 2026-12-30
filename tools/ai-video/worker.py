@@ -1513,6 +1513,7 @@ def run_episode(
     *,
     prepare_only: bool = False,
     skip_publish: bool = False,
+    preview: bool = False,
     budget_usd: float = DEFAULT_BUDGET_USD,
 ) -> dict:
     _ensure_openrouter_key()
@@ -1535,7 +1536,8 @@ def run_episode(
     session_id = job.get("sessionId")
     run_id = approved["runId"]
 
-    session_dir = work_dir / (session_id or episode_id)
+    dir_name = f"{session_id or episode_id}-preview-{run_id[:8]}" if preview else (session_id or episode_id)
+    session_dir = work_dir / dir_name
     session_dir.mkdir(parents=True, exist_ok=True)
 
     # Fetch editorial artifacts.
@@ -1577,14 +1579,16 @@ def run_episode(
     if prepare_only:
         return {"prepared": True, "sessionDir": str(session_dir), "shots": len(book["shots"]), "worstCase": wc}
 
-    # Start live Panther workflow reporting for session pipeline visibility.
+    # Start live Panther workflow reporting for canonical runs (preview runs leave canonical status untouched).
     shot_stage_ids = [f"shot-{s['id'].lower()}" for s in book["shots"]]
     stage_names = ["storyboard-approval", *shot_stage_ids, "sound", "delivery"]
     title = f"Video generation · {session_id}" if session_id else f"Video generation · {episode['name']}"
-    reporter = workflows.Reporter(session_dir, run_id, game_id, title, stage_names, kind="video-generation")
-    reporter.enter()
+    reporter = None if preview else workflows.Reporter(session_dir, run_id, game_id, title, stage_names, kind="video-generation")
+    if reporter is not None:
+        reporter.enter()
     try:
-        reporter.stage("storyboard-approval", "done")
+        if reporter is not None:
+            reporter.stage("storyboard-approval", "done")
         presign_dialogue_windows(cfg, session_dir, book, run_id)
 
         # Generate takes sequentially (strictly within $9 ledger cap; zero silent retries).
@@ -1592,9 +1596,11 @@ def run_episode(
             sid = shot["id"]
             st = ai_video.take_state(session_dir)
             if any(t.get("accepted") for t in st.get(sid, [])):
-                reporter.stage(stage_id, "done")
+                if reporter is not None:
+                    reporter.stage(stage_id, "done")
                 continue
-            reporter.stage(stage_id, "running")
+            if reporter is not None:
+                reporter.stage(stage_id, "running")
             existing_completed = [t for t in st.get(sid, []) if t.get("status", "completed") == "completed"]
             if existing_completed:
                 take_rec = existing_completed[-1]
@@ -1613,15 +1619,19 @@ def run_episode(
             if not ok:
                 raise RuntimeError(f"{sid} take {take_rec['take']} failed technical QC: {note}")
             ai_video.review(session_dir, sid, take_rec["take"], True, None, None)
-            reporter.stage(stage_id, "done")
+            if reporter is not None:
+                reporter.stage(stage_id, "done")
 
         # Cut & master (native synced Muse audio + narration + ducked orchestral score, -14 LUFS, 48 kHz AAC).
-        reporter.stage("sound", "running")
+        if reporter is not None:
+            reporter.stage("sound", "running")
         final_mp4 = ai_video.cut(session_dir, book)
-        reporter.stage("sound", "done")
+        if reporter is not None:
+            reporter.stage("sound", "done")
 
         # Deliver (ffprobe verification + 16-panel contact sheet + <10 MB Discord copy).
-        reporter.stage("delivery", "running")
+        if reporter is not None:
+            reporter.stage("delivery", "running")
         delivery = ai_video.deliver(session_dir, book, cut_path=final_mp4)
 
         # Compute total cost from ledger + TTS report.
@@ -1630,36 +1640,42 @@ def run_episode(
         tts_cost = json.loads(tts_report_path.read_text()).get("total_cost_usd", 0.0) if tts_report_path.exists() else 0.0
         total_cost = round(ledger.committed() + float(tts_cost or 0.0), 4)
 
-        asset_key = _upload_final_video(session_dir, book, episode, final_mp4, preflight_key, total_cost)
+        asset_key = None if preview else _upload_final_video(session_dir, book, episode, final_mp4, preflight_key, total_cost)
         public_mp4 = None
         if not skip_publish:
-            pub_slug = _slug(f"{session_id or episode['id']}-{episode['name']}")
+            slug_parts = f"{session_id or episode['id']}-{episode['name']}-preview-{run_id[:8]}" if preview else f"{session_id or episode['id']}-{episode['name']}"
+            pub_slug = _slug(slug_parts)
             public_mp4 = _publish_discord_copy(final_mp4, pub_slug, episode["name"], session_dir / "out/publish")
 
-        reporter.stage(
-            "delivery",
-            "done",
-            output_key=asset_key,
-            message=f"Uploaded session video ({delivery.get('duration', 0):.1f}s, ${total_cost:.2f}).",
-        )
-        reporter.close("done")
+        if reporter is not None:
+            reporter.stage(
+                "delivery",
+                "done",
+                output_key=asset_key,
+                message=f"Uploaded session video ({delivery.get('duration', 0):.1f}s, ${total_cost:.2f}).",
+            )
+            reporter.close("done")
 
-        session_url = f"{SITE_URL}/games/{game_id}/sessions/{session_id}" if session_id else f"{SITE_URL}/games/{game_id}/episodes/{episode_id}"
-        msg_lines = [
-            f"Session video ready — {episode['name']} ({session_id or episode_id})",
-            f"Model: Meta Muse Video 2 (720p native audio) · Total cost: ${total_cost:.2f}",
-            f"Panther: {session_url}",
-        ]
-        if public_mp4:
-            msg_lines.append(public_mp4)
-        post_discord("\n".join(msg_lines))
+        if not preview:
+            session_url = f"{SITE_URL}/games/{game_id}/sessions/{session_id}" if session_id else f"{SITE_URL}/games/{game_id}/episodes/{episode_id}"
+            msg_lines = [
+                f"Session video ready — {episode['name']} ({session_id or episode_id})",
+                f"Model: Meta Muse Video 2 (720p native audio) · Total cost: ${total_cost:.2f}",
+                f"Panther: {session_url}",
+            ]
+            if public_mp4:
+                msg_lines.append(public_mp4)
+            post_discord("\n".join(msg_lines))
 
         return {
             "gameId": game_id,
             "episodeId": episode_id,
             "sessionId": session_id,
             "runId": run_id,
+            "preview": preview,
             "fingerprint": approved["fingerprint"],
+            "sessionDir": str(session_dir),
+            "finalMp4": str(final_mp4),
             "assetKey": asset_key,
             "publicMp4": public_mp4,
             "totalCostUsd": total_cost,
@@ -1667,7 +1683,8 @@ def run_episode(
             "completedAt": int(time.time()),
         }
     except Exception:
-        reporter.close("failed")
+        if reporter is not None:
+            reporter.close("failed")
         raise
 
 
@@ -1752,6 +1769,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--work-dir", required=True, type=Path)
     p_run.add_argument("--prepare-only", action="store_true")
     p_run.add_argument("--skip-publish", action="store_true")
+    p_run.add_argument(
+        "--preview",
+        action="store_true",
+        help="Render into an isolated preview folder without replacing the canonical session video or pipeline status",
+    )
     p_run.add_argument("--budget-usd", type=float, default=DEFAULT_BUDGET_USD)
 
     args = ap.parse_args(argv)
@@ -1772,6 +1794,7 @@ def main(argv: list[str] | None = None) -> int:
         args.work_dir.expanduser().resolve(),
         prepare_only=args.prepare_only,
         skip_publish=args.skip_publish,
+        preview=args.preview,
         budget_usd=args.budget_usd,
     )
     print(json.dumps(out, indent=2))
