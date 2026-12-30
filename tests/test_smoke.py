@@ -3159,3 +3159,153 @@ def test_video_openrouter_wan_3_0_profile_and_guards(tmp_path, monkeypatch):
         "amount": "0.25",
         "currency": "USD",
     }
+
+
+def test_storyboard_panel_upload_compacts_redundant_metadata_within_s3_limit(broker):
+    from asset_storage import Storage
+
+    media = broker.media
+    media.s3 = Storage(media.raw_s3, media.BUCKET_NAME)
+
+    game_id = "example-fantasy-campaign"
+    job_id = "a" * 64
+    task_uuid = "12345678-1234-4123-8123-123456789abc"
+    checksum = base64.b64encode(hashlib.sha256(b"panel-jpeg-bytes").digest()).decode("ascii")
+    refs = [
+        f"games/{game_id}/assets/character-portrait-{i}-v1/original/portrait-char-{i}.png"
+        for i in range(4)
+    ]
+
+    def panel_metadata(ref_keys, *, extra_overrides=None):
+        extra = {
+            "generation": {
+                "schemaVersion": 1,
+                "method": "ai",
+                "provider": "Runware",
+                "model": "runware:400@2",
+                "inference": "remote",
+                "execution": "local",
+                "tool": "Runware API",
+                "cost": {"status": "billed", "amount": "0.00273", "currency": "USD"},
+                "evidence": f"Runware API task {task_uuid} (1280x720, steps=4)",
+            },
+            "jobId": job_id,
+            "shotId": "shot-04-bridge-crossing",
+            "sha256": checksum,
+            "artifactType": "storyboard-panel",
+            "reviewStatus": "ai-reviewed-unverified",
+            "panelGeneration": {
+                "provider": "Runware",
+                "model": "runware:400@2",
+                "size": "1280x720",
+                "steps": 4,
+                "outputFormat": "JPG",
+                "taskUUID": task_uuid,
+                "costUsd": "0.00273",
+                "referenceKeys": list(ref_keys),
+            },
+        }
+        if extra_overrides:
+            extra.update(extra_overrides)
+        return {
+            "title": "Storyboard panel shot-04-bridge-crossing",
+            "category": "creative-reimagining",
+            "sessionId": "session-04",
+            "sourceKeys": list(ref_keys),
+            "extra": extra,
+        }
+
+    def upload_request(asset_id, kind, metadata):
+        return media.handler(
+            {
+                "routeKey": "POST /uploads",
+                "body": json.dumps(
+                    {
+                        "gameId": game_id,
+                        "assetId": asset_id,
+                        "kind": kind,
+                        "filename": "panel-04.jpg",
+                        "size": 16,
+                        "contentType": "image/jpeg",
+                        "sha256": checksum,
+                        "metadata": metadata,
+                    }
+                ),
+                "requestContext": {
+                    "authorizer": {"jwt": {"claims": {"sub": "12345678-1234-1234-1234-123456789012"}}}
+                },
+            },
+            None,
+        )
+
+    # 4 reference portraits: exceeds 1900 uncompacted, succeeds after server-side compaction.
+    four_ref_res = upload_request("editorial-panel-four-refs", "storyboard-panel", panel_metadata(refs))
+    assert four_ref_res["statusCode"] == 200, four_ref_res
+    four_ref_body = json.loads(four_ref_res["body"])
+    meta_headers = {
+        k.removeprefix("x-amz-meta-"): v
+        for k, v in four_ref_body["headers"].items()
+        if k.startswith("x-amz-meta-")
+    }
+    assert sum(len(k) + len(v) for k, v in meta_headers.items()) <= 1900
+    decoded = json.loads(base64.b64decode(meta_headers["panther"], validate=True))
+    assert decoded["sourceKeys"] == refs
+    assert decoded["extra"]["panelGeneration"]["referenceKeysIn"] == "sourceKeys"
+    assert "referenceKeys" not in decoded["extra"]["panelGeneration"]
+    assert decoded["extra"]["generation"]["provider"] == "Runware"
+    assert decoded["extra"]["generation"]["model"] == "runware:400@2"
+    assert decoded["extra"]["generation"]["cost"]["amount"] == "0.00273"
+
+    # 1 short reference portrait: already fits under 1900 bytes, left unchanged.
+    one_ref = [f"games/{game_id}/assets/p1/original/p1.png"]
+    one_ref_res = upload_request("editorial-panel-one-ref", "storyboard-panel", panel_metadata(one_ref))
+    assert one_ref_res["statusCode"] == 200, one_ref_res
+    one_decoded = json.loads(
+        base64.b64decode(json.loads(one_ref_res["body"])["headers"]["x-amz-meta-panther"], validate=True)
+    )
+    assert one_decoded["extra"]["panelGeneration"]["referenceKeys"] == one_ref
+    assert "referenceKeysIn" not in one_decoded["extra"]["panelGeneration"]
+
+    # Non-panel kind with oversized metadata is still rejected with 400.
+    non_panel_res = upload_request("other-asset-oversized", "portrait", panel_metadata(refs))
+    assert non_panel_res["statusCode"] == 400
+    assert json.loads(non_panel_res["body"])["error"] == (
+        "Metadata is too large; upload long notes as another asset"
+    )
+
+    # Panel that still exceeds 1900 bytes after compaction is still rejected with 400.
+    too_large_res = upload_request(
+        "editorial-panel-still-too-large",
+        "storyboard-panel",
+        panel_metadata(refs, extra_overrides={"notes": "x" * 1600}),
+    )
+    assert too_large_res["statusCode"] == 400
+    assert json.loads(too_large_res["body"])["error"] == (
+        "Metadata is too large; upload long notes as another asset"
+    )
+
+
+def test_editorial_worker_validation_error_logs_warning_safely(editorial, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="editorial_jobs"):
+        res = request(
+            editorial,
+            "POST /editorial-jobs/complete",
+            {
+                "jobId": "bad-job-id\ninjected-line",
+                "stage": "context",
+                "lease": "0123456789abcdef0123456789abcdef",
+                "outputKey": "games/test-game/assets/a/original/out.json",
+            },
+        )
+    assert res["statusCode"] == 400
+    assert json.loads(res["body"]) == {"error": "Invalid artifact, context request, or stage lease"}
+    warnings = [r for r in caplog.records if r.name == "editorial_jobs" and r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    logged = warnings[0].getMessage()
+    assert "POST /editorial-jobs/complete" in logged
+    assert "ValueError" in logged
+    assert "Invalid stage" in logged
+    assert "\n" not in logged
+    assert "0123456789abcdef0123456789abcdef" not in logged
