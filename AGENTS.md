@@ -178,9 +178,12 @@ Panther is a hobby project. Rapid development beats almost everything else.
   Paid session video generation waits for owner approval of every scene storyboard in the episode.
   Approving all scenes in a `planned` episode authorizes the automated audio-first Meta Muse Video 2
   worker (`tools/ai-video/worker.py`, `panther-video.timer` on Kiwi) to run under the standing
-  $9.00 session budget cap ($10.00 overall ceiling including any separate media). Never treat Stop,
-  preflight, or this cap as approval of an unapproved storyboard, paid retries, credit purchases,
-  cloning, cap increases, or provider changes.
+  $9.00 session budget cap ($10.00 overall ceiling including any separate media). If Meta Muse Video 2
+  rejects a shot specifically for content moderation at strictly $0.00 cost, `worker.py` is authorized
+  to route only that shot once (with the exact unsoftened prompt) to Alibaba Wan 3.0 (`wan-3.0`, 720p)
+  under the same $9.00 cap. Never treat Stop, preflight, or this cap as approval of an unapproved
+  storyboard, paid retries, prompt softening, credit purchases, cloning, cap increases, or other
+  provider changes.
 
 - High-quality speech is a standing production requirement. Use ElevenLabs Eleven v3 through
   fal for separately generated narration/voice performances via `panther narration`; see
