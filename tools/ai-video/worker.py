@@ -1597,6 +1597,86 @@ def _load_state(work_dir: Path) -> dict:
     return {"schemaVersion": 1, "completed": {}, "failed": {}}
 
 
+MODERATION_RE = re.compile(
+    r"content\s+management\s+policy|content\s+policy|filtered\s+due\s+to\s+the\s+prompt|moderation|safety\s+filter",
+    re.I,
+)
+
+
+def _ledger_entries_for_shot(session_dir: Path, sid: str) -> list[dict]:
+    p = session_dir / "ledger.json"
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text())
+    except Exception:  # noqa: BLE001
+        return []
+    return [e for e in (data.get("entries") or []) if f"take {sid}#" in str(e.get("what") or "")]
+
+
+def _has_zero_cost_muse_moderation_refusal(session_dir: Path, sid: str) -> bool:
+    """True iff sid was content-filtered by muse-video-2 at strictly $0.00 cost and has not tried wan-3.0."""
+    st = ai_video.take_state(session_dir)
+    takes = st.get(sid) or []
+    if any(t.get("model") == "wan-3.0" for t in takes):
+        return False
+    if any(t.get("status", "completed") == "completed" for t in takes):
+        return False
+    muse_mod = [
+        t
+        for t in takes
+        if t.get("model") == "muse-video-2"
+        and t.get("status") in {"failed", "rejected"}
+        and MODERATION_RE.search(str(t.get("error") or ""))
+    ]
+    if not muse_mod:
+        return False
+    entries = _ledger_entries_for_shot(session_dir, sid)
+    if not entries:
+        return False
+    # Require every recorded ledger entry for this shot to have settled strictly at $0.00.
+    return all(e.get("costUsd") is not None and float(e["costUsd"]) == 0.0 for e in entries)
+
+
+def _persist_model_override(session_dir: Path, book: dict, shot: dict, model: str, res: str) -> None:
+    ov_path = session_dir / "model-overrides.json"
+    overrides = json.loads(ov_path.read_text()) if ov_path.exists() else {}
+    overrides[shot["id"]] = {"model": model, "resolution": res}
+    tmp = ov_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(overrides, indent=2))
+    tmp.replace(ov_path)
+    shot["model"] = model
+    shot["resolution"] = res
+    sb_path = session_dir / "shotbook.json"
+    sb_tmp = sb_path.with_suffix(".tmp")
+    sb_tmp.write_text(json.dumps(book, indent=1))
+    sb_tmp.replace(sb_path)
+
+
+def _can_resume_zero_cost_moderation_failure(
+    work_dir: Path, session_id: str | None, episode_id: str, run_id: str, *, preview: bool
+) -> bool:
+    """Allow automatic resume only when the stalled shot was a $0 Muse moderation refusal not yet tried on wan-3.0."""
+    dir_name = f"{session_id or episode_id}-preview-{run_id[:8]}" if preview else (session_id or episode_id)
+    sdir = work_dir / dir_name
+    sb_path = sdir / "shotbook.json"
+    if not sb_path.exists():
+        return False
+    try:
+        book = json.loads(sb_path.read_text())
+    except Exception:  # noqa: BLE001
+        return False
+    st = ai_video.take_state(sdir)
+    for shot in book.get("shots") or []:
+        sid = shot.get("id")
+        if not sid:
+            continue
+        if any(t.get("accepted") for t in st.get(sid, [])):
+            continue
+        return _has_zero_cost_muse_moderation_refusal(sdir, sid)
+    return False
+
+
 def _save_state(work_dir: Path, state: dict) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
     path = work_dir / "state.json"
@@ -1696,7 +1776,7 @@ def run_episode(
             reporter.stage("storyboard-approval", "done")
         presign_dialogue_windows(cfg, session_dir, book, run_id)
 
-        # Generate takes sequentially (strictly within $9 ledger cap; zero silent retries).
+        # Generate takes sequentially (strictly within $9 ledger cap; $0 Muse moderation refusals fall back once to wan-3.0 720p).
         for shot, stage_id in zip(book["shots"], shot_stage_ids):
             sid = shot["id"]
             st = ai_video.take_state(session_dir)
@@ -1710,14 +1790,40 @@ def run_episode(
             if existing_completed:
                 take_rec = existing_completed[-1]
             else:
+                if shot.get("model", "muse-video-2") == "muse-video-2" and _has_zero_cost_muse_moderation_refusal(session_dir, sid):
+                    print(f"[{session_id or episode_id}] {sid}: prior $0 Muse moderation refusal detected; routing to wan-3.0 (720p, exact prompt)...")
+                    _persist_model_override(session_dir, book, shot, "wan-3.0", "720p")
+
                 if shot["kind"] == "dialogue":
                     presign_dialogue_windows(cfg, session_dir, book, run_id, only_shot=sid)
                 print(f"[{session_id or episode_id}] Generating {sid} ({shot['kind']}, {ai_video.billed_seconds(shot)}s, {ai_video.route(shot)})...")
-                ai_video.run_take(session_dir, book, sid)
+                try:
+                    ai_video.run_take(session_dir, book, sid)
+                except ai_video.Refused as exc:
+                    if not (
+                        shot.get("model", "muse-video-2") == "muse-video-2"
+                        and (exc.cost_usd == 0.0 or exc.cost_usd is None)
+                        and not exc.uncertain
+                        and MODERATION_RE.search(str(exc))
+                        and _has_zero_cost_muse_moderation_refusal(session_dir, sid)
+                    ):
+                        raise
+
                 st = ai_video.take_state(session_dir)
                 completed = [t for t in st.get(sid, []) if t.get("status", "completed") == "completed"]
+                if not completed and shot.get("model", "muse-video-2") == "muse-video-2" and _has_zero_cost_muse_moderation_refusal(session_dir, sid):
+                    print(f"[{session_id or episode_id}] {sid}: Muse Video 2 content-filtered at $0.00; falling back once to wan-3.0 (720p, exact prompt)...")
+                    _persist_model_override(session_dir, book, shot, "wan-3.0", "720p")
+                    if shot["kind"] == "dialogue":
+                        presign_dialogue_windows(cfg, session_dir, book, run_id, only_shot=sid)
+                    print(f"[{session_id or episode_id}] Generating {sid} ({shot['kind']}, {ai_video.billed_seconds(shot)}s, {ai_video.route(shot)})...")
+                    ai_video.run_take(session_dir, book, sid)
+                    st = ai_video.take_state(session_dir)
+                    completed = [t for t in st.get(sid, []) if t.get("status", "completed") == "completed"]
+
                 if not completed:
-                    raise RuntimeError(f"{sid}: take did not complete")
+                    last_err = (st.get(sid) or [{}])[-1].get("error") or "take did not complete"
+                    raise RuntimeError(f"{sid}: {last_err}")
                 take_rec = completed[-1]
 
             ok, note = _verify_take_qc(session_dir / take_rec["path"], shot["kind"] == "dialogue")
@@ -1828,15 +1934,18 @@ def poll(
             prev = state["completed"].get(key)
             if prev and prev.get("fingerprint") == approved["fingerprint"]:
                 continue
-            failed = state["failed"].get(key)
-            if failed and failed.get("fingerprint") == approved["fingerprint"]:
-                # Never auto-retry a failed paid run; wait for a new approval or explicit manual run.
-                continue
             if approved_after and approved["approvedAt"] < approved_after:
                 continue
             job_resp = cloud.api(cfg, "GET", "/editorial-jobs", params={"jobId": prod["jobId"]})
             session_id = (job_resp.get("job") or {}).get("sessionId")
             ep_done, other_session_video = _finished_video_scope(cfg, game_id, episode["id"], session_id)
+            failed = state["failed"].get(key)
+            if failed and failed.get("fingerprint") == approved["fingerprint"]:
+                # Never auto-retry paid/unknown failures; only resume automatically if halted on a $0 Muse moderation refusal eligible for wan-3.0 fallback.
+                if not _can_resume_zero_cost_moderation_failure(
+                    work_dir, session_id, episode["id"], approved["runId"], preview=other_session_video
+                ):
+                    continue
             if ep_done:
                 state["completed"][key] = {
                     "fingerprint": approved["fingerprint"],
@@ -1858,12 +1967,19 @@ def poll(
                 results.append(res)
                 return results  # Process one episode per tick to respect Kiwi's memory envelope.
             except Exception as exc:  # noqa: BLE001
+                err_summary = f"{type(exc).__name__}: {str(exc)[:300]}"
                 state["failed"][key] = {
                     "fingerprint": approved["fingerprint"],
-                    "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                    "error": err_summary,
                     "at": int(time.time()),
                 }
                 _save_state(work_dir, state)
+                episode_url = f"{SITE_URL}/games/{game_id}/episodes/{episode['id']}"
+                post_discord(
+                    f"Video worker paused — {episode['name']} ({session_id or episode['id']})\n"
+                    f"Error: {err_summary}\n"
+                    f"Episode: {episode_url}"
+                )
                 raise
     return results
 

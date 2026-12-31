@@ -170,11 +170,16 @@ Kiwi `panther-video.timer` worker (`tools/ai-video/worker.py poll`). The worker:
 2. Parses `video-audio-script` (with automatic Gemini TTS voice-gender verification) and
    `video-cast-lock`, synthesizes TTS voices, builds `shotbook.json` and the continuous orchestral
    score (`score-engine.js`), and presigns dialogue audio windows.
-3. Generates one Meta Muse Video 2 take per shot sequentially under the `$9.00` `Ledger` cap (no
-   automatic paid retries), cuts native synchronized audio + off-screen narration + ducked score at
-   `-14 LUFS` / `48 kHz` AAC, runs `deliver`, uploads the `session-video` asset to Panther, publishes
-   the Discord-inlineable `/videos/<slug>.mp4`, updates the session pipeline (`storyboard-approval` ->
-   `video-generation` -> `sound-delivery` -> `session-video`), and posts the link to Discord.
+3. Generates one Meta Muse Video 2 take per shot sequentially under the `$9.00` `Ledger` cap. If Meta
+   Muse Video 2 rejects a shot specifically for content moderation at strictly `$0.00` settled cost,
+   the worker routes *only* that shot once (preserving the exact unsoftened prompt) to Alibaba Wan 3.0
+   (`wan-3.0`, 720p, `$0.10/s`, supporting dialogue `audio_url`) under the same `$9.00` cap; no
+   automatic paid retries or fallback on billed/non-moderation errors. Cuts native synchronized audio
+   + off-screen narration + ducked score at `-14 LUFS` / `48 kHz` AAC, runs `deliver`, uploads the
+   `session-video` asset to Panther (or isolates preview runs when an earlier episode already owns the
+   canonical session video), publishes the Discord-inlineable `/videos/<slug>.mp4`, updates the session
+   pipeline (`storyboard-approval` -> `video-generation` -> `sound-delivery` -> `session-video`), and
+   posts completion or failure notices to Discord.
 
 ## Where to run it
 
